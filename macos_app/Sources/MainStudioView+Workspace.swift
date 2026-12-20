@@ -52,40 +52,301 @@ extension MainStudioView {
 
     // MARK: - ComfyUI 云端节点视频工作台与 Google Drive 软链持久化面板
 
+    func comfyAllInOnePrewarmSelectorSection(palette: StudioPalette) -> some View {
+        let groupSpecs: [(id: String, label: String)] = [
+            ("qwen21", "Qwen 2.1"),
+            ("sdxl", "SDXL"),
+            ("h3_image", L("H3 图像", "H3 Image")),
+            ("h3_video", L("H3 视频", "H3 Video"))
+        ]
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 7) {
+                Text(L("预热模型", "Prewarm"))
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+
+                ForEach(groupSpecs, id: \.id) { item in
+                    let isSelected = vm.allInOnePrewarmGroups.contains(item.id)
+                    Button {
+                        vm.toggleAllInOnePrewarmGroup(item.id)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text(item.label)
+                                .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                        .background(
+                            Capsule().fill(isSelected ? Color.accentColor.opacity(0.14) : palette.inputFill)
+                        )
+                        .overlay(
+                            Capsule().strokeBorder(isSelected ? Color.accentColor.opacity(0.55) : palette.cardBorder, lineWidth: 0.8)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                }
+
+                Spacer(minLength: 6)
+
+                if vm.isConnected && !vm.isComfyWorkspaceSwitching && (vm.comfyRunning || vm.comfyStarting) {
+                    Button {
+                        Task { await vm.triggerRemoteComfyPrewarmNow() }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if vm.isTriggeringComfyPrewarm {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "bolt.fill")
+                            }
+                            Text(L("立即预热所选", "Prewarm Selected"))
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .disabled(vm.isTriggeringComfyPrewarm || vm.comfyPrewarmState == "warming" || vm.isComfyWorkspaceSwitching)
+
+                    Button {
+                        Task { await vm.freeRemoteComfyUIVRAM() }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if vm.isFreeingComfyVRAM {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "memorychip")
+                            }
+                            Text(L("释放显存", "Free VRAM"))
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .disabled(!vm.comfyRunning || vm.isFreeingComfyVRAM || vm.isComfyWorkspaceSwitching)
+                }
+            }
+
+            Text(L("首次默认画布：", "Default Canvas: ") + vm.allInOneDefaultWorkflowPreview)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 8).fill(palette.inputFill.opacity(0.65)))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.cardBorder, lineWidth: 0.7))
+    }
+
+    @ViewBuilder
+    func comfyProfileWorkspaceCard(palette: StudioPalette) -> some View {
+        let normalized = StudioViewModel.normalizeComfyWorkspaceProfile(vm.comfyWorkspaceProfile)
+        switch normalized {
+        case "simpai":
+            comfySimpAIWorkspaceNoteCard(palette: palette)
+        case "allinone":
+            comfyAllInOneWorkspaceNoteCard(palette: palette)
+        case "h3":
+            comfyH3WorkspaceNoteCard(palette: palette)
+        case "qwen21":
+            comfyQwen21WorkspaceNoteCard(palette: palette)
+        case "sdxl":
+            comfySDXLWorkspaceNoteCard(palette: palette)
+        default:
+            comfyDedicatedWorkspaceNoteCard(
+                title: L("自定义工作区 · \(normalized)", "Custom Workspace · \(normalized)"),
+                subtitle: L("来自云端配置清单的独立工作区，使用专属持久化目录与节点环境", "Dynamic workspace profile from cloud manifest with isolated persistence root"),
+                badge: normalized,
+                primaryText: L("持久化目录：\(vm.comfyPersistRoot)", "Persistence root: \(vm.comfyPersistRoot)"),
+                secondaryText: L("切换其他内置工作区不会影响此工作区的模型与自定义节点。", "Switching to built-in workspaces will not overwrite this profile's models or nodes."),
+                palette: palette
+            )
+        }
+    }
+
+    func comfyWorkspaceProfileDisplayName(_ profile: String) -> String {
+        let normalized = StudioViewModel.normalizeComfyWorkspaceProfile(profile)
+        switch normalized {
+        case "simpai":
+            return L("SimpAI 全能工作台", "SimpAI Studio")
+        case "allinone":
+            return L("全能整合", "All-in-One")
+        case "h3":
+            return "MiniMax H3"
+        case "qwen21":
+            return "Qwen 2.1"
+        case "sdxl":
+            return L("SDXL 工作区", "SDXL Workspace")
+        default:
+            return normalized
+        }
+    }
+
     @ViewBuilder
     func comfyUIWorkspaceSection(palette: StudioPalette) -> some View {
-        let modelSubfolders = [
-            ("diffusion_models", L("diffusion_models (DiT / 视频主干模型)", "diffusion_models (DiT / Video Backbones)")),
-            ("checkpoints", L("checkpoints (完整大模型)", "checkpoints (Full Checkpoints)")),
-            ("loras", L("loras (LoRA 风格/运镜微调)", "loras (Style & Camera LoRAs)")),
-            ("vae", L("vae (3D 视频 / 图像 VAE)", "vae (3D Video / Image VAE)")),
-            ("text_encoders", L("text_encoders (UMT5 / Qwen / CLIP 编码器)", "text_encoders (UMT5 / Qwen / CLIP)")),
-            ("clip_vision", L("clip_vision (首尾帧 / 图生视频视觉编码器)", "clip_vision (I2V / FLF2V Vision Encoders)")),
-            ("controlnet", L("controlnet (姿态 / 深度 / VACE 控制)", "controlnet (Pose / Depth / VACE)")),
-            ("upscale_models", L("upscale_models (高清超分放大)", "upscale_models (Super-Resolution Upscalers)")),
-            ("audio_encoders", L("audio_encoders (音频驱动 / 配音节点)", "audio_encoders (Audio-Driven / Foley Nodes)")),
-            ("gguf", L("gguf (量化视频/图像主干)", "gguf (Quantized Video / Image Backbones)"))
+        if vm.taskModeId == "comfy_assets" {
+            comfyWeightDownloaderCard(palette: palette)
+            comfyQuickFoldersCard(palette: palette, defaultExpandRecentOutputs: true)
+        } else {
+            comfyCanvasHeroCard(palette: palette)
+            comfyQuickFoldersCard(palette: palette, defaultExpandRecentOutputs: false)
+        }
+    }
+
+    func comfyQuickFoldersCard(palette: StudioPalette, defaultExpandRecentOutputs: Bool = false) -> some View {
+        let ready = vm.isConnected && !vm.normalizedBaseURL.isEmpty
+        let tiles: [(id: String, zh: String, en: String, subZh: String, subEn: String, icon: String, color: Color)] = [
+            ("output", "输出目录", "Output", "已生成原图/视频直看直下", "Generated outputs direct view", "photo.on.rectangle.angled", .blue),
+            ("temp", "临时预览", "Temp", "预览草图与中间结果", "Temp preview images", "bolt.horizontal.circle", .orange),
+            ("input", "输入目录", "Input", "拖入上传参考图/垫图", "Drag & upload input images", "square.and.arrow.down", .teal),
+            ("checkpoints", "checkpoints 模型", "Checkpoints", "底模与大模型文件", "Base model weights", "shippingbox", .yellow),
+            ("loras", "lora 模型目录", "LoRAs", "LoRA 与微调权重", "LoRA weights", "sparkles", .purple),
+            ("comfy_root", "ComfyUI 主目录", "ComfyUI Root", "节点、配置与完整工作目录", "Full ComfyUI workspace", "folder.fill", .indigo)
+        ]
+        let extraPills: [(id: String, zh: String, en: String, icon: String)] = [
+            ("workflows", "工作流目录", "Workflows", "point.3.connected.trianglepath.dotted"),
+            ("diffusion_models", "diffusion_models", "Diffusion Models", "cpu"),
+            ("drive", "云盘持久化", "Drive Storage", "externaldrive.badge.icloud")
         ]
 
-        // 1. 核心画布拉起与全屏浏览器入口卡片
-        WorkspaceCard(
+        return WorkspaceCard(
+            title: L("快速文件夹（云端直达）", "Quick Folders (Cloud Direct)"),
+            subtitle: L(
+                "直接读取云端磁盘里的真实文件，不经过 Image Gallery 缓存；点击任意目录即可在浏览器免密打开缩略图、预览大图、单张/打包下载或拖拽上传",
+                "Reads real cloud disk files directly (bypassing Image Gallery cache) with auto-auth preview, original download & drag-upload"
+            ),
+            icon: "folder.badge.gearshape",
+            trailing: AnyView(
+                HStack(spacing: 6) {
+                    StatusDot(color: ready ? .green : .secondary.opacity(0.45))
+                    Text(ready ? L("随时可用", "Ready") : L("等待连接实例", "Connect GPU First"))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(ready ? Color.green : .secondary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(Capsule().fill(Color.primary.opacity(0.06)))
+            )
+        ) {
+            VStack(alignment: .leading, spacing: 10) {
+                LazyVGrid(
+                    columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3),
+                    spacing: 10
+                ) {
+                    ForEach(tiles, id: \.id) { tile in
+                        Button {
+                            vm.openQuickFolderInBrowser(tile.id)
+                        } label: {
+                            HStack(spacing: 10) {
+                                RoundedRectangle(cornerRadius: 8)
+                                    .fill(tile.color.opacity(0.14))
+                                    .frame(width: 34, height: 34)
+                                    .overlay(
+                                        Image(systemName: tile.icon)
+                                            .font(.system(size: 15, weight: .semibold))
+                                            .foregroundStyle(tile.color)
+                                    )
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(L(tile.zh, tile.en))
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text(L(tile.subZh, tile.subEn))
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 9)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10)
+                                    .fill(Color.primary.opacity(0.035))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10)
+                                    .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!ready)
+                        .opacity(ready ? 1.0 : 0.55)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Text(L("更多目录：", "More:"))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    ForEach(extraPills, id: \.id) { pill in
+                        Button {
+                            vm.openQuickFolderInBrowser(pill.id)
+                        } label: {
+                            Label(L(pill.zh, pill.en), systemImage: pill.icon)
+                                .font(.system(size: 11, weight: .medium))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(Capsule().fill(Color.primary.opacity(0.05)))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!ready)
+                    }
+                    Spacer()
+                }
+
+                Divider()
+                    .opacity(0.6)
+
+                QuickFoldersRecentOutputsDrawer(
+                    vm: vm,
+                    palette: palette,
+                    defaultExpanded: defaultExpandRecentOutputs
+                )
+            }
+        }
+    }
+
+    func comfyCanvasHeroCard(palette: StudioPalette) -> some View {
+        let comfyStatusLower = vm.displayComfyStatusMessage.lowercased()
+        let comfyStatusHasError = comfyStatusLower.contains("失败") || comfyStatusLower.contains("错误")
+            || comfyStatusLower.contains("failed") || comfyStatusLower.contains("error")
+            || comfyStatusLower.contains("无效") || comfyStatusLower.contains("invalid")
+        let tunnelWaiting = vm.comfyRunning && vm.comfyPublicURL.isEmpty && !vm.sshForwardActive
+
+        return WorkspaceCard(
             title: L("云端 ComfyUI 全屏节点画布", "Cloud ComfyUI Fullscreen Node Canvas"),
             subtitle: L(
-                "预装 ComfyUI + ComfyUI-Manager + VideoHelperSuite，自动复用 EasyColab 的 G4 保活、显存/内存/磁盘折线监控与自动休眠",
-                "Preinstalled with ComfyUI + ComfyUI-Manager + VideoHelperSuite, sharing EasyColab's G4 keep-alive, live VRAM/RAM/Disk telemetry & idle auto-sleep"
+                "预装 ComfyUI + ComfyUI-Manager + VideoHelperSuite，自动复用 EasyColab 的多卡保活、显存/内存/磁盘折线监控与自动休眠",
+                "Preinstalled with ComfyUI + ComfyUI-Manager + VideoHelperSuite, sharing EasyColab's multi-GPU keep-alive, live VRAM/RAM/Disk telemetry & idle auto-sleep"
             ),
             icon: "point.3.connected.trianglepath.dotted",
             trailing: AnyView(
                 HStack(spacing: 6) {
-                    StatusDot(color: vm.comfyRunning ? .green : (vm.comfyStarting ? .orange : .secondary.opacity(0.45)))
-                    Text(vm.comfyRunning
-                         ? (vm.comfyQueueRunning > 0
-                            ? L("队列渲染中 (\(vm.comfyQueueRunning) 运行 / \(vm.comfyQueuePending) 排队)",
-                                "Rendering (\(vm.comfyQueueRunning) active / \(vm.comfyQueuePending) queued)")
-                            : L("画布在线待命", "Canvas Ready"))
-                         : (vm.comfyStarting ? L("正在部署启动...", "Starting...") : L("未启动", "Stopped")))
+                    StatusDot(color: vm.isComfyWorkspaceSwitching
+                              ? .orange
+                              : (vm.comfyRunning
+                                 ? (tunnelWaiting ? .orange : .green)
+                                 : (vm.comfyStarting ? .orange : .secondary.opacity(0.45))))
+                    Text(vm.isComfyWorkspaceSwitching
+                         ? L("正在切换工作区...", "Switching Workspace...")
+                         : (vm.comfyRunning
+                            ? (tunnelWaiting
+                               ? L("在线 · 等待隧道", "Running · Tunnel Waiting")
+                               : (vm.comfyQueueRunning > 0
+                                  ? L("队列渲染中 (\(vm.comfyQueueRunning) 运行 / \(vm.comfyQueuePending) 排队)",
+                                      "Rendering (\(vm.comfyQueueRunning) active / \(vm.comfyQueuePending) queued)")
+                                  : L("画布在线待命", "Canvas Ready")))
+                            : (vm.comfyStarting ? L("正在部署启动...", "Starting...") : L("未启动", "Stopped"))))
                         .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(vm.comfyRunning ? Color.green : (vm.comfyStarting ? Color.orange : .secondary))
+                        .foregroundStyle(
+                            !vm.isComfyWorkspaceSwitching && vm.comfyRunning && !tunnelWaiting
+                                ? Color.green
+                                : ((vm.isComfyWorkspaceSwitching || tunnelWaiting || vm.comfyStarting) ? Color.orange : .secondary)
+                        )
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
@@ -93,69 +354,622 @@ extension MainStudioView {
             )
         ) {
             VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 10) {
-                    if vm.comfyRunning && !vm.comfyPublicURL.isEmpty {
-                        Button {
-                            vm.openComfyUIInBrowser()
-                        } label: {
-                            HStack(spacing: 7) {
-                                Image(systemName: "safari.fill")
-                                Text(L("在浏览器打开全屏节点画布", "Open Fullscreen Canvas in Browser"))
-                                    .font(.headline)
+                if vm.activeSelectedSession != nil || vm.localCanvasProxyPort != nil {
+                    HStack(spacing: 8) {
+                        if let session = vm.activeSelectedSession {
+                            HStack(spacing: 5) {
+                                Image(systemName: "cpu")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(Color.accentColor)
+                                Text(L("当前操作实例：", "Active Instance:"))
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                                Text("\(session.resolvedDisplayName) (#\(session.shortTag))")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
                             }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
 
-                        Button {
-                            copyToPasteboard(
-                                vm.comfyPublicURL,
-                                tip: L("已复制 ComfyUI 公网画布地址到剪贴板", "Copied ComfyUI public canvas URL to clipboard")
-                            )
-                        } label: {
-                            Label(L("复制画布链接", "Copy Canvas URL"), systemImage: "doc.on.doc")
-                                .padding(.vertical, 8)
-                        }
-                        .controlSize(.large)
+                        Spacer(minLength: 4)
 
-                        Button {
-                            Task { await vm.startRemoteComfyUI(forceRestart: true, autoOpenBrowser: false) }
-                        } label: {
-                            Label(L("重启生效", "Restart"), systemImage: "arrow.clockwise")
-                                .padding(.vertical, 8)
-                        }
-                        .controlSize(.large)
-                        .disabled(vm.comfyStarting)
-                        .help(L(
-                            "在 Manager 安装新自定义节点后可点击一键重启并自动持久化至云盘",
-                            "Restart ComfyUI after installing custom nodes in Manager and auto-sync to Google Drive"
-                        ))
-                    } else {
-                        Button {
-                            Task { await vm.startRemoteComfyUI(forceRestart: false, autoOpenBrowser: true) }
-                        } label: {
-                            HStack(spacing: 8) {
-                                if vm.comfyStarting {
-                                    ProgressView().controlSize(.small)
+                        if vm.isSimpAIProfileSelected {
+                            HStack(spacing: 5) {
+                                Image(systemName: vm.sshForwardActive ? "bolt.shield.fill" : "lock.shield.fill")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(Color.green)
+                                if vm.sshForwardActive {
+                                    Text(L("私密 SSH 直连 · 127.0.0.1:\(vm.sshMainDisplayPort) / \(vm.sshComfyDisplayPort)", "Private SSH Direct · 127.0.0.1:\(vm.sshMainDisplayPort) / \(vm.sshComfyDisplayPort)"))
+                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                        .textSelection(.enabled)
+                                } else if let mainPort = vm.simpaiMainProxyPort {
+                                    let comfyStr = vm.simpaiComfyProxyPort.map { " / :\($0)" } ?? ""
+                                    Text(L("本地加密反代 · 127.0.0.1:\(mainPort)\(comfyStr)", "Encrypted Local Proxy · 127.0.0.1:\(mainPort)\(comfyStr)"))
+                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                        .textSelection(.enabled)
                                 } else {
-                                    Image(systemName: "bolt.circle.fill")
+                                    Text(L("本地加密反代待命", "Encrypted Local Proxy Standby"))
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(.secondary)
                                 }
-                                Text(vm.comfyStarting
-                                     ? L("正在部署云端 ComfyUI 并恢复 Google Drive 软链与节点...",
-                                         "Deploying Cloud ComfyUI & restoring Google Drive symlinks and custom nodes...")
-                                     : (vm.isConnected
-                                        ? L("一键拉起云端 ComfyUI 并在浏览器打开全屏画布", "Deploy & Open Fullscreen Cloud ComfyUI Canvas")
-                                        : L("请先在左侧唤醒或连接 G4 实例", "Wake or connect a G4 instance on the left first")))
-                                    .font(.headline)
                             }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(Color.green.opacity(0.10)))
+                            .help(vm.sshForwardActive
+                                  ? L("当前通过本机到 Colab 的私密 SSH 加密通道直连（无密码弹窗、不经公网隧道限速）",
+                                      "Connected directly over private SSH port forwarding (no password prompt, no public tunnel limits)")
+                                  : L("当前通过本机 127.0.0.1 加密反代访问公网隧道，已自动注入密码与防跨站保护",
+                                      "Accessing via 127.0.0.1 encrypted local proxy with auto-auth and origin protection"))
+                        } else if let port = vm.localCanvasProxyPort {
+                            HStack(spacing: 5) {
+                                Image(systemName: "network")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(Color.green)
+                                Text(L("本机画布代理 127.0.0.1:\(port)", "Local Canvas Proxy 127.0.0.1:\(port)"))
+                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                    .textSelection(.enabled)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(Color.green.opacity(0.10)))
+                            .help(L(
+                                "与浏览器标签页地址栏 http://127.0.0.1:\(port)/ 一一对应，多卡并发时可一眼区分",
+                                "Matches browser tab http://127.0.0.1:\(port)/ so you can distinguish multi-GPU tabs at a glance"
+                            ))
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
-                        .disabled(!vm.isConnected || vm.comfyStarting)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(palette.inputFill))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.cardBorder, lineWidth: 0.6))
+                }
+                HStack(spacing: 10) {
+                    Text(L("独立工作区", "Workspace"))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    let activeWorkspaceTag = StudioViewModel.normalizeComfyWorkspaceProfile(vm.comfyWorkspaceProfile)
+                    Picker(
+                        "",
+                        selection: Binding(
+                            get: { activeWorkspaceTag },
+                            set: { newProf in
+                                guard !vm.isComfyWorkspaceSwitching else { return }
+                                let normalized = StudioViewModel.normalizeComfyWorkspaceProfile(newProf)
+                                guard normalized != StudioViewModel.normalizeComfyWorkspaceProfile(vm.comfyWorkspaceProfile) else { return }
+                                if vm.comfyRunning || vm.comfyStarting {
+                                    pendingProfileSwitchTarget = normalized
+                                    showProfileSwitchConfirm = true
+                                } else {
+                                    Task { await vm.switchComfyWorkspaceProfile(normalized) }
+                                }
+                            }
+                        )
+                    ) {
+                        Text(L("SimpAI 全能工作台", "SimpAI Studio")).tag("simpai")
+                        Text(L("全能整合", "All-in-One")).tag("allinone")
+                        Text(L("SDXL 工作区", "SDXL Workspace")).tag("sdxl")
+                        Text("MiniMax H3").tag("h3")
+                        Text("Qwen 2.1").tag("qwen21")
+                        if !StudioViewModel.builtInComfyWorkspaceProfiles.contains(activeWorkspaceTag) {
+                            Text(comfyWorkspaceProfileDisplayName(activeWorkspaceTag)).tag(activeWorkspaceTag)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 680)
+                    .disabled(vm.isComfyWorkspaceSwitching)
+                    if vm.isComfyWorkspaceSwitching {
+                        ProgressView()
+                            .controlSize(.mini)
+                    }
+                    Spacer()
+                }
+
+                HStack(spacing: 16) {
+                    Toggle(isOn: $vm.autoStartComfyOnWake) {
+                        Text(vm.isSimpAIProfileSelected
+                             ? L("开机自动启动 SimpAI 工作台", "Auto-start SimpAI Studio on wake")
+                             : L("开机自动启动 ComfyUI", "Auto-start ComfyUI on wake"))
+                            .font(.system(size: 12))
+                    }
+                    .toggleStyle(.checkbox)
+                    .help(L(
+                        "开启后：仅在选中 ComfyUI 工作台时，点击唤醒实例会在后台自动启动所选工作区（选中其他大模型时不会抢占）",
+                        "When enabled: waking an instance auto-starts the selected studio workspace only when ComfyUI Studio is active"
+                    ))
+
+                    Toggle(isOn: $vm.prewarmComfyModelsOnStart) {
+                        Text(L("启动时预热主模型", "Prewarm primary models on start"))
+                            .font(.system(size: 12))
+                    }
+                    .toggleStyle(.checkbox)
+                    .help(L(
+                        "开启后：无论是开机自启还是手动启动 ComfyUI，都会同步将当前工作区主模型预读到 RAMDisk / 本地高速盘，首图秒进显存",
+                        "When enabled: prewarms primary models into RAMDisk / local SSD whenever ComfyUI starts (on wake or manually)"
+                    ))
+                    Spacer(minLength: 0)
+                }
+
+                if StudioViewModel.normalizeComfyWorkspaceProfile(vm.comfyWorkspaceProfile) == "allinone" {
+                    comfyAllInOnePrewarmSelectorSection(palette: palette)
+                }
+
+                if !vm.comfyPrewarmMessage.isEmpty {
+                    HStack(spacing: 6) {
+                        if vm.comfyPrewarmState == "warming" {
+                            ProgressView()
+                                .controlSize(.mini)
+                        }
+                        Text(stripEmoji(localizeServerText(vm.comfyPrewarmMessage)))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(
+                                vm.comfyPrewarmState == "done"
+                                    ? Color.green
+                                    : (vm.comfyPrewarmState == "warming" || vm.comfyPrewarmState == "error" ? Color.orange : .secondary)
+                            )
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Text(L("HF 高速底模仓库", "HF Fast Repo"))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                    TextField("username/easycolab-models", text: $vm.comfyHFModelRepo)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
+                        .font(.system(size: 11, design: .monospaced))
+                        .frame(maxWidth: 220)
+
+                    Text("HF Token")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                    SecureField(
+                        vm.localConfigHasHFToken
+                            ? L("已读取本机配置（可覆盖）", "Local config loaded (override)")
+                            : L("可选 hf_... (自动保存)", "Optional hf_..."),
+                        text: $vm.hfToken
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+                    .font(.system(size: 11, design: .monospaced))
+                    .frame(maxWidth: 165)
+
+                    Text(vm.hfTokenPillTitle)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            vm.hasEffectiveHFToken
+                                ? Color.green.opacity(0.15)
+                                : Color.secondary.opacity(0.12)
+                        )
+                        .foregroundStyle(
+                            vm.hasEffectiveHFToken
+                                ? Color.green
+                                : Color.secondary
+                        )
+                        .clipShape(Capsule())
+                        .help(L(
+                            "支持在此处直接输入 HF Token，或由 ~/.config/easycolab/hf_mirror.json / ~/.cache/huggingface/token 自动读取",
+                            "Enter your HF Token right here, or load automatically from ~/.config/easycolab/hf_mirror.json or ~/.cache/huggingface/token"
+                        ))
+                    Spacer(minLength: 0)
+                }
+                .onAppear {
+                    vm.refreshLocalHFTokenDetection()
+                }
+
+                if vm.isSimpAIProfileSelected {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if !vm.isComfyWorkspaceSwitching && vm.comfyRunning && (!vm.comfyPublicURL.isEmpty || vm.sshForwardActive) {
+                            HStack(spacing: 10) {
+                                Button {
+                                    vm.openSimpAIMainInBrowser()
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        if vm.openingBrowserServiceKey == "simpai_main" {
+                                            ProgressView().controlSize(.small)
+                                        } else {
+                                            Image(systemName: "sparkles.rectangle.stack.fill")
+                                        }
+                                        Text(L("打开 SimpAI 主界面", "Open SimpAI Main UI"))
+                                            .font(.headline)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.large)
+                                .disabled(!vm.isConnected || vm.isComfyWorkspaceSwitching || vm.openingBrowserServiceKey == "simpai_main")
+
+                                Button {
+                                    vm.openSimpAICanvasInBrowser()
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        if vm.openingBrowserServiceKey == "simpai_canvas" {
+                                            ProgressView().controlSize(.small)
+                                        } else {
+                                            Image(systemName: "rectangle.3.group.fill")
+                                        }
+                                        Text(L("打开无限画布", "Open Infinite Canvas"))
+                                            .font(.headline)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.indigo)
+                                .controlSize(.large)
+                                .disabled(!vm.isConnected || vm.isComfyWorkspaceSwitching || vm.openingBrowserServiceKey == "simpai_canvas")
+
+                                Button {
+                                    vm.openSimpAIEmbeddedComfyInBrowser()
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        if vm.openingBrowserServiceKey == "simpai_comfy" {
+                                            ProgressView().controlSize(.small)
+                                        } else {
+                                            Image(systemName: "point.3.connected.trianglepath.dotted")
+                                        }
+                                        Text(L("打开内置 ComfyUI", "Open Embedded ComfyUI"))
+                                            .font(.headline)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.large)
+                                .disabled(!vm.isConnected || vm.isComfyWorkspaceSwitching || !vm.isSimpAIEmbeddedComfyReady || vm.openingBrowserServiceKey == "simpai_comfy")
+                                .help(L(
+                                    "与 SimpAI 主界面同时运行在同一实例上，已融合 All-in-One 全套节点与 89 份工作流",
+                                    "Runs simultaneously alongside SimpAI Main UI with merged All-in-One nodes & 89 workflows"
+                                ))
+                            }
+
+                            HStack(spacing: 8) {
+                                Button {
+                                    Task { await vm.toggleForgeNeo() }
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        if vm.forgeNeoStarting || vm.isTogglingForgeNeo {
+                                            ProgressView().controlSize(.mini)
+                                        } else {
+                                            Image(systemName: vm.forgeNeoRunning ? "stop.circle.fill" : "flame.fill")
+                                        }
+                                        Text(
+                                            vm.forgeNeoStarting
+                                            ? L("正在启动 Forge Neo...", "Starting Forge Neo...")
+                                            : (vm.forgeNeoRunning
+                                               ? L("停止 Forge Neo", "Stop Forge Neo")
+                                               : L("启动 Forge Neo", "Start Forge Neo"))
+                                        )
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(!vm.isConnected || vm.isTogglingForgeNeo || vm.isComfyWorkspaceSwitching)
+
+                                if vm.forgeNeoRunning && !vm.isComfyWorkspaceSwitching && (!vm.forgeNeoURL.isEmpty || (vm.sshForwardActive && vm.sshForwardPorts["forge_neo"] != nil)) {
+                                    Button {
+                                        vm.openForgeNeoInBrowser()
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            if vm.openingBrowserServiceKey == "forge_neo" {
+                                                ProgressView().controlSize(.mini)
+                                            } else {
+                                                Image(systemName: "safari.fill")
+                                            }
+                                            Text(L("打开 Forge Neo", "Open Forge Neo"))
+                                        }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(.teal)
+                                    .controlSize(.small)
+                                    .disabled(!vm.isConnected || vm.isComfyWorkspaceSwitching || vm.openingBrowserServiceKey == "forge_neo")
+                                }
+
+                                Button {
+                                    Task { await vm.freeRemoteComfyUIVRAM() }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        if vm.isFreeingComfyVRAM {
+                                            ProgressView().controlSize(.mini)
+                                        } else {
+                                            Image(systemName: "memorychip")
+                                        }
+                                        Text(L("释放显存", "Free VRAM"))
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(!vm.isConnected || !vm.comfyRunning || vm.isFreeingComfyVRAM || vm.isComfyWorkspaceSwitching)
+
+                                Button {
+                                    Task { await vm.syncSimpAIStateNow() }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        if vm.isSyncingSimpAIState {
+                                            ProgressView().controlSize(.mini)
+                                        } else {
+                                            Image(systemName: "icloud.and.arrow.up")
+                                        }
+                                        Text(L("立即同步云盘状态", "Sync Drive State"))
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(!vm.isConnected || vm.isSyncingSimpAIState || vm.isComfyWorkspaceSwitching)
+
+                                Spacer(minLength: 4)
+
+                                Button {
+                                    Task { await vm.startRemoteComfyUI(forceRestart: true, autoOpenBrowser: false) }
+                                } label: {
+                                    Label(L("重启生效", "Restart"), systemImage: "arrow.clockwise")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(!vm.isConnected || vm.comfyStarting || vm.isComfyWorkspaceSwitching)
+
+                                Button {
+                                    Task { await vm.stopRemoteComfyUI() }
+                                } label: {
+                                    Label(L("停止", "Stop"), systemImage: "stop.fill")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(!vm.isConnected || vm.comfyStarting || vm.isComfyWorkspaceSwitching)
+                            }
+
+                            if vm.forgeNeoRunning || vm.forgeNeoStarting || !vm.forgeNeoStatus.isEmpty {
+                                HStack(spacing: 6) {
+                                    StatusDot(color: vm.forgeNeoRunning ? .green : (vm.forgeNeoStarting ? .orange : .secondary.opacity(0.5)))
+                                    Text(
+                                        !vm.forgeNeoStatus.isEmpty
+                                        ? stripEmoji(localizeServerText(vm.forgeNeoStatus))
+                                        : (vm.forgeNeoRunning
+                                           ? L("Forge Neo 已在线（共享 SDXL 与 LoRA 模型库）", "Forge Neo online (sharing SDXL & LoRA library)")
+                                           : L("正在启动 Forge Neo...", "Starting Forge Neo..."))
+                                    )
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    Spacer(minLength: 0)
+                                }
+                            }
+                        } else if !vm.isComfyWorkspaceSwitching && vm.comfyRunning && vm.comfyPublicURL.isEmpty {
+                            HStack(spacing: 10) {
+                                Button {
+                                    Task { await vm.startRemoteComfyUI(forceRestart: true, autoOpenBrowser: true) }
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: "arrow.triangle.2.circlepath")
+                                        Text(L("隧道重连中 · 点击重建 SimpAI 访问通道", "Tunnel Reconnecting · Click to Rebuild SimpAI Links"))
+                                            .font(.headline)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.large)
+                                .disabled(!vm.isConnected || vm.comfyStarting || vm.isComfyWorkspaceSwitching)
+
+                                Button {
+                                    Task { await vm.stopRemoteComfyUI() }
+                                } label: {
+                                    Label(L("停止", "Stop"), systemImage: "stop.fill")
+                                        .padding(.vertical, 8)
+                                }
+                                .controlSize(.large)
+                                .disabled(!vm.isConnected || vm.comfyStarting || vm.isComfyWorkspaceSwitching)
+                            }
+                        } else {
+                            Button {
+                                Task { await vm.startRemoteComfyUI(forceRestart: false, autoOpenBrowser: true) }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    if vm.comfyStarting || vm.isComfyWorkspaceSwitching {
+                                        ProgressView().controlSize(.small)
+                                    } else {
+                                        Image(systemName: "bolt.circle.fill")
+                                    }
+                                    Text(vm.isComfyWorkspaceSwitching
+                                         ? L("正在安全停止旧工作区并切换至 SimpAI 工作台...",
+                                             "Safely stopping previous workspace & switching to SimpAI Studio...")
+                                         : (vm.comfyStarting
+                                            ? L("正在部署 SimpAI 全能工作台并恢复云盘状态与模型...",
+                                                "Deploying SimpAI Studio & restoring Drive state and shared models...")
+                                            : (vm.isConnected
+                                               ? L("一键拉起 SimpAI 全能工作台（主界面 + 无限画布 + 内置 ComfyUI）",
+                                                   "Deploy & Start SimpAI Studio (Main UI + Infinite Canvas + Embedded ComfyUI)")
+                                               : L("请先在左侧唤醒或连接 GPU 实例", "Wake or connect a GPU instance on the left first"))))
+                                        .font(.headline)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.large)
+                            .disabled(!vm.isConnected || vm.comfyStarting || vm.isComfyWorkspaceSwitching)
+                        }
+                    }
+                } else {
+                    HStack(spacing: 10) {
+                        if !vm.isComfyWorkspaceSwitching && vm.comfyRunning && !vm.comfyPublicURL.isEmpty {
+                            Button {
+                                vm.openComfyUIInBrowser()
+                            } label: {
+                                HStack(spacing: 7) {
+                                    if vm.openingBrowserServiceKey == "comfy_main" {
+                                        ProgressView().controlSize(.small)
+                                    } else {
+                                        Image(systemName: "safari.fill")
+                                    }
+                                    Text(L("在浏览器打开全屏节点画布", "Open Fullscreen Canvas in Browser"))
+                                        .font(.headline)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.large)
+                            .disabled(!vm.isConnected || vm.isComfyWorkspaceSwitching || vm.openingBrowserServiceKey == "comfy_main")
+
+                            Button {
+                                copyToPasteboard(
+                                    vm.comfyPublicURL,
+                                    tip: L("已复制 ComfyUI 公网画布地址到剪贴板", "Copied ComfyUI public canvas URL to clipboard")
+                                )
+                            } label: {
+                                Label(L("复制画布链接", "Copy Canvas URL"), systemImage: "doc.on.doc")
+                                    .padding(.vertical, 8)
+                            }
+                            .controlSize(.large)
+                            .disabled(vm.isComfyWorkspaceSwitching)
+
+                            Button {
+                                Task { await vm.startRemoteComfyUI(forceRestart: true, autoOpenBrowser: false) }
+                            } label: {
+                                Label(L("重启生效", "Restart"), systemImage: "arrow.clockwise")
+                                    .padding(.vertical, 8)
+                            }
+                            .controlSize(.large)
+                            .disabled(!vm.isConnected || vm.comfyStarting || vm.isComfyWorkspaceSwitching)
+                            .help(L(
+                                "在 Manager 安装新自定义节点后可点击一键重启并自动持久化至云盘",
+                                "Restart ComfyUI after installing custom nodes in Manager and auto-sync to Google Drive"
+                            ))
+                        } else if !vm.isComfyWorkspaceSwitching && vm.comfyRunning && vm.comfyPublicURL.isEmpty {
+                            Button {
+                                Task { await vm.startRemoteComfyUI(forceRestart: true, autoOpenBrowser: true) }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "arrow.triangle.2.circlepath")
+                                    Text(L("隧道重连中 · 点击重建公网画布链接", "Tunnel Reconnecting · Click to Rebuild Canvas URL"))
+                                        .font(.headline)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.large)
+                            .disabled(!vm.isConnected || vm.comfyStarting || vm.isComfyWorkspaceSwitching)
+
+                            Button {
+                                Task { await vm.stopRemoteComfyUI() }
+                            } label: {
+                                Label(L("停止画布", "Stop"), systemImage: "stop.fill")
+                                    .padding(.vertical, 8)
+                            }
+                            .controlSize(.large)
+                            .disabled(!vm.isConnected || vm.comfyStarting || vm.isComfyWorkspaceSwitching)
+                        } else {
+                            Button {
+                                Task { await vm.startRemoteComfyUI(forceRestart: false, autoOpenBrowser: true) }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    if vm.comfyStarting || vm.isComfyWorkspaceSwitching {
+                                        ProgressView().controlSize(.small)
+                                    } else {
+                                        Image(systemName: "bolt.circle.fill")
+                                    }
+                                    Text(vm.isComfyWorkspaceSwitching
+                                         ? L("正在安全停止旧工作区并切换工作区...",
+                                             "Safely stopping previous workspace & switching...")
+                                         : (vm.comfyStarting
+                                            ? L("正在部署云端 ComfyUI 并恢复 Google Drive 软链与节点...",
+                                                "Deploying Cloud ComfyUI & restoring Google Drive symlinks and custom nodes...")
+                                            : (vm.isConnected
+                                               ? L("一键拉起云端 ComfyUI 并在浏览器打开全屏画布", "Deploy & Open Fullscreen Cloud ComfyUI Canvas")
+                                               : L("请先在左侧唤醒或连接 GPU 实例", "Wake or connect a GPU instance on the left first"))))
+                                        .font(.headline)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.large)
+                            .disabled(!vm.isConnected || vm.comfyStarting || vm.isComfyWorkspaceSwitching)
+                        }
+                    }
+                }
+
+                if vm.isConnected {
+                    HStack(spacing: 8) {
+                        Label(L("画布登录凭据", "Canvas Login"), systemImage: "lock.shield")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+
+                        Text(L("账号: easycolab", "User: easycolab"))
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.primary.opacity(0.88))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(Color.primary.opacity(0.06)))
+                            .textSelection(.enabled)
+
+                        Button {
+                            guard !vm.adminPassword.isEmpty else { return }
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(vm.adminPassword, forType: .string)
+                            copiedWorkspacePasswordFeedback = true
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                                copiedWorkspacePasswordFeedback = false
+                            }
+                        } label: {
+                            if copiedWorkspacePasswordFeedback {
+                                Label(L("已复制", "Copied"), systemImage: "checkmark")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(.green)
+                            } else {
+                                Label(L("复制密码", "Copy Password"), systemImage: "key.fill")
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(vm.adminPassword.isEmpty)
+                        .help(L(
+                            "复制管理密码到剪贴板（在其他设备打开公网画布链接时使用；本机点「打开画布」已自动免密）",
+                            "Copy management password to clipboard for other devices (not needed when opening from this Mac)"
+                        ))
+
+                        if !vm.adminPassword.isEmpty {
+                            let modeBadge = vm.isSimpAIProfileSelected
+                                ? (vm.sshForwardActive
+                                   ? L("私密 SSH 直连", "Private SSH Direct")
+                                   : (vm.simpaiMainProxyPort.map {
+                                       L("本地加密反代 :\($0)", "Encrypted Proxy :\($0)")
+                                   } ?? L("本地加密反代", "Encrypted Local Proxy")))
+                                : (vm.localCanvasProxyPort.map {
+                                    L("本机免密 :\($0)", "Auto-auth :\($0)")
+                                } ?? L("本机点开自动免密", "Auto-auth on this Mac"))
+                            HStack(spacing: 4) {
+                                Image(systemName: vm.sshForwardActive ? "bolt.shield.fill" : "checkmark.shield.fill")
+                                    .font(.system(size: 10.5))
+                                Text(modeBadge)
+                                    .font(.system(size: 10.5, weight: .semibold))
+                            }
+                            .foregroundStyle(.green)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(Color.green.opacity(0.12)))
+                            .help(vm.sshForwardActive
+                                  ? L("已开启私密 SSH 端口转发，本地浏览器直连云端端口，免密码且不走公网隧道",
+                                      "Private SSH port forwarding active — direct encrypted access without public tunnel overhead")
+                                  : L("本机打开画布会通过 127.0.0.1 本地加密反代自动注入登录凭据；公网链接在外部仍受密码保护",
+                                      "Opening from this Mac injects credentials via a 127.0.0.1 encrypted proxy while keeping the public tunnel protected"))
+                        }
+
+                        Spacer(minLength: 0)
                     }
                 }
 
@@ -164,12 +978,16 @@ extension MainStudioView {
                 }
 
                 HStack(spacing: 8) {
-                    Image(systemName: vm.comfyRunning ? "checkmark.shield.fill" : "info.circle")
+                    Image(systemName: comfyStatusHasError
+                          ? "exclamationmark.triangle.fill"
+                          : (vm.comfyRunning ? "checkmark.shield.fill" : "info.circle"))
                         .font(.system(size: 12))
-                        .foregroundStyle(vm.comfyRunning ? Color.green : Color.accentColor)
+                        .foregroundStyle(comfyStatusHasError
+                                         ? Color.orange
+                                         : (vm.comfyRunning ? Color.green : Color.accentColor))
                     Text(vm.displayComfyStatusMessage)
                         .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(comfyStatusHasError ? Color.orange : .secondary)
                         .lineLimit(2)
                     Spacer()
                     if vm.comfyRunning && !vm.comfyPublicURL.isEmpty {
@@ -184,8 +1002,191 @@ extension MainStudioView {
                 .background(RoundedRectangle(cornerRadius: 8).fill(palette.inputFill))
             }
         }
+        .alert(
+            L("切换独立工作区并停止当前画布？", "Switch Workspace & Stop Active Canvas?"),
+            isPresented: $showProfileSwitchConfirm,
+            presenting: pendingProfileSwitchTarget
+        ) { targetProf in
+            Button(L("取消", "Cancel"), role: .cancel) {
+                pendingProfileSwitchTarget = nil
+            }
+            Button(L("停止并切换", "Stop & Switch"), role: .destructive) {
+                pendingProfileSwitchTarget = nil
+                Task { await vm.switchComfyWorkspaceProfile(targetProf) }
+            }
+        } message: { targetProf in
+            let targetLabel = comfyWorkspaceProfileDisplayName(targetProf)
+            Text(L(
+                "当前 ComfyUI 服务正在运行或启动中，切换至「\(targetLabel)」将同步数据、停止当前 ComfyUI 服务并关闭已有画布。",
+                "ComfyUI is currently running or starting. Switching to \(targetLabel) will sync data, stop the active ComfyUI server, and close the active canvas."
+            ))
+        }
+    }
 
-        // 2. 新手零门槛预置图生视频 / 首尾帧运镜工作流包卡片
+    func comfyDedicatedWorkspaceNoteCard(
+        title: String,
+        subtitle: String,
+        icon: String = "sparkles.rectangle.stack",
+        badge: String,
+        primaryText: String,
+        secondaryText: String,
+        palette: StudioPalette
+    ) -> some View {
+        WorkspaceCard(
+            title: title,
+            subtitle: subtitle,
+            icon: icon,
+            trailing: AnyView(
+                Text(badge)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3.5)
+                    .background(Capsule().fill(Color.accentColor.opacity(0.12)))
+            )
+        ) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "info.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.top, 1)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(primaryText)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Text(secondaryText)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(11)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 9).fill(palette.inputFill))
+                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(palette.cardBorder, lineWidth: 0.7))
+            }
+        }
+    }
+
+    func comfySimpAIWorkspaceNoteCard(palette: StudioPalette) -> some View {
+        comfyDedicatedWorkspaceNoteCard(
+            title: L(
+                "SimpAI 全能工作台（105+ 预设 + 无限画布 + 内置 ComfyUI + Forge Neo）",
+                "SimpAI Studio (105+ Presets + Infinite Canvas + Embedded ComfyUI + Forge Neo)"
+            ),
+            subtitle: L(
+                "绑定 EasyColab_SimpAI 目录：主界面、无限画布与内置 ComfyUI 同时在线，直接共享已有云盘大模型",
+                "Mapped to EasyColab_SimpAI — Main UI, Infinite Canvas & Embedded ComfyUI run together sharing existing Drive models"
+            ),
+            badge: L("SimpAI 全能台", "SimpAI Studio"),
+            primaryText: L(
+                "当前处于 SimpAI 全能工作台：包含 105+ 开箱即用预设与无限画布、与主界面同时在线的内置 ComfyUI（已融合 All-in-One 全套 15 个独家节点与 89 份工作流），以及可随时按需开关的 Forge Neo 界面。",
+                "You are in SimpAI Studio: 105+ turnkey presets and Infinite Canvas, simultaneous Embedded ComfyUI (merged with all 15 All-in-One nodes & 89 workflows), plus on-demand Forge Neo."
+            ),
+            secondaryText: L(
+                "已有 Qwen 2.1、SDXL 与 MiniMax H3 云盘大模型直接共享挂载不占双倍空间；新下载模型、成片、图库与设置自动持久化到 /content/drive/MyDrive/EasyColab_SimpAI，原有独立工作区保持完整隔离。",
+                "Existing Qwen 2.1, SDXL & MiniMax H3 Drive weights are shared directly with zero double storage; new downloads, renders, gallery DB & settings persist to /content/drive/MyDrive/EasyColab_SimpAI while keeping original workspaces intact."
+            ),
+            palette: palette
+        )
+    }
+
+    func comfyAllInOneWorkspaceNoteCard(palette: StudioPalette) -> some View {
+        comfyDedicatedWorkspaceNoteCard(
+            title: L(
+                "全能整合工作区（Qwen 2.1 + SDXL + MiniMax H3 一体化）",
+                "All-in-One Unified Workspace (Qwen 2.1 + SDXL + MiniMax H3)"
+            ),
+            subtitle: L(
+                "绑定 EasyColab_AllInOne 目录，合并全部常用插件与工作流，直接共享原有三个目录的模型不占双倍空间",
+                "Mapped to EasyColab_AllInOne — unifies plugins & workflows while sharing existing Drive models with zero duplication"
+            ),
+            badge: L("全能整合", "All-in-One"),
+            primaryText: L(
+                "当前处于全能整合工作区：已自动绑定 /content/drive/MyDrive/EasyColab_AllInOne 目录，合并了 Qwen 2.1、SDXL 与 MiniMax H3 的自定义节点和工作流；所有大模型权重均直接共享挂载原有三个工作区云盘目录，不额外占用双倍存储空间。",
+                "You are in the All-in-One Unified Workspace: mapped to /content/drive/MyDrive/EasyColab_AllInOne, combining custom nodes and workflows from Qwen 2.1, SDXL, and MiniMax H3 while mounting existing Drive model folders directly with zero double storage."
+            ),
+            secondaryText: L(
+                "原有的「Qwen 2.1」「MiniMax H3」与「SDXL 工作区」三个独立工作区仍完整保留、互不影响，你可随时在上方切回任意单一工作区。",
+                "Your original 'Qwen 2.1', 'MiniMax H3', and 'SDXL Workspace' directories remain completely intact and isolated — switch back anytime above."
+            ),
+            palette: palette
+        )
+    }
+
+    func comfySDXLWorkspaceNoteCard(palette: StudioPalette) -> some View {
+        comfyDedicatedWorkspaceNoteCard(
+            title: L(
+                "SDXL 主力工作区（云盘自动持久化）",
+                "SDXL Main Workspace (Drive Persistent)"
+            ),
+            subtitle: L(
+                "绑定 Google Drive EasyColab_ComfyUI 独立目录，仅加载你自己的与收集导入的工作流",
+                "Mapped to EasyColab_ComfyUI on Google Drive — keeps only your own and imported workflows"
+            ),
+            badge: "SDXL",
+            primaryText: L(
+                "当前处于 SDXL 主力工作区：已自动绑定 /content/drive/MyDrive/EasyColab_ComfyUI 目录，所有个人工作流、自定义节点、Lora 与模型权重均跨实例持久化保存。",
+                "You are in the SDXL Main Workspace: mapped to /content/drive/MyDrive/EasyColab_ComfyUI with automatic cross-session persistence for your workflows, custom nodes, LoRAs & checkpoints."
+            ),
+            secondaryText: L(
+                "可在上方随时切换「全能整合」「Qwen 2.1」「MiniMax H3」或「SDXL 工作区」，各独立工作区的模型、工作流与输出互不干扰。",
+                "Switch between 'All-in-One', 'Qwen 2.1', 'MiniMax H3', and 'SDXL Workspace' above anytime — individual workspaces remain cleanly isolated."
+            ),
+            palette: palette
+        )
+    }
+
+    func comfyH3WorkspaceNoteCard(palette: StudioPalette) -> some View {
+        comfyDedicatedWorkspaceNoteCard(
+            title: L(
+                "MiniMax H3 独立工作区（图像 + 有声视频）",
+                "MiniMax H3 Dedicated Workspace (Image + Audio-Video)"
+            ),
+            subtitle: L(
+                "使用隔离的 EasyColab_H3 目录，按当前显卡自动匹配模型精度与默认工作流",
+                "Uses an isolated EasyColab_H3 directory with automatic GPU precision & workflow selection"
+            ),
+            badge: L("H3 专属", "H3 Direct"),
+            primaryText: L(
+                "当前处于 MiniMax H3 独立工作区：已自动绑定 /content/drive/MyDrive/EasyColab_H3 目录，会根据显卡显存自动适配精度（24G L4 用 GGUF 量化，40G+ 用 INT8，80G/96G G4 自动启用原版 BF16 满血画质），并内置图像与有声视频工作流。",
+                "You are in the MiniMax H3 dedicated workspace: mapped to /content/drive/MyDrive/EasyColab_H3 with automatic GPU precision selection (GGUF on 24G L4, INT8 on 40G+, native BF16 on 80G/96G G4) and built-in image & audio-video workflows."
+            ),
+            secondaryText: L(
+                "可在上方随时切换「全能整合」「Qwen 2.1」或「SDXL 工作区」，各独立工作区模型与工作流完全隔离。",
+                "Switch between 'All-in-One', 'Qwen 2.1', and 'SDXL Workspace' above anytime; individual models and workflows stay isolated."
+            ),
+            palette: palette
+        )
+    }
+
+    func comfyQwen21WorkspaceNoteCard(palette: StudioPalette) -> some View {
+        comfyDedicatedWorkspaceNoteCard(
+            title: L(
+                "Qwen 2.1 独立工作区（个人与精选工作流）",
+                "Qwen 2.1 Dedicated Workspace (Custom Image Workflows)"
+            ),
+            subtitle: L(
+                "使用隔离的 EasyColab_Qwen21 目录，按当前显卡自动匹配量化精度",
+                "Uses an isolated EasyColab_Qwen21 directory with automatic GPU precision selection"
+            ),
+            badge: L("Qwen 2.1 专属", "Qwen 2.1"),
+            primaryText: L(
+                "当前处于 Qwen 2.1 独立工作区：已自动绑定 /content/drive/MyDrive/EasyColab_Qwen21 目录，会根据显卡自动适配模型精度（24G L4 使用 int8_convrot 高速出图，A100 40G/80G 及 G4 96G 启用原生 bf16 高精度）。",
+                "You are in the Qwen 2.1 dedicated workspace: mapped to /content/drive/MyDrive/EasyColab_Qwen21 with automatic GPU precision selection (int8_convrot on 24G L4 vs native bf16 on A100 40G/80G & 96G G4)."
+            ),
+            secondaryText: L(
+                "可在上方随时切换「全能整合」「MiniMax H3」或「SDXL 工作区」，仅保留你自己的和外部导入的工作流。",
+                "Switch between 'All-in-One', 'MiniMax H3', and 'SDXL Workspace' above anytime — keeping only your own and imported workflows."
+            ),
+            palette: palette
+        )
+    }
+
+    func comfyPresetPacksCard(palette: StudioPalette) -> some View {
         WorkspaceCard(
             title: L(
                 "预置图生视频 / 首尾帧运镜工作流包（一键配齐模型与中文画布）",
@@ -244,9 +1245,18 @@ extension MainStudioView {
                 }
             }
         }
+    }
 
-        // 3. Google Drive 自动软链持久化矩阵卡片
-        WorkspaceCard(
+    func comfyDrivePersistenceCard(palette: StudioPalette) -> some View {
+        let lastSyncText: String? = {
+            guard vm.comfyLastSyncTS > 0 else { return nil }
+            let d = Date(timeIntervalSince1970: TimeInterval(vm.comfyLastSyncTS))
+            let df = DateFormatter()
+            df.dateFormat = "HH:mm:ss"
+            return df.string(from: d)
+        }()
+
+        return WorkspaceCard(
             title: L("Google Drive 自动软链与跨实例持久化", "Google Drive Auto-Symlink Persistence Across Instances"),
             subtitle: L(
                 "新开 G4 实例自动挂载恢复自定义节点（含自动补齐 Python requirements.txt 依赖）、模型权重与工作流，免重复安装",
@@ -255,19 +1265,27 @@ extension MainStudioView {
             icon: "externaldrive.badge.icloud",
             trailing: AnyView(
                 Button {
-                    Task { await vm.syncRemoteComfyUIToDrive() }
+                    Task {
+                        if vm.isSimpAIProfileSelected {
+                            await vm.syncSimpAIStateNow()
+                        } else {
+                            await vm.syncRemoteComfyUIToDrive()
+                        }
+                    }
                 } label: {
                     HStack(spacing: 4) {
-                        if vm.comfySyncingDrive {
+                        if vm.comfySyncingDrive || vm.isSyncingSimpAIState {
                             ProgressView().controlSize(.mini)
                         } else {
                             Image(systemName: "arrow.triangle.2.circlepath")
                         }
-                        Text(vm.comfySyncingDrive ? L("正在同步...", "Syncing...") : L("立即同步至云盘", "Sync to Drive Now"))
+                        Text((vm.comfySyncingDrive || vm.isSyncingSimpAIState)
+                             ? L("正在同步...", "Syncing...")
+                             : L("立即同步至云盘", "Sync to Drive Now"))
                     }
                 }
                 .controlSize(.small)
-                .disabled(!vm.isConnected || vm.comfySyncingDrive)
+                .disabled(!vm.isConnected || vm.comfySyncingDrive || vm.isSyncingSimpAIState || vm.isComfyWorkspaceSwitching)
             )
         ) {
             VStack(alignment: .leading, spacing: 10) {
@@ -304,15 +1322,36 @@ extension MainStudioView {
                         .foregroundStyle(.primary)
                         .textSelection(.enabled)
                     Spacer()
+                    if let syncStr = lastSyncText {
+                        Text(L("上次同步 \(syncStr)", "Last sync \(syncStr)"))
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                        Text("·")
+                            .foregroundStyle(.secondary)
+                    }
                     Text(vm.displayComfyPersistenceLabel)
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(vm.comfyDrivePersisted ? Color.green : .secondary)
                 }
             }
         }
+    }
 
-        // 4. 8 线程极速下载权重直达 ComfyUI 云盘目录
-        WorkspaceCard(
+    func comfyWeightDownloaderCard(palette: StudioPalette) -> some View {
+        let modelSubfolders = [
+            ("diffusion_models", L("diffusion_models (DiT / 视频主干模型)", "diffusion_models (DiT / Video Backbones)")),
+            ("checkpoints", L("checkpoints (完整大模型)", "checkpoints (Full Checkpoints)")),
+            ("loras", L("loras (LoRA 风格/运镜微调)", "loras (Style & Camera LoRAs)")),
+            ("vae", L("vae (3D 视频 / 图像 VAE)", "vae (3D Video / Image VAE)")),
+            ("text_encoders", L("text_encoders (UMT5 / Qwen / CLIP 编码器)", "text_encoders (UMT5 / Qwen / CLIP)")),
+            ("clip_vision", L("clip_vision (首尾帧 / 图生视频视觉编码器)", "clip_vision (I2V / FLF2V Vision Encoders)")),
+            ("controlnet", L("controlnet (姿态 / 深度 / VACE 控制)", "controlnet (Pose / Depth / VACE)")),
+            ("upscale_models", L("upscale_models (高清超分放大)", "upscale_models (Super-Resolution Upscalers)")),
+            ("audio_encoders", L("audio_encoders (音频驱动 / 配音节点)", "audio_encoders (Audio-Driven / Foley Nodes)")),
+            ("gguf", L("gguf (量化视频/图像主干)", "gguf (Quantized Video / Image Backbones)"))
+        ]
+
+        return WorkspaceCard(
             title: L("8 线程极速下载权重至 ComfyUI 云盘目录", "8-Thread High-Speed Weight Downloader to ComfyUI Drive"),
             subtitle: L(
                 "比浏览器单线程快 5~10 倍，下载完成后自动软链落盘至 Google Drive；在 ComfyUI 画布按 R 键即可刷新选用",
@@ -385,8 +1424,9 @@ extension MainStudioView {
                 }
             }
         }
+    }
 
-        // 5. ComfyUI 云端输出成片库 + 本地预览联动
+    func comfyOutputsSplitSection(palette: StudioPalette) -> some View {
         HStack(alignment: .top, spacing: 14) {
             mediaPreviewCard
 
@@ -517,7 +1557,7 @@ extension MainStudioView {
 
     func comfyPresetPackRow(_ pack: ComfyPresetPackItem, palette: StudioPalette) -> some View {
         let isInstallingThis = vm.comfyInstallingPackId == pack.id
-        let isAnyBusy = vm.comfyDownloadingWeight || !vm.comfyInstallingPackId.isEmpty || vm.comfyStarting
+        let isAnyBusy = vm.comfyDownloadingWeight || !vm.comfyInstallingPackId.isEmpty || vm.comfyStarting || vm.isComfyWorkspaceSwitching
         let isPrimaryRecommended = pack.id == "wan22_i2v_flf2v"
 
         return VStack(alignment: .leading, spacing: 9) {
@@ -680,6 +1720,9 @@ extension MainStudioView {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
         vm.statusMessage = tip
+        if vm.activeModelSpec.modality == .comfyUI {
+            vm.comfyStatusMessage = tip
+        }
     }
 
     func apiGatewaySection(palette: StudioPalette) -> some View {
@@ -687,15 +1730,16 @@ extension MainStudioView {
         let openaiBase = "\(baseHost)/v1"
         let anthropicBase = baseHost
         let displayKey = vm.apiKeyEnabled ? vm.apiAccessKey : "sk-no-key-required"
-        let activeLLMRepo: String = {
-            if vm.selectedModelId == "qwen38_27b_gguf" { return "unsloth/Qwen3.8-27B-GGUF" }
-            if vm.selectedModelId == "qwen38_27b" { return "Qwen/Qwen3.8-27B" }
-            if vm.loadedModelIds.contains("qwen38_27b_gguf") && !vm.loadedModelIds.contains("qwen38_27b") {
-                return "unsloth/Qwen3.8-27B-GGUF"
+        let activeLLMSpec: OpenModelSpec? = {
+            if vm.activeModelSpec.modality == .llmVLM {
+                return vm.activeModelSpec
             }
-            return "Qwen/Qwen3.8-27B"
+            return vm.allAvailableModels.first(where: {
+                $0.modality == .llmVLM && vm.loadedModelIds.contains($0.id)
+            })
         }()
-        let activeLLMDisplayName = activeLLMRepo.contains("GGUF") ? "Qwen3.8-27B-GGUF" : "Qwen3.8-27B"
+        let activeLLMRepo = activeLLMSpec?.repoId ?? "Qwen/Qwen3.8-27B"
+        let activeLLMDisplayName = activeLLMSpec?.name ?? "Qwen3.8-27B"
 
         let samplePrompt1 = L("用三句话解释量子纠缠，并展示思考过程", "Explain quantum entanglement in 3 sentences with reasoning")
         let samplePrompt2 = L("帮我设计一个高并发网关架构", "Design a high-concurrency API gateway architecture")
@@ -806,12 +1850,13 @@ extension MainStudioView {
                             }
                         Button(L("同步到云端", "Sync to Cloud")) {
                             Task {
-                                await vm.syncApiKeyToColab()
-                                vm.statusMessage = L("API 密钥已同步更新至 Colab 云端网关。", "API Key synced to Colab cloud gateway.")
+                                if await vm.syncApiKeyToColab() {
+                                    vm.statusMessage = L("API 密钥已同步更新至 Colab 云端网关。", "API Key synced to Colab cloud gateway.")
+                                }
                             }
                         }
                         .controlSize(.small)
-                        .disabled(!vm.isConnected)
+                        .disabled(!vm.isConnected || vm.apiAccessKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                         Button(L("重新生成", "Regenerate")) {
                             vm.regenerateApiKey()
@@ -1006,6 +2051,50 @@ extension MainStudioView {
                 Spacer()
 
                 HStack(spacing: 8) {
+                    if let session = vm.activeSelectedSession {
+                        HStack(spacing: 4) {
+                            Image(systemName: "cpu")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("\(session.resolvedDisplayName) #\(session.shortTag)")
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(Color.accentColor.opacity(0.11)))
+                        .help(L("当前正在操作的云端 GPU 实例", "Currently selected cloud GPU instance"))
+                    }
+
+                    if vm.activeModelSpec.modality == .comfyUI {
+                        if vm.isSimpAIProfileSelected, vm.sshForwardActive {
+                            Text("SSH 127.0.0.1:\(vm.sshMainDisplayPort)")
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.green)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(Capsule().fill(Color.green.opacity(0.10)))
+                                .lineLimit(1)
+                                .help(L(
+                                    "当前已启用私密 SSH 端口转发，直接安全访问 SimpAI、无限画布与内置 ComfyUI",
+                                    "Private SSH port forwarding active for SimpAI, Infinite Canvas & Embedded ComfyUI"
+                                ))
+                        } else if let port = vm.localCanvasProxyPort {
+                            Text("127.0.0.1:\(port)")
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(Capsule().fill(palette.inputFill))
+                                .overlay(Capsule().strokeBorder(palette.cardBorder, lineWidth: 0.8))
+                                .lineLimit(1)
+                                .help(L(
+                                    "当前卡对应的本机免密画布代理端口（多卡时每张卡独立端口）",
+                                    "Local auto-auth proxy port for the selected GPU"
+                                ))
+                        }
+                    }
+
                     if vm.loadedModelIds.count > 1 {
                         HStack(spacing: 4) {
                             Image(systemName: "square.stack.3d.up.fill")
@@ -1020,12 +2109,37 @@ extension MainStudioView {
                     }
 
                     HStack(spacing: 6) {
-                        StatusDot(color: vm.isSelectedModelLoadedInVRAM ? .green : .secondary.opacity(0.5))
-                        Text(vm.isSelectedModelLoadedInVRAM
-                             ? L("显存已就绪", "Ready in VRAM")
-                             : L("待加载至显存", "Not Loaded in VRAM"))
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(vm.isSelectedModelLoadedInVRAM ? Color.green : Color.secondary)
+                        if vm.activeModelSpec.modality == .comfyUI {
+                            StatusDot(color: vm.isComfyWorkspaceSwitching
+                                      ? .orange
+                                      : (vm.comfyRunning ? .green : (vm.comfyStarting ? .orange : .secondary.opacity(0.5))))
+                            Text(vm.isComfyWorkspaceSwitching
+                                 ? L("正在切换工作区...", "Switching Workspace...")
+                                 : (vm.comfyRunning
+                                    ? (vm.isSimpAIProfileSelected
+                                       ? L("SimpAI 在线运行中", "SimpAI Running")
+                                       : L("画布在线运行中", "ComfyUI Running"))
+                                    : (vm.comfyStarting
+                                       ? (vm.isSimpAIProfileSelected
+                                          ? L("正在启动 SimpAI...", "SimpAI Starting...")
+                                          : L("正在启动画布...", "ComfyUI Starting..."))
+                                       : (vm.isSimpAIProfileSelected
+                                          ? L("SimpAI 未启动", "SimpAI Stopped")
+                                          : L("画布未启动", "ComfyUI Stopped")))))
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(
+                                    !vm.isComfyWorkspaceSwitching && vm.comfyRunning
+                                        ? Color.green
+                                        : ((vm.isComfyWorkspaceSwitching || vm.comfyStarting) ? Color.orange : Color.secondary)
+                                )
+                        } else {
+                            StatusDot(color: vm.isSelectedModelLoadedInVRAM ? .green : .secondary.opacity(0.5))
+                            Text(vm.isSelectedModelLoadedInVRAM
+                                 ? L("显存已就绪", "Ready in VRAM")
+                                 : L("待加载至显存", "Not Loaded in VRAM"))
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(vm.isSelectedModelLoadedInVRAM ? Color.green : Color.secondary)
+                        }
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
@@ -1712,4 +2826,103 @@ extension MainStudioView {
         }
     }
 
+}
+
+private struct QuickFoldersRecentOutputsDrawer: View {
+    @ObservedObject var vm: StudioViewModel
+    let palette: StudioPalette
+    let defaultExpanded: Bool
+    @State private var isExpanded: Bool = false
+    @State private var initialized: Bool = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "film.stack")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                    Text(L("最近成片直拉（一键拉回 Mac）", "Quick Pull Recent Outputs to Mac"))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Text("\(vm.comfyRecentOutputs.count)")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(Color.primary.opacity(0.06)))
+                    Spacer()
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                if vm.comfyRecentOutputs.isEmpty {
+                    Text(L(
+                        "当前工作区生成的图片与视频会显示在此；也可点上方「输出目录」浏览全部工作区。",
+                        "Outputs from the active workspace appear here; open 'Output' above to browse all workspaces."
+                    ))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 4)
+                } else {
+                    ScrollView {
+                        VStack(spacing: 5) {
+                            ForEach(vm.comfyRecentOutputs.prefix(12)) { item in
+                                HStack(spacing: 8) {
+                                    Image(systemName: item.media_type == "video" ? "film" : "photo")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(Color.accentColor)
+                                        .frame(width: 18)
+                                    Text(item.filename)
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer(minLength: 4)
+                                    Text("\(fmt(item.size_mb ?? 0, 1)) MB")
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                    Button {
+                                        Task { await vm.downloadComfyOutputToMac(item) }
+                                    } label: {
+                                        if vm.comfyPullingOutputRelPath == item.rel_path {
+                                            ProgressView().controlSize(.mini)
+                                        } else {
+                                            Image(systemName: "arrow.down.to.line.compact")
+                                                .font(.system(size: 11.5, weight: .semibold))
+                                        }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                    .disabled(vm.comfyPullingOutputRelPath != nil)
+                                    .help(L("一键拉取至 Mac 本地 Movies/EasyColab 目录", "Pull directly to local Movies/EasyColab folder"))
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(RoundedRectangle(cornerRadius: 7).fill(palette.inputFill))
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 190)
+                }
+            }
+        }
+        .onAppear {
+            if !initialized {
+                isExpanded = defaultExpanded
+                initialized = true
+            }
+        }
+        .compatOnChange(of: defaultExpanded) { newValue in
+            isExpanded = newValue
+        }
+    }
 }

@@ -15,14 +15,28 @@ struct MainStudioView: View {
     @State var openaiSnippetTab: Int = 0
     @State var anthropicSnippetTab: Int = 0
     @State var showRightLogPanel: Bool = true
+    @State var copiedPasswordFeedback: Bool = false
+    @State var copiedWorkspacePasswordFeedback: Bool = false
+    @State var pendingProfileSwitchTarget: String? = nil
+    @State var showProfileSwitchConfirm: Bool = false
+    @State var showGPUOrderPopover: Bool = false
 
     var isTaskStreaming: Bool {
         vm.isWakingColab
+            || vm.isDisconnecting
+            || vm.isSwitchingGoogleAccount
             || vm.isDownloadingWeights
             || vm.isLoadingModel
             || vm.isUnloadingModel
             || vm.isGenerating
+            || vm.isComfyWorkspaceSwitching
             || vm.comfyStarting
+            || vm.comfyPrewarmState == "warming"
+            || vm.isTriggeringComfyPrewarm
+            || vm.isFreeingComfyVRAM
+            || vm.forgeNeoStarting
+            || vm.isTogglingForgeNeo
+            || vm.isSyncingSimpAIState
             || vm.comfyDownloadingWeight
             || vm.comfySyncingDrive
             || vm.comfyQueueRunning > 0
@@ -88,6 +102,9 @@ struct MainStudioView: View {
             AddCustomHFModelMacSheet(vm: vm)
         }
         .onAppear {
+            DispatchQueue.main.async {
+                NSApp.keyWindow?.makeFirstResponder(nil)
+            }
             if !UserDefaults.standard.bool(forKey: "hasSeenOnboardingGuide_v1") {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                     vm.openOnboardingGuide(step: 0)
@@ -106,6 +123,30 @@ struct MainStudioView: View {
             Text(L(
                 "账号下所有运行中的 Colab GPU 实例将被销毁，计费立即归零。",
                 "All active Colab GPU runtimes under your account will be terminated and CU billing will stop immediately."
+            ))
+        }
+        .alert(
+            L("释放单个 Colab 实例？", "Release This Colab Instance?"),
+            isPresented: Binding(
+                get: { vm.pendingReleaseSession != nil },
+                set: { presented in
+                    if !presented {
+                        vm.pendingReleaseSession = nil
+                    }
+                }
+            ),
+            presenting: vm.pendingReleaseSession
+        ) { target in
+            Button(L("取消", "Cancel"), role: .cancel) {
+                vm.pendingReleaseSession = nil
+            }
+            Button(L("仅释放此卡", "Release This GPU"), role: .destructive) {
+                Task { await vm.releaseSingleInstance(target) }
+            }
+        } message: { target in
+            Text(L(
+                "仅销毁「\(target.resolvedDisplayName) (#\(target.shortTag))」，其余运行中的云端实例与画布不受影响。",
+                "Only \"\(target.resolvedDisplayName) (#\(target.shortTag))\" will be terminated. Other running cloud GPUs and canvases will not be affected."
             ))
         }
     }
@@ -204,6 +245,11 @@ struct MainStudioView: View {
         HStack(spacing: 10) {
             HStack(spacing: 6) {
                 StatusDot(color: vm.isConnected ? .green : .secondary.opacity(0.45))
+                let activeShortTag: String = {
+                    guard let sel = vm.activeSelectedSession,
+                          vm.activeCloudSessions.count > 1 else { return "" }
+                    return " #\(sel.shortTag)"
+                }()
                 let ramTag = vm.ramTotalGB > 0
                     ? L(" · 内存 \(fmt(vm.ramUsedGB, 1))/\(fmt(vm.ramTotalGB, 0))G", " · RAM \(fmt(vm.ramUsedGB, 1))/\(fmt(vm.ramTotalGB, 0))G")
                     : ""
@@ -211,8 +257,8 @@ struct MainStudioView: View {
                     ? L(" · 磁盘可用 \(fmt(vm.diskFreeGB, 1))/\(fmt(vm.diskTotalGB, 0))G", " · Disk Free \(fmt(vm.diskFreeGB, 1))/\(fmt(vm.diskTotalGB, 0))G")
                     : ""
                 Text(vm.isConnected
-                     ? L("\(vm.displayGpuName) · 显存 \(fmt(vm.vramUsedGB, 1))/\(fmt(vm.vramTotalGB, 0))G\(ramTag)\(diskTag)",
-                         "\(vm.displayGpuName) · VRAM \(fmt(vm.vramUsedGB, 1))/\(fmt(vm.vramTotalGB, 0))G\(ramTag)\(diskTag)")
+                     ? L("\(vm.displayGpuName)\(activeShortTag) · 显存 \(fmt(vm.vramUsedGB, 1))/\(fmt(vm.vramTotalGB, 0))G\(ramTag)\(diskTag)",
+                         "\(vm.displayGpuName)\(activeShortTag) · VRAM \(fmt(vm.vramUsedGB, 1))/\(fmt(vm.vramTotalGB, 0))G\(ramTag)\(diskTag)")
                      : L("开源多模型云端工作台", "Open Multi-Model Cloud Studio"))
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.secondary)
@@ -308,7 +354,7 @@ struct MainStudioView: View {
 
             Button {
                 copyToPasteboard(
-                    vm.liveConsoleLines.map(localizeConsoleLine).joined(separator: "\n"),
+                    vm.liveConsoleLines.map { stripEmoji(localizeConsoleLine($0)) }.joined(separator: "\n"),
                     tip: L("已复制全部运行日志到剪贴板", "Copied all run logs to clipboard")
                 )
             } label: {
@@ -343,9 +389,13 @@ struct MainStudioView: View {
                 SidebarCard(
                     title: L("Colab 算力实例", "Colab Compute Instance"),
                     icon: "cpu",
-                    badge: vm.isConnected ? L("在线", "Online") : L("离线", "Offline")
+                    badge: vm.isConnected
+                        ? (vm.activeCloudSessions.count > 1
+                           ? L("\(vm.activeCloudSessions.count) 台在线", "\(vm.activeCloudSessions.count) Online")
+                           : L("在线", "Online"))
+                        : L("离线", "Offline")
                 ) {
-                    colabConnectionRows
+                    colabConnectionRows(palette: palette)
                 }
 
                 SidebarCard(
@@ -356,11 +406,9 @@ struct MainStudioView: View {
                 }
 
                 SidebarCard(
-                    title: L("开源模型中心", "Open Model Center"),
+                    title: L("云端工作台", "Cloud Studio"),
                     icon: "square.stack.3d.up",
-                    badge: vm.loadedModelIds.isEmpty
-                        ? "HF \(vm.allAvailableModels.count)"
-                        : L("共驻 \(vm.loadedModelIds.count) 模型", "\(vm.loadedModelIds.count) in VRAM")
+                    badge: vm.comfyRunning ? L("画布在线", "Canvas Live") : "ComfyUI"
                 ) {
                     openModelHubRows(palette: palette)
                 }
@@ -382,11 +430,13 @@ struct MainStudioView: View {
     }
 
     @ViewBuilder
-    var colabConnectionRows: some View {
+    func colabConnectionRows(palette: StudioPalette) -> some View {
         HStack(spacing: 6) {
             Text(L("Google 账号", "Google Account"))
-                .font(.callout)
+                .font(.system(size: 12))
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .fixedSize()
             Spacer(minLength: 4)
             Text(vm.displayAccountLabel)
                 .font(.system(size: 11.5, weight: .medium))
@@ -396,14 +446,46 @@ struct MainStudioView: View {
                 .help(vm.accountEmail.isEmpty ? L("当前 Google 账号状态", "Google account connection status") : vm.displayAccountLabel)
 
             if vm.cliLoggedIn {
-                Button(L("刷新", "Refresh")) { Task { await vm.refreshOfficialColabAccountUsage() } }
+                Button(L("刷新", "Refresh")) { Task { await vm.refreshOfficialColabAccountUsage(userInitiated: true) } }
                     .controlSize(.small)
+                    .fixedSize()
 
                 Menu {
+                    if !vm.savedGoogleAccounts.isEmpty {
+                        ForEach(vm.savedGoogleAccounts) { acc in
+                            let isCurrent = (acc.active == true)
+                                || acc.email.caseInsensitiveCompare(vm.accountEmail) == .orderedSame
+                            Button {
+                                Task { await vm.switchSavedGoogleAccount(acc.email) }
+                            } label: {
+                                Label(
+                                    vm.compactSavedAccountLabel(acc),
+                                    systemImage: isCurrent ? "checkmark.circle.fill" : "person.crop.circle"
+                                )
+                            }
+                            .disabled(isCurrent || vm.isSwitchingGoogleAccount)
+                        }
+                        Divider()
+                    }
                     Button {
                         Task { await vm.startGoogleOAuthLogin(switchingAccount: true) }
                     } label: {
-                        Label(L("切换 Google 账号...", "Switch Google Account..."), systemImage: "arrow.triangle.2.circlepath")
+                        Label(L("添加 / 登录其他账号...", "Add / Sign In Another Account..."), systemImage: "person.badge.plus")
+                    }
+                    .disabled(vm.isSwitchingGoogleAccount)
+                    if !vm.savedGoogleAccounts.isEmpty {
+                        Menu {
+                            ForEach(vm.savedGoogleAccounts) { acc in
+                                Button(role: .destructive) {
+                                    Task { await vm.removeSavedGoogleAccount(acc.email) }
+                                } label: {
+                                    Label(vm.displaySavedAccountLabel(acc.email), systemImage: "trash")
+                                }
+                            }
+                        } label: {
+                            Label(L("忘记已记住账号", "Forget Saved Account"), systemImage: "person.crop.circle.badge.minus")
+                        }
+                        .disabled(vm.isSwitchingGoogleAccount)
                     }
                     Divider()
                     Button(role: .destructive) {
@@ -411,15 +493,51 @@ struct MainStudioView: View {
                     } label: {
                         Label(L("退出当前账号", "Sign Out"), systemImage: "rectangle.portrait.and.arrow.right")
                     }
+                    .disabled(vm.isSwitchingGoogleAccount)
                 } label: {
-                    Text(L("换号", "Account"))
+                    Text(vm.isSwitchingGoogleAccount ? L("切换中", "Switching") : L("换号", "Account"))
                 }
                 .controlSize(.small)
                 .fixedSize()
-                .help(L("切换其他 Google 账号或退出当前绑定", "Switch to another Google account or sign out"))
+                .disabled(vm.isSwitchingGoogleAccount)
+                .help(L("一键切换已记住的 Google 账号、添加新号或退出", "1-click switch saved Google accounts, add account, or sign out"))
+            } else if !vm.savedGoogleAccounts.isEmpty {
+                Menu {
+                    ForEach(vm.savedGoogleAccounts) { acc in
+                        Button {
+                            Task { await vm.switchSavedGoogleAccount(acc.email) }
+                        } label: {
+                            Label(vm.compactSavedAccountLabel(acc), systemImage: "person.crop.circle")
+                        }
+                        .disabled(vm.isSwitchingGoogleAccount)
+                    }
+                    Divider()
+                    Button {
+                        Task { await vm.startGoogleOAuthLogin() }
+                    } label: {
+                        Label(L("登录新 Google 账号...", "Sign In New Google Account..."), systemImage: "person.badge.plus")
+                    }
+                    Menu {
+                        ForEach(vm.savedGoogleAccounts) { acc in
+                            Button(role: .destructive) {
+                                Task { await vm.removeSavedGoogleAccount(acc.email) }
+                            } label: {
+                                Label(vm.displaySavedAccountLabel(acc.email), systemImage: "trash")
+                            }
+                        }
+                    } label: {
+                        Label(L("忘记已记住账号", "Forget Saved Account"), systemImage: "person.crop.circle.badge.minus")
+                    }
+                } label: {
+                    Text(vm.isSwitchingGoogleAccount ? L("登录中", "Signing in") : L("绑定", "Bind"))
+                }
+                .controlSize(.small)
+                .fixedSize()
+                .disabled(vm.isSwitchingGoogleAccount)
             } else {
                 Button(L("绑定", "Bind")) { Task { await vm.startGoogleOAuthLogin() } }
                     .controlSize(.small)
+                    .fixedSize()
             }
         }
 
@@ -431,53 +549,170 @@ struct MainStudioView: View {
                     prompt: Text(L("粘贴浏览器显示的授权码", "Paste auth code from browser"))
                 )
                     .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
                 Button(L("确认", "Confirm")) { Task { await vm.submitGoogleOAuthCode() } }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
+                    .fixedSize()
                 Button(L("取消", "Cancel")) {
                     vm.showOAuthCodeInput = false
                     vm.oauthCodeText = ""
                 }
                 .controlSize(.small)
+                .fixedSize()
             }
         }
 
         if vm.cliLoggedIn {
-            HStack(spacing: 8) {
-                Picker(L("机型", "GPU"), selection: $vm.wakeGPUChoice) {
-                    Text("G4 · PRO 6000").tag("G4")
-                    Text("H100 · 80GB").tag("H100")
-                    Text("A100 · 80GB").tag("A100")
-                    Text("L4 · 24GB").tag("L4")
-                    Text("T4 · 16GB").tag("T4")
+            let existingCount = max(vm.activeCloudSessions.count, vm.activeVMCount)
+            let isFirstCard = vm.activeCloudSessions.isEmpty && vm.activeVMCount == 0
+
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 6) {
+                    FullWidthPopUpButton(
+                        items: vm.enabledGPUSpecs.map { (id: $0.id, title: $0.pickerLabel) },
+                        selection: $vm.wakeGPUChoice
+                    )
+                    .frame(maxWidth: .infinity)
+                    .help(L(
+                        "仅显示已开启的显卡；点击右侧按钮可自定义上下排序及开关",
+                        "Shows enabled GPUs only; click the button on the right to reorder or toggle cards"
+                    ))
+
+                    Button {
+                        showGPUOrderPopover.toggle()
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .fixedSize()
+                    .help(L(
+                        "调整显卡上下排序与开关（自动按序申请将按此顺序持续循环申请）",
+                        "Reorder or toggle GPUs (used by Continuous Priority Auto-Request)"
+                    ))
+                    .popover(isPresented: $showGPUOrderPopover, arrowEdge: .trailing) {
+                        gpuPriorityConfigPopover(palette: palette)
+                    }
                 }
-                .labelsHidden()
-                .frame(width: 138)
-                .help(L(
-                    "默认推荐 G4 (NVIDIA RTX PRO 6000 Blackwell · 96GB 显存)",
-                    "Recommended: G4 (NVIDIA RTX PRO 6000 Blackwell · 96GB VRAM)"
-                ))
+
+                if vm.isWakingColab {
+                    HStack(spacing: 6) {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text(vm.isAutoFallbackWake
+                                 ? (vm.autoWakeRound > 0
+                                    ? L("持续申请中 · 第 \(vm.autoWakeRound) 轮", "Auto-trying · Round \(vm.autoWakeRound)")
+                                    : L("持续按序申请中...", "Auto-requesting..."))
+                                 : L("唤醒部署中...", "Deploying..."))
+                                .font(.system(size: 12, weight: .medium))
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 5)
+                        .padding(.horizontal, 8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(Color.accentColor.opacity(colorScheme == .dark ? 0.18 : 0.10))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .strokeBorder(Color.accentColor.opacity(0.32), lineWidth: 0.8)
+                        )
+
+                        Button(role: .destructive) {
+                            vm.cancelActiveWake()
+                        } label: {
+                            Text(vm.isAutoFallbackWake ? L("停止", "Stop") : L("取消", "Cancel"))
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.regular)
+                        .fixedSize()
+                        .help(vm.isAutoFallbackWake
+                              ? L("停止持续申请流程", "Stop active GPU wake attempt")
+                              : L("终止当前唤醒申请流程", "Cancel current GPU wake attempt"))
+                    }
+                } else {
+                    HStack(spacing: 6) {
+                        Button {
+                            Task { await vm.wakeColabHeadless() }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: isFirstCard ? "bolt" : "plus.rectangle.on.rectangle")
+                                    .font(.system(size: 10.5))
+                                Text(isFirstCard
+                                     ? L("申请选中卡", "Wake Selected")
+                                     : L("借选中卡", "Borrow Selected"))
+                                    .font(.system(size: 12, weight: .medium))
+                                    .lineLimit(1)
+                            }
+                            .padding(.vertical, 2)
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(vm.enabledGPUSpecs.isEmpty || vm.isDisconnecting)
+                        .help(isFirstCard
+                              ? L("仅申请当前下拉框选中的单张显卡", "Request only the currently selected GPU")
+                              : L("保留现有 \(existingCount) 台实例，再借当前选中的显卡", "Keep \(existingCount) active GPU(s) and borrow the selected GPU"))
+
+                        Button {
+                            Task { await vm.wakeColabAutoByPriority() }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "sparkles")
+                                    .font(.system(size: 10.5))
+                                Text(isFirstCard
+                                     ? L("自动按序申请", "Auto Request")
+                                     : L("自动再借一张", "Auto Borrow"))
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .lineLimit(1)
+                            }
+                            .padding(.vertical, 2)
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(vm.enabledGPUSpecs.isEmpty || vm.isDisconnecting)
+                        .help(L(
+                            "按自定义顺序持续循环申请：\(vm.autoGPUQueueSummary)；一轮未分到将自动间隔重试，直到成功或手动停止",
+                            "Continuously try enabled GPUs in priority order: \(vm.autoGPUQueueSummary); repeats automatically until allocated or stopped"
+                        ))
+                    }
+                }
 
                 Button {
-                    Task { await vm.wakeColabHeadless() }
+                    showGPUOrderPopover.toggle()
                 } label: {
-                    HStack(spacing: 5) {
-                        if vm.isWakingColab {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Image(systemName: "bolt.fill")
-                                .font(.caption)
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(Color.accentColor)
+                        Text(L(
+                            "顺序：\(vm.autoGPUQueueSummary)",
+                            "Order: \(vm.autoGPUQueueSummary)"
+                        ))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        Spacer(minLength: 4)
+                        if !isFirstCard {
+                            Text(L("已开 \(existingCount)", "\(existingCount) live"))
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.green)
+                                .fixedSize()
                         }
-                        Text(vm.isWakingColab
-                             ? L("唤醒部署中...", "Deploying...")
-                             : L("唤醒实例并部署", "Wake & Deploy"))
-                            .fontWeight(.medium)
                     }
-                    .frame(maxWidth: .infinity)
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(vm.isWakingColab)
+                .buttonStyle(.plain)
+                .help(L("点击修改显卡优先级排序与开启状态", "Click to edit GPU priority order and toggles"))
             }
+
+            Divider()
+                .opacity(0.6)
         }
 
         HStack(spacing: 6) {
@@ -497,12 +732,14 @@ struct MainStudioView: View {
                 }
             }
             .textFieldStyle(.roundedBorder)
-            .font(.system(size: 12, design: .monospaced))
+            .controlSize(.small)
+            .font(.system(size: 11.5, design: .monospaced))
 
             Button {
                 vm.maskServerURL.toggle()
             } label: {
                 Image(systemName: vm.maskServerURL ? "eye.slash.fill" : "eye")
+                    .font(.system(size: 12))
                     .foregroundStyle(vm.maskServerURL ? Color.accentColor : Color.secondary)
             }
             .buttonStyle(.borderless)
@@ -514,22 +751,57 @@ struct MainStudioView: View {
                 Task { await vm.checkColabStatus() }
             }
             .controlSize(.small)
+            .fixedSize()
+
             Button {
                 vm.openOnboardingGuide(step: 0)
             } label: {
                 Image(systemName: "questionmark.circle")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
             }
             .buttonStyle(.borderless)
             .help(L("打开新手引导与部署指南", "Open quick start & deployment guide"))
         }
 
-        HStack {
-            Text(L("用户名：easycolab", "User: easycolab"))
-            SecureField(L("管理密码", "Management password"), text: $vm.adminPassword)
-            Button(L("复制密码", "Copy password")) {
+        HStack(spacing: 6) {
+            HStack(spacing: 3) {
+                Image(systemName: "person.fill")
+                    .font(.system(size: 9.5))
+                Text("easycolab")
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+            }
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .fixedSize()
+            .help(L("管理用户名：easycolab", "Admin username: easycolab"))
+
+            SecureField(L("管理密码", "Password"), text: $vm.adminPassword)
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.small)
+                .font(.system(size: 11.5))
+
+            Button {
+                guard !vm.adminPassword.isEmpty else { return }
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(vm.adminPassword, forType: .string)
+                copiedPasswordFeedback = true
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    copiedPasswordFeedback = false
+                }
+            } label: {
+                if copiedPasswordFeedback {
+                    Label(L("已复制", "Copied"), systemImage: "checkmark")
+                        .foregroundStyle(.green)
+                } else {
+                    Text(L("复制", "Copy"))
+                }
             }
+            .controlSize(.small)
+            .fixedSize()
+            .disabled(vm.adminPassword.isEmpty)
+            .help(L("复制管理密码", "Copy management password"))
         }
 
         VStack(alignment: .leading, spacing: 6) {
@@ -660,11 +932,13 @@ struct MainStudioView: View {
 
     @ViewBuilder
     var usageRows: some View {
+        let totalRunning = max(vm.activeCloudSessions.count, vm.activeVMCount)
+
         HStack(spacing: 0) {
             metricColumn(
-                title: vm.officialCUBalance != nil ? L("账户余额", "CU Balance") : L("预计余额", "Est. Balance"),
-                value: "\(fmt(vm.displayRemainingCU)) CU",
-                highlight: .primary
+                title: L("账户余额", "CU Balance"),
+                value: vm.displayRemainingCUText,
+                highlight: vm.displayRemainingCU != nil ? .primary : .secondary
             )
             Divider().frame(height: 28)
             metricColumn(
@@ -680,6 +954,10 @@ struct MainStudioView: View {
             )
         }
         .padding(.vertical, 4)
+
+        if !vm.activeCloudSessions.isEmpty {
+            activeSessionsSection
+        }
 
         HStack {
             Text(L("闲置自动释放", "Idle Auto-Sleep"))
@@ -697,7 +975,7 @@ struct MainStudioView: View {
             }
             .labelsHidden()
             .controlSize(.small)
-            .frame(width: 105)
+            .frame(width: 98, alignment: .trailing)
         }
 
         if vm.isConnected && vm.idleTimeoutMinutes > 0 {
@@ -710,15 +988,207 @@ struct MainStudioView: View {
             vm.showDisconnectConfirm = true
         } label: {
             HStack(spacing: 5) {
-                Image(systemName: "power")
-                    .font(.caption)
-                Text(vm.activeVMCount > 0
-                     ? L("释放全部实例 (\(vm.activeVMCount) 台运行中)", "Release All Instances (\(vm.activeVMCount) Running)")
-                     : L("释放全部实例", "Release All Instances"))
+                if vm.isDisconnecting {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Image(systemName: "power")
+                        .font(.caption)
+                }
+                Text(vm.isDisconnecting
+                     ? L("正在释放实例...", "Releasing...")
+                     : (totalRunning > 0
+                        ? L("释放全部实例 (\(totalRunning) 台运行中)", "Release All Instances (\(totalRunning) Running)")
+                        : L("释放全部实例", "Release All Instances")))
             }
             .frame(maxWidth: .infinity)
         }
         .controlSize(.small)
+        .disabled(vm.isDisconnecting)
+    }
+
+    @ViewBuilder
+    var activeSessionsSection: some View {
+        let palette = StudioPalette(colorScheme: colorScheme)
+        let duplicateNames = vm.duplicateDisplayNamesInActiveSessions()
+
+        VStack(alignment: .leading, spacing: 6) {
+            Divider().padding(.vertical, 1)
+
+            HStack(spacing: 6) {
+                Text(L("运行中显卡 (\(vm.activeCloudSessions.count))", "Running GPUs (\(vm.activeCloudSessions.count))"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+
+            VStack(spacing: 5) {
+                ForEach(vm.activeCloudSessions) { session in
+                    activeSessionRow(session, duplicateNames: duplicateNames, palette: palette)
+                }
+            }
+        }
+    }
+
+    func activeSessionRow(
+        _ session: BridgeSessionItem,
+        duplicateNames: Set<String>,
+        palette: StudioPalette
+    ) -> some View {
+        let isManaged = vm.isSessionManaged(session)
+        let isSelected = (vm.activeSelectedSession?.endpoint == session.endpoint)
+            || (vm.selectedInstanceEndpoint == session.endpoint)
+        let isReleasing = vm.releasingEndpoints.contains(session.endpoint)
+        let showTag = duplicateNames.contains(session.resolvedDisplayName)
+        let displayTitle = showTag
+            ? "\(session.resolvedDisplayName) #\(session.shortTag)"
+            : session.resolvedDisplayName
+        let comfyURL = vm.comfyPublicURLForEndpoint(session.endpoint)
+        let localPort = vm.localCanvasPortForEndpoint(session.endpoint)
+
+        let rateText: String = {
+            let cu = session.resolvedHourlyCU
+            guard cu > 0 else { return "-- CU/h" }
+            let formatted = fmt(cu, 2)
+            return session.resolvedIsRateEstimated
+                ? L("约 \(formatted) CU/h", "~\(formatted) CU/h")
+                : "\(formatted) CU/h"
+        }()
+
+        let dotColor: Color = {
+            if isReleasing { return .orange }
+            if isSelected { return vm.isConnected ? .green : .orange }
+            return isManaged ? .green.opacity(0.85) : .orange
+        }()
+
+        let infoContent = VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 5) {
+                StatusDot(color: dotColor)
+                Text(displayTitle)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if isSelected {
+                    Text(L("当前", "Active"))
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(Color.accentColor.opacity(0.14)))
+                }
+            }
+
+            HStack(spacing: 5) {
+                Text(rateText)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                if let port = localPort {
+                    Text("· :\(port)")
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Color.green.opacity(0.9))
+                        .lineLimit(1)
+                } else if !isManaged {
+                    Text(L("· 未接入", "· Unattached"))
+                        .font(.system(size: 10))
+                        .foregroundStyle(.orange)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.leading, 13)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+
+        return HStack(spacing: 6) {
+            if isManaged {
+                Button {
+                    vm.selectInstance(session)
+                } label: {
+                    infoContent
+                }
+                .buttonStyle(.plain)
+                .disabled(isReleasing)
+                .help(isSelected
+                      ? L("当前正在监控与操作 \(session.resolvedDisplayName) (#\(session.shortTag))",
+                          "Currently monitoring \(session.resolvedDisplayName) (#\(session.shortTag))")
+                      : L("点击切换到 \(session.resolvedDisplayName) (#\(session.shortTag)) 的监控与日志",
+                          "Click to switch monitoring & logs to \(session.resolvedDisplayName) (#\(session.shortTag))"))
+            } else {
+                infoContent
+                    .help(L(
+                        "云端运行中但尚未接入本客户端控制端；点击右侧「接入」部署并接管",
+                        "Running in cloud but not attached to this client yet; click 'Attach' to deploy"
+                    ))
+            }
+
+            HStack(spacing: 4) {
+                if !comfyURL.isEmpty {
+                    Button {
+                        vm.openComfyUIInBrowser(forEndpoint: session.endpoint)
+                    } label: {
+                        Image(systemName: "safari")
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .fixedSize()
+                    .disabled(isReleasing)
+                    .help(L(
+                        "不切主面板直接打开该卡的 ComfyUI 画布",
+                        "Open this GPU's ComfyUI canvas in browser without switching main view"
+                    ))
+                }
+
+                Button {
+                    Task { await vm.wakeColabHeadless(newInstance: false, attachEndpoint: session.endpoint) }
+                } label: {
+                    Text(isManaged ? L("重载", "Reload") : L("接入", "Attach"))
+                        .font(.system(size: 10.5, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .fixedSize()
+                .disabled(vm.isWakingColab || vm.isDisconnecting || isReleasing)
+                .help(isManaged
+                      ? L("不退卡、原地热更新云端服务端并重新接管隧道（保留其他运行中实例）",
+                          "Hot-reload cloud server in place & reattach tunnel without releasing this GPU")
+                      : L("接入此已有云端实例并部署控制端（保留其他运行中实例）",
+                          "Attach & deploy server to this cloud instance (keeps other running GPUs)"))
+
+                Button(role: .destructive) {
+                    vm.pendingReleaseSession = session
+                } label: {
+                    if isReleasing {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .frame(width: 22, height: 13)
+                    } else {
+                        Text(L("关闭", "Close"))
+                            .font(.system(size: 10.5, weight: .medium))
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .fixedSize()
+                .disabled(isReleasing || vm.isDisconnecting)
+                .help(L(
+                    "仅销毁此单台实例 (#\(session.shortTag))，不影响其他卡",
+                    "Terminate only this instance (#\(session.shortTag)); other GPUs stay running"
+                ))
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(isSelected ? Color.accentColor.opacity(colorScheme == .dark ? 0.16 : 0.08) : palette.inputFill)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(isSelected ? Color.accentColor.opacity(0.50) : palette.cardBorder, lineWidth: isSelected ? 1.1 : 0.7)
+        )
     }
 
     func metricColumn(title: String, value: String, highlight: Color) -> some View {
@@ -738,7 +1208,7 @@ struct MainStudioView: View {
     @ViewBuilder
     func openModelHubRows(palette: StudioPalette) -> some View {
         VStack(spacing: 5) {
-            ForEach(vm.allAvailableModels) { spec in
+            ForEach(vm.sidebarModels) { spec in
                 let isSelected = vm.selectedModelId == spec.id
                 let isLoaded = vm.loadedModelIds.contains(spec.id) || (vm.loadedModelId == spec.id && vm.modelLoaded)
                 Button {
@@ -762,13 +1232,36 @@ struct MainStudioView: View {
                                     .font(.system(size: 12.5, weight: .semibold))
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
-                                if spec.modality == .comfyUI && vm.comfyRunning {
-                                    Text(vm.comfyQueueRunning > 0 ? L("渲染中", "Rendering") : L("画布在线", "Canvas Live"))
-                                        .font(.system(size: 9.5, weight: .bold))
-                                        .foregroundStyle(Color.green)
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(Capsule().fill(Color.green.opacity(0.15)))
+                                if spec.modality == .comfyUI {
+                                    if vm.isComfyWorkspaceSwitching {
+                                        Text(L("切换中", "Switching"))
+                                            .font(.system(size: 9.5, weight: .bold))
+                                            .foregroundStyle(Color.orange)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Capsule().fill(Color.orange.opacity(0.15)))
+                                    } else if vm.comfyStarting {
+                                        Text(L("启动中", "Starting"))
+                                            .font(.system(size: 9.5, weight: .bold))
+                                            .foregroundStyle(Color.orange)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Capsule().fill(Color.orange.opacity(0.15)))
+                                    } else if vm.comfyPrewarmState == "warming" {
+                                        Text(L("预热中", "Prewarming"))
+                                            .font(.system(size: 9.5, weight: .bold))
+                                            .foregroundStyle(Color.orange)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Capsule().fill(Color.orange.opacity(0.15)))
+                                    } else if vm.comfyRunning {
+                                        Text(vm.comfyQueueRunning > 0 ? L("渲染中", "Rendering") : L("画布在线", "Canvas Live"))
+                                            .font(.system(size: 9.5, weight: .bold))
+                                            .foregroundStyle(Color.green)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Capsule().fill(Color.green.opacity(0.15)))
+                                    }
                                 } else if isLoaded {
                                     Text(L("显存常驻", "In VRAM"))
                                         .font(.system(size: 9.5, weight: .bold))
@@ -784,17 +1277,6 @@ struct MainStudioView: View {
                                 .lineLimit(1)
                         }
                         Spacer(minLength: 4)
-                        if spec.isCustom {
-                            Button {
-                                Task { await vm.removeCustomHFModel(spec) }
-                            } label: {
-                                Image(systemName: "trash")
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                            .help(L("移除自定义模型 \(spec.name)", "Remove custom model \(spec.name)"))
-                        }
                         if isSelected {
                             Image(systemName: "checkmark.circle.fill")
                                 .font(.system(size: 13))
@@ -814,45 +1296,7 @@ struct MainStudioView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .contextMenu {
-                    if spec.isCustom {
-                        Button(role: .destructive) {
-                            Task { await vm.removeCustomHFModel(spec) }
-                        } label: {
-                            Label(L("移除该自定义模型", "Remove Custom Model"), systemImage: "trash")
-                        }
-                    }
-                }
             }
-
-            Button {
-                vm.customModelErrorMessage = ""
-                vm.showAddCustomModelSheet = true
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "plus.circle.fill")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
-                    Text(L("添加自定义 HuggingFace 模型...", "Add Custom HuggingFace Repo..."))
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
-                    Spacer()
-                    Text("GGUF / Safetensors")
-                        .font(.system(size: 9.5, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 6)
-                .background(
-                    RoundedRectangle(cornerRadius: 8)
-                        .fill(Color.accentColor.opacity(0.08))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .strokeBorder(Color.accentColor.opacity(0.35), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-                )
-            }
-            .buttonStyle(.plain)
         }
 
         if !vm.loadedModelsDetail.isEmpty {
@@ -922,57 +1366,146 @@ struct MainStudioView: View {
         if vm.activeModelSpec.modality == .comfyUI {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text(L("画布状态", "Canvas Status"))
+                    Text(vm.isSimpAIProfileSelected
+                         ? L("SimpAI 工作台", "SimpAI Studio")
+                         : L("画布状态", "Canvas Status"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Text(vm.comfyRunning
-                         ? L("在线 (端口 8188)", "Online (Port 8188)")
-                         : (vm.comfyStarting ? L("部署启动中...", "Starting...") : L("未启动", "Stopped")))
+                    Text(vm.isComfyWorkspaceSwitching
+                         ? L("切换工作区中...", "Switching...")
+                         : (vm.comfyRunning
+                            ? ((vm.comfyPublicURL.isEmpty && !vm.sshForwardActive)
+                               ? L("在线 · 等待隧道...", "Running · Tunnel Reconnecting...")
+                               : (vm.isSimpAIProfileSelected
+                                  ? L("在线 (\(vm.sshMainDisplayPort) + \(vm.sshComfyDisplayPort))", "Online (\(vm.sshMainDisplayPort) + \(vm.sshComfyDisplayPort))")
+                                  : L("在线 (端口 8188)", "Online (Port 8188)")))
+                            : (vm.comfyStarting ? L("部署启动中...", "Starting...") : L("未启动", "Stopped"))))
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(vm.comfyRunning ? Color.green : (vm.comfyStarting ? Color.orange : Color.secondary))
+                        .foregroundStyle(
+                            !vm.isComfyWorkspaceSwitching && vm.comfyRunning && (!vm.comfyPublicURL.isEmpty || vm.sshForwardActive)
+                                ? Color.green
+                                : ((vm.isComfyWorkspaceSwitching || vm.comfyRunning || vm.comfyStarting) ? Color.orange : Color.secondary)
+                        )
                 }
                 if vm.comfyStarting || vm.comfyDownloadingWeight {
                     ProgressView(value: vm.comfyProgress, total: 1.0)
                 }
-                HStack(spacing: 6) {
-                    if vm.comfyRunning && !vm.comfyPublicURL.isEmpty {
-                        Button {
-                            vm.openComfyUIInBrowser()
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "safari")
-                                Text(L("打开画布", "Open Canvas"))
-                            }
-                            .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.regular)
-
-                        Button {
-                            Task { await vm.stopRemoteComfyUI() }
-                        } label: {
-                            Image(systemName: "stop.fill")
-                        }
-                        .controlSize(.regular)
-                        .help(L("同步云盘并停止 ComfyUI 进程", "Sync to Google Drive & stop ComfyUI process"))
-                    } else {
-                        Button {
-                            Task { await vm.startRemoteComfyUI(forceRestart: false, autoOpenBrowser: true) }
-                        } label: {
-                            HStack(spacing: 4) {
-                                if vm.comfyStarting {
-                                    ProgressView().controlSize(.small)
-                                } else {
-                                    Image(systemName: "play.circle.fill")
+                if !vm.isComfyWorkspaceSwitching && vm.isSimpAIProfileSelected && vm.comfyRunning && (!vm.comfyPublicURL.isEmpty || vm.sshForwardActive) {
+                    VStack(spacing: 6) {
+                        HStack(spacing: 6) {
+                            Button {
+                                vm.openSimpAIMainInBrowser()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "safari")
+                                    Text(L("SimpAI 主界面", "SimpAI Main"))
                                 }
-                                Text(vm.comfyStarting ? L("正在部署...", "Deploying...") : L("启动 ComfyUI 画布", "Start ComfyUI Canvas"))
+                                .frame(maxWidth: .infinity)
                             }
-                            .frame(maxWidth: .infinity)
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.regular)
+                            .disabled(!vm.isConnected || vm.isComfyWorkspaceSwitching)
+
+                            Button {
+                                Task { await vm.stopRemoteComfyUI() }
+                            } label: {
+                                Image(systemName: "stop.fill")
+                            }
+                            .controlSize(.regular)
+                            .disabled(!vm.isConnected || vm.comfyStarting || vm.isComfyWorkspaceSwitching)
+                            .help(L("同步状态至云盘并停止 SimpAI 与内置 ComfyUI", "Sync state to Google Drive & stop SimpAI + ComfyUI"))
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.regular)
-                        .disabled(!vm.isConnected || vm.comfyStarting)
+                        HStack(spacing: 6) {
+                            Button {
+                                vm.openSimpAICanvasInBrowser()
+                            } label: {
+                                Text(L("无限画布", "Canvas"))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .controlSize(.small)
+                            .disabled(!vm.isConnected || vm.isComfyWorkspaceSwitching)
+
+                            Button {
+                                vm.openSimpAIEmbeddedComfyInBrowser()
+                            } label: {
+                                Text(L("内置 ComfyUI", "ComfyUI"))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .controlSize(.small)
+                            .disabled(!vm.isConnected || vm.isComfyWorkspaceSwitching || !vm.isSimpAIEmbeddedComfyReady)
+                        }
+                    }
+                } else {
+                    HStack(spacing: 6) {
+                        if !vm.isComfyWorkspaceSwitching && vm.comfyRunning && !vm.comfyPublicURL.isEmpty {
+                            Button {
+                                vm.openComfyUIInBrowser()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "safari")
+                                    Text(L("打开画布", "Open Canvas"))
+                                }
+                                .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.regular)
+                            .disabled(!vm.isConnected || vm.isComfyWorkspaceSwitching)
+
+                            Button {
+                                Task { await vm.stopRemoteComfyUI() }
+                            } label: {
+                                Image(systemName: "stop.fill")
+                            }
+                            .controlSize(.regular)
+                            .disabled(!vm.isConnected || vm.comfyStarting || vm.isComfyWorkspaceSwitching)
+                            .help(L("同步云盘并停止 ComfyUI 进程", "Sync to Google Drive & stop ComfyUI process"))
+                        } else if !vm.isComfyWorkspaceSwitching && vm.comfyRunning && vm.comfyPublicURL.isEmpty {
+                            Button {
+                                Task { await vm.startRemoteComfyUI(forceRestart: true, autoOpenBrowser: true) }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "arrow.triangle.2.circlepath")
+                                    Text(L("重建画布隧道", "Reconnect Tunnel"))
+                                }
+                                .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.regular)
+                            .disabled(!vm.isConnected || vm.comfyStarting || vm.isComfyWorkspaceSwitching)
+
+                            Button {
+                                Task { await vm.stopRemoteComfyUI() }
+                            } label: {
+                                Image(systemName: "stop.fill")
+                            }
+                            .controlSize(.regular)
+                            .disabled(!vm.isConnected || vm.comfyStarting || vm.isComfyWorkspaceSwitching)
+                            .help(L("同步云盘并停止 ComfyUI 进程", "Sync to Google Drive & stop ComfyUI process"))
+                        } else {
+                            Button {
+                                Task { await vm.startRemoteComfyUI(forceRestart: false, autoOpenBrowser: true) }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    if vm.comfyStarting || vm.isComfyWorkspaceSwitching {
+                                        ProgressView().controlSize(.small)
+                                    } else {
+                                        Image(systemName: "play.circle.fill")
+                                    }
+                                    Text(vm.isComfyWorkspaceSwitching
+                                         ? L("正在切换...", "Switching...")
+                                         : (vm.comfyStarting
+                                            ? L("正在部署...", "Deploying...")
+                                            : (vm.isSimpAIProfileSelected
+                                               ? L("启动 SimpAI 工作台", "Start SimpAI Studio")
+                                               : L("启动 ComfyUI 画布", "Start ComfyUI Canvas"))))
+                                }
+                                .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.regular)
+                            .disabled(!vm.isConnected || vm.comfyStarting || vm.isComfyWorkspaceSwitching)
+                        }
                     }
                 }
             }
@@ -1251,32 +1784,44 @@ struct MainStudioView: View {
 
                 HStack(spacing: 6) {
                     Button {
-                        Task { await vm.syncRemoteComfyUIToDrive() }
+                        Task {
+                            if vm.isSimpAIProfileSelected {
+                                await vm.syncSimpAIStateNow()
+                            } else {
+                                await vm.syncRemoteComfyUIToDrive()
+                            }
+                        }
                     } label: {
                         HStack(spacing: 4) {
-                            if vm.comfySyncingDrive {
+                            if vm.comfySyncingDrive || vm.isSyncingSimpAIState {
                                 ProgressView().controlSize(.mini)
                             } else {
                                 Image(systemName: "arrow.triangle.2.circlepath.icloud")
                             }
-                            Text(vm.comfySyncingDrive ? L("同步中...", "Syncing...") : L("立即同步云盘", "Sync to Drive"))
+                            Text((vm.comfySyncingDrive || vm.isSyncingSimpAIState)
+                                 ? L("同步中...", "Syncing...")
+                                 : L("立即同步云盘", "Sync to Drive"))
                         }
                         .frame(maxWidth: .infinity)
                     }
                     .controlSize(.small)
-                    .disabled(!vm.isConnected || vm.comfySyncingDrive)
+                    .disabled(!vm.isConnected || vm.comfySyncingDrive || vm.isSyncingSimpAIState || vm.isComfyWorkspaceSwitching)
 
                     Button {
                         Task { await vm.freeRemoteComfyUIVRAM() }
                     } label: {
                         HStack(spacing: 4) {
-                            Image(systemName: "memorychip")
-                            Text(L("清缓存显存", "Free VRAM Cache"))
+                            if vm.isFreeingComfyVRAM {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "memorychip")
+                            }
+                            Text(vm.isFreeingComfyVRAM ? L("释放中...", "Freeing...") : L("清缓存显存", "Free VRAM Cache"))
                         }
                         .frame(maxWidth: .infinity)
                     }
                     .controlSize(.small)
-                    .disabled(!vm.isConnected || !vm.comfyRunning)
+                    .disabled(!vm.isConnected || !vm.comfyRunning || vm.isFreeingComfyVRAM || vm.isComfyWorkspaceSwitching)
                 }
             }
 
@@ -1660,19 +2205,28 @@ struct MainStudioView: View {
 
     // MARK: - 右侧独立全高运行日志面板
 
-    func logLineColor(_ line: String) -> Color {
-        let lower = line.lowercased()
-        if line.contains("失败") || line.contains("错误") || line.contains("异常")
-            || line.contains("ERROR") || lower.contains("failed") || lower.contains("error:")
-            || lower.contains("exception") || lower.contains("traceback") {
+    func logLineColor(_ rawLine: String, localized: String = "") -> Color {
+        let combined = localized.isEmpty ? rawLine : "\(rawLine)\n\(localized)"
+        let lower = combined.lowercased()
+        if rawLine.contains("❌") || rawLine.contains("🛑")
+            || combined.contains("失败") || combined.contains("错误") || combined.contains("异常")
+            || combined.contains("拒绝分配") || combined.contains("未找到目标")
+            || combined.contains("ERROR") || lower.contains("failed") || lower.contains("error:")
+            || lower.contains("exception") || lower.contains("traceback") || lower.contains("timed out")
+            || lower.contains("denied") || lower.contains("http 412") || lower.contains("unreachable") {
             return Color(red: 0.98, green: 0.46, blue: 0.46)
         }
-        if line.contains("───") {
+        if rawLine.contains("⚠️") || rawLine.contains("❗")
+            || combined.contains("警告") || combined.contains("中断") || combined.contains("超时")
+            || lower.contains("[warn]") || lower.contains("warning") || lower.contains("timeout") {
+            return Color.orange
+        }
+        if combined.contains("───") {
             return Color(red: 0.46, green: 0.80, blue: 0.98)
         }
-        if line.contains("%") || line.contains("已装载") || line.contains("成功") || line.contains("完成")
+        if combined.contains("%") || combined.contains("已装载") || combined.contains("成功") || combined.contains("完成") || combined.contains("已就绪")
             || lower.contains("loaded") || lower.contains("succeeded") || lower.contains("successfully")
-            || lower.contains("completed") || lower.contains("ready in vram") {
+            || lower.contains("completed") || lower.contains("ready in vram") || lower.contains("is ready") {
             return Color(red: 0.35, green: 0.92, blue: 0.55)
         }
         return Color(white: 0.87)
@@ -1723,9 +2277,9 @@ struct MainStudioView: View {
                     VStack(alignment: .leading, spacing: 5) {
                         ForEach(Array(vm.liveConsoleLines.enumerated()), id: \.offset) { idx, line in
                             let renderedLine = localizeConsoleLine(line)
-                            Text(renderedLine)
+                            Text(stripEmoji(renderedLine))
                                 .font(.system(size: 11.5, design: .monospaced))
-                                .foregroundStyle(logLineColor(renderedLine))
+                                .foregroundStyle(logLineColor(line, localized: renderedLine))
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .textSelection(.enabled)
                                 .id(idx)
@@ -1758,6 +2312,207 @@ struct MainStudioView: View {
             }
         }
         .padding(12)
+    }
+
+    @ViewBuilder
+    func gpuPriorityConfigPopover(palette: StudioPalette) -> some View {
+        let rows = vm.orderedGPUPreferenceRows
+        let enabledOrderMap: [String: Int] = {
+            var map: [String: Int] = [:]
+            var rank = 1
+            for row in rows where row.pref.enabled {
+                map[row.spec.id] = rank
+                rank += 1
+            }
+            return map
+        }()
+        let enabledCount = enabledOrderMap.count
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "list.number")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                Text(L("显卡排序与开关", "GPU Priority & Toggles"))
+                    .font(.system(size: 13, weight: .bold))
+                Spacer()
+                Button(L("恢复默认", "Reset")) {
+                    vm.resetGPUPreferences()
+                }
+                .buttonStyle(.borderless)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Color.accentColor)
+            }
+
+            Text(L(
+                "关闭的显卡不会出现在选卡列表中；点击「自动按序申请」时将从上到下持续循环尝试，直到申请到显卡或手动点击「停止」。",
+                "Disabled GPUs are hidden from the dropdown. \"Auto Request\" continuously loops through enabled GPUs from top to bottom until allocated or stopped."
+            ))
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+
+            VStack(spacing: 5) {
+                ForEach(Array(rows.enumerated()), id: \.element.spec.id) { index, row in
+                    let pref = row.pref
+                    let spec = row.spec
+                    let rank = enabledOrderMap[spec.id]
+                    let isLastEnabled = pref.enabled && enabledCount <= 1
+
+                    HStack(spacing: 7) {
+                        Toggle("", isOn: Binding(
+                            get: { pref.enabled },
+                            set: { newVal in vm.setGPUPreferenceEnabled(id: spec.id, enabled: newVal) }
+                        ))
+                        .toggleStyle(.checkbox)
+                        .labelsHidden()
+                        .disabled(isLastEnabled)
+                        .help(isLastEnabled
+                              ? L("至少需保留 1 张可用显卡", "At least one GPU must stay enabled")
+                              : L("开启或关闭 \(spec.shortName)", "Enable or disable \(spec.shortName)"))
+
+                        Text(rank.map { "\($0)" } ?? "—")
+                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(rank != nil ? Color.accentColor : Color.secondary.opacity(0.6))
+                            .frame(width: 18, height: 18)
+                            .background(
+                                RoundedRectangle(cornerRadius: 4)
+                                    .fill(rank != nil
+                                          ? Color.accentColor.opacity(colorScheme == .dark ? 0.20 : 0.12)
+                                          : Color.primary.opacity(0.05))
+                            )
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(spec.shortName)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(pref.enabled ? Color.primary : Color.secondary)
+                                .strikethrough(!pref.enabled)
+                            Text(String(format: "~%.1f CU/h", locale: Locale(identifier: "en_US_POSIX"), spec.estimatedCUHourly))
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Spacer(minLength: 6)
+
+                        HStack(spacing: 2) {
+                            Button {
+                                vm.moveGPUPreference(id: spec.id, direction: -1)
+                            } label: {
+                                Image(systemName: "chevron.up")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .frame(width: 20, height: 20)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .disabled(index == 0)
+                            .help(L("上移一位", "Move up"))
+
+                            Button {
+                                vm.moveGPUPreference(id: spec.id, direction: 1)
+                            } label: {
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .frame(width: 20, height: 20)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .disabled(index >= rows.count - 1)
+                            .help(L("下移一位", "Move down"))
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7)
+                            .fill(pref.enabled ? palette.inputFill : Color.primary.opacity(0.03))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7)
+                            .strokeBorder(palette.cardBorder, lineWidth: 0.7)
+                    )
+                    .opacity(pref.enabled ? 1.0 : 0.72)
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 312)
+    }
+}
+
+private struct FullWidthPopUpButton: NSViewRepresentable {
+    let items: [(id: String, title: String)]
+    @Binding var selection: String
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(selection: $selection)
+    }
+
+    func makeNSView(context: Context) -> NSPopUpButton {
+        let button = NSPopUpButton(frame: .zero, pullsDown: false)
+        button.isBordered = true
+        button.controlSize = .regular
+        button.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+        button.alignment = .left
+        if let cell = button.cell as? NSPopUpButtonCell {
+            cell.alignment = .left
+            cell.lineBreakMode = .byTruncatingTail
+        }
+        button.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        button.target = context.coordinator
+        button.action = #selector(Coordinator.selectionChanged(_:))
+        syncMenu(button)
+        return button
+    }
+
+    func updateNSView(_ nsView: NSPopUpButton, context: Context) {
+        context.coordinator.selection = $selection
+        syncMenu(nsView)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSPopUpButton, context: Context) -> CGSize? {
+        let intrinsic = nsView.intrinsicContentSize
+        let height = intrinsic.height > 0 ? intrinsic.height : 26
+        if let width = proposal.width, width.isFinite {
+            return CGSize(width: max(80, width), height: height)
+        }
+        return CGSize(width: max(80, intrinsic.width), height: height)
+    }
+
+    private func syncMenu(_ button: NSPopUpButton) {
+        let currentTitles = button.itemArray.map { $0.title }
+        let targetTitles = items.map { $0.title }
+        if currentTitles != targetTitles {
+            button.removeAllItems()
+            for item in items {
+                button.addItem(withTitle: item.title)
+                button.lastItem?.representedObject = item.id
+            }
+        } else {
+            for (idx, item) in items.enumerated() where idx < button.itemArray.count {
+                button.itemArray[idx].representedObject = item.id
+            }
+        }
+        let normalized = ColabGPUSpec.normalizeChoice(selection)
+        if let idx = items.firstIndex(where: { $0.id == normalized }),
+           button.indexOfSelectedItem != idx {
+            button.selectItem(at: idx)
+        }
+    }
+
+    final class Coordinator: NSObject {
+        var selection: Binding<String>
+
+        init(selection: Binding<String>) {
+            self.selection = selection
+        }
+
+        @objc func selectionChanged(_ sender: NSPopUpButton) {
+            guard let id = sender.selectedItem?.representedObject as? String else { return }
+            if selection.wrappedValue != id {
+                selection.wrappedValue = id
+            }
+        }
     }
 }
 

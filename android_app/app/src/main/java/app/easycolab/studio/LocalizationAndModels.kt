@@ -90,11 +90,25 @@ fun localizeServerText(text: String): String {
         "Google Drive 实时软链挂载" to "Google Drive Live Symlink Mount",
         "Google Drive 云盘自动持久化" to "Google Drive Auto-Persistence",
         "实例本地高速存储" to "Instance Local NVMe Storage",
+        "全能整合工作区 (Google Drive 直连共享三区模型)" to "All-in-One Workspace (Drive Live · Shared Models)",
+        "全能整合工作区 (Google Drive 直连)" to "All-in-One Workspace (Google Drive Live)",
+        "全能整合工作区 (Google Drive 自动同步)" to "All-in-One Workspace (Google Drive Auto-Sync)",
+        "全能整合工作区 实例本地存储" to "All-in-One Local NVMe Storage",
+        "全能整合工作区实例本地存储" to "All-in-One Local NVMe Storage",
+        "全能整合实例本地存储" to "All-in-One Local NVMe Storage",
+        "正在切换至全能整合工作区..." to "Switching to All-in-One workspace...",
         "已彻底释放全部云端实例，计费速率归零。" to "All cloud Colab instances terminated. Billing rate is now 0 CU/h.",
         "已手动停止当前推理任务" to "Inference cancelled by user",
         "正在上传最新多模型开源服务端代码 (app.py)..." to "Uploading latest multi-model server engine (app.py)...",
         "正在云端配置 Google Drive 持久化、多模型引擎并启动隧道 (约需 40~90 秒)..." to "Configuring Google Drive persistence, multi-model engine & public tunnel (~40–90s)...",
-        "正在克隆 DiffSynth-Studio..." to "Cloning DiffSynth-Studio..."
+        "正在克隆 DiffSynth-Studio..." to "Cloning DiffSynth-Studio...",
+        "正在后台构建 ComfyUI 运行时快照与离线 wheel 仓库..." to "Building ComfyUI runtime snapshot & offline wheel cache in background...",
+        "ComfyUI 运行时快照与离线 wheel 仓库已构建落盘" to "ComfyUI runtime snapshot & offline wheel cache built and persisted",
+        "已释放 ComfyUI 驻留模型与显存缓存（画布保持在线）" to "Released ComfyUI resident models & VRAM cache (canvas stays online)",
+        "已释放 ComfyUI 显存缓存" to "Released ComfyUI VRAM cache",
+        "正在清理 ComfyUI 显存缓存..." to "Clearing ComfyUI VRAM cache...",
+        "请至少勾选一个要预热的模型" to "Please select at least one model group to prewarm",
+        "已切换到云端热更新运行时" to "Switched to Cloud Hot-Update runtime"
     )
     exactMap[text]?.let { return it }
 
@@ -125,7 +139,54 @@ fun localizeServerText(text: String): String {
         "尚未加载至 Colab GPU 显存，请先在 Mac 客户端点击「加载到显存」。" to "is not loaded in Colab GPU VRAM. Tap 'Load to VRAM' first.",
         "尚未加载到显存" to "is not loaded in VRAM",
         "当前已常驻：" to "currently resident: ",
-        "已通过 Google OAuth 自动挂载 Google Drive" to "Mounted Google Drive automatically via Google OAuth"
+        "已通过 Google OAuth 自动挂载 Google Drive" to "Mounted Google Drive automatically via Google OAuth",
+        "已通过自定义 OAuth 自动挂载 Google Drive" to "Mounted Google Drive automatically via custom OAuth",
+        "检测到自有 Google Drive 独立通道，已开启高并发提速模式！" to "Detected dedicated Google Drive channel — high-concurrency turbo mount enabled!",
+        "正在预热主模型" to "Prewarming primary model",
+        "主模型预热完成" to "Primary model prewarm complete",
+        "请至少勾选一个要预热的模型" to "Please select at least one model group to prewarm",
+        "正在触发后台预热" to "Triggering background prewarm",
+        "已触发后台预热" to "Triggered background prewarm",
+        "已开始后台预热所选模型：" to "Started background prewarm for selected models: ",
+        "已开始后台预热 " to "Started background prewarm for ",
+        " 工作区模型" to " workspace models",
+        "正在后台高速预热 " to "Prewarming ",
+        "H3 图像" to "H3 Image",
+        "H3 视频" to "H3 Video",
+        "运行时快照构建失败" to "Runtime cache build failed",
+        "全能整合工作区 (Google Drive 直连共享三区模型)" to "All-in-One Workspace (Drive Live · Shared Models)",
+        "全能整合工作区 (Google Drive 直连)" to "All-in-One Workspace (Google Drive Live)",
+        "全能整合工作区 (Google Drive 自动同步)" to "All-in-One Workspace (Google Drive Auto-Sync)",
+        "全能整合工作区 (Qwen 2.1 + SDXL + MiniMax H3)" to "All-in-One Workspace (Qwen 2.1 + SDXL + MiniMax H3)",
+        "全能整合工作区 实例本地存储" to "All-in-One Local NVMe Storage",
+        "全能整合工作区实例本地存储" to "All-in-One Local NVMe Storage",
+        "全能整合实例本地存储" to "All-in-One Local NVMe Storage",
+        "全能整合工作区" to "All-in-One Workspace",
+        "SimpAI 全能工作台 (Google Drive 共享权重 + 状态快照)" to "SimpAI Studio (Shared Drive Weights + State Snapshot)",
+        "SimpAI 全能工作台 (Google Drive 直连)" to "SimpAI Studio (Google Drive Live)",
+        "SimpAI 全能工作台 实例本地存储" to "SimpAI Studio Local NVMe Storage",
+        "正在切换至 SimpAI 全能工作台..." to "Switching to SimpAI Studio workspace...",
+        "SimpAI 全能工作台" to "SimpAI Studio",
+        "正在启动 Forge Neo" to "Starting Forge Neo",
+        "正在停止 Forge Neo" to "Stopping Forge Neo",
+        "Forge Neo 已启动并就绪" to "Forge Neo started and ready",
+        "Forge Neo 已就绪" to "Forge Neo is ready",
+        "Forge Neo 已停止并释放显存" to "Forge Neo stopped and VRAM released",
+        "Forge Neo 已停止" to "Forge Neo stopped",
+        "正在快照同步 SimpAI 状态" to "Snapshotting SimpAI state",
+        "SimpAI 云盘状态已完成同步" to "SimpAI Drive state synced",
+        "SimpAI 状态已同步至云盘" to "SimpAI state synced to Drive",
+        "MiniMax H3 独立工作区 (Google Drive 直连)" to "MiniMax H3 Workspace (Google Drive Live)",
+        "MiniMax H3 独立工作区 (Google Drive 自动同步)" to "MiniMax H3 Workspace (Google Drive Auto-Sync)",
+        "MiniMax H3 独立工作区 (图像+有声视频)" to "MiniMax H3 Workspace (Image + Video+Audio)",
+        "MiniMax H3 实例本地存储" to "MiniMax H3 Local NVMe Storage",
+        "Qwen 2.1 独立工作区 (Google Drive 直连)" to "Qwen 2.1 Workspace (Google Drive Live)",
+        "Qwen 2.1 独立工作区 (Google Drive 自动同步)" to "Qwen 2.1 Workspace (Google Drive Auto-Sync)",
+        "Qwen 2.1 独立工作区 (图像编辑/扩图/消除/重绘/生图)" to "Qwen 2.1 Workspace (Edit/Outpaint/Remove/Inpaint/T2I)",
+        "Qwen 2.1 独立工作区" to "Qwen 2.1 Workspace",
+        "Qwen 2.1 实例本地存储" to "Qwen 2.1 Local NVMe Storage",
+        "SDXL 主力工作区" to "SDXL Main Workspace",
+        "已切换至 " to "Switched to "
     )
     for ((zhSub, enSub) in replacements) {
         if (s.contains(zhSub)) s = s.replace(zhSub, enSub)
@@ -377,10 +438,10 @@ val OPEN_MODEL_CATALOG: List<OpenModelSpec> = listOf(
         shortTitleZh = "ComfyUI 工作台",
         shortTitleEn = "ComfyUI Studio",
         repoId = "comfyanonymous/ComfyUI",
-        badgeZh = "4套预置包 · 云盘持久化",
-        badgeEn = "4 Preset Packs · Drive Sync",
-        summaryZh = "一键拉起云端 ComfyUI + 4 套视频工作流包，支持内置画布预览与成片一键存手机相册",
-        summaryEn = "1-click cloud ComfyUI + 4 preset video packs, Chrome Custom Tab canvas & 1-tap pull to Android Gallery",
+        badgeZh = "SimpAI · 全能整合 · Qwen 2.1 · H3 · SDXL",
+        badgeEn = "SimpAI · All-in-One · Qwen 2.1 · H3 · SDXL",
+        summaryZh = "一键拉起云端 SimpAI 全能工作台或 ComfyUI 多工作区，支持内置画布预览与成片一键存相册",
+        summaryEn = "1-click cloud SimpAI Studio or ComfyUI workspaces, in-app WebView canvas & 1-tap pull to Android Gallery",
         approxSizeGb = 0.0,
         modality = ModelModality.COMFY_UI,
         defaultSteps = 25f,
@@ -738,3 +799,148 @@ fun JSONObject.optStringOrNull(key: String): String? =
     if (has(key) && !isNull(key)) optString(key) else null
 
 fun JSONArray.toStringList(): List<String> = (0 until length()).mapNotNull { optString(it, null) }
+
+val DEFAULT_GPU_OPTIONS: List<ManifestGpuOption> = listOf(
+    ManifestGpuOption("L4", "L4 · Ada Lovelace (24GB · 日常性价比推荐)", "L4 · Ada Lovelace (24GB · Daily Pick)", 24, true),
+    ManifestGpuOption("G4", "G4 · RTX PRO 6000 (96GB · 旗舰大显存)", "G4 · RTX PRO 6000 (96GB · Flagship)", 96, false),
+    ManifestGpuOption("H100", "H100 · Hopper SXM (80GB)", "H100 · Hopper SXM (80GB)", 80, false),
+    ManifestGpuOption("A100", "A100 · Ampere SXM (80GB)", "A100 · Ampere SXM (80GB)", 80, false),
+    ManifestGpuOption("T4", "T4 · Turing (16GB)", "T4 · Turing (16GB)", 16, false)
+)
+
+val DEFAULT_COMFY_PROFILES: List<ComfyProfileItem> = listOf(
+    ComfyProfileItem(
+        id = "simpai",
+        persistDir = "EasyColab_SimpAI",
+        titleZh = "SimpAI 全能工作台",
+        titleEn = "SimpAI Studio",
+        descZh = "含 105+ 预设流程与无限画布、同时在线的内置 ComfyUI（融合 15 个 All-in-One 节点与 89 份工作流）及按需启停 Forge Neo；直接共享已有 Qwen 2.1 / SDXL / H3 云盘大模型不占双倍空间。",
+        descEn = "105+ turnkey presets & Infinite Canvas, simultaneous Embedded ComfyUI (merged 15 All-in-One nodes & 89 workflows), plus on-demand Forge Neo; mounts existing Qwen 2.1 / SDXL / H3 Drive weights with zero duplication.",
+        badgeZh = "105预设 · 无限画布",
+        badgeEn = "105 Presets · Canvas",
+        showPresetPacks = false,
+        supportsPrewarm = true
+    ),
+    ComfyProfileItem(
+        id = "allinone",
+        persistDir = "EasyColab_AllInOne",
+        titleZh = "全能整合工作区",
+        titleEn = "All-in-One Studio",
+        descZh = "已自动绑定 /content/drive/MyDrive/EasyColab_AllInOne 目录，合并 Qwen 2.1、SDXL 与 MiniMax H3 插件和工作流，直接挂载共享三个目录的云盘模型不占双倍空间；原有三个工作区保持完整独立。",
+        descEn = "Mapped to /content/drive/MyDrive/EasyColab_AllInOne; unifies Qwen 2.1, SDXL & MiniMax H3 nodes and workflows while mounting shared Drive models with zero duplication. Original 3 workspaces stay intact.",
+        badgeZh = "全能整合",
+        badgeEn = "All-in-One",
+        showPresetPacks = false,
+        supportsPrewarm = true
+    ),
+    ComfyProfileItem(
+        id = "qwen21",
+        persistDir = "EasyColab_Qwen21",
+        titleZh = "Qwen 2.1",
+        titleEn = "Qwen 2.1",
+        descZh = "已自动绑定 /content/drive/MyDrive/EasyColab_Qwen21 独立目录，内置文生图/编辑/局部重绘/修手修脚/服装迁移工作流，24G L4 自动适配 int8_convrot，96G G4 自动启用原生 bf16。",
+        descEn = "Mapped to /content/drive/MyDrive/EasyColab_Qwen21 with built-in Qwen-Image 2.1 workflows; adapts precision automatically (int8_convrot on 24G L4, bf16 on 96G G4).",
+        badgeZh = "Qwen 2.1 专属",
+        badgeEn = "Qwen 2.1",
+        showPresetPacks = false,
+        supportsPrewarm = true
+    ),
+    ComfyProfileItem(
+        id = "h3",
+        persistDir = "EasyColab_H3",
+        titleZh = "MiniMax H3",
+        titleEn = "MiniMax H3",
+        descZh = "已自动绑定 /content/drive/MyDrive/EasyColab_H3 独立目录，内置图像与有声视频工作流，24G L4 自动用量化版，40G+ 用 INT8，80G/96G G4 自动启用原版 BF16。",
+        descEn = "Mapped to /content/drive/MyDrive/EasyColab_H3 with built-in image & audio-video workflows; adapts precision automatically (GGUF on 24G L4, INT8 on 40G+, native BF16 on 80G/96G G4).",
+        badgeZh = "H3 专属",
+        badgeEn = "H3 Direct",
+        showPresetPacks = false,
+        supportsPrewarm = true
+    ),
+    ComfyProfileItem(
+        id = "sdxl",
+        persistDir = "EasyColab_ComfyUI",
+        titleZh = "SDXL 工作区",
+        titleEn = "SDXL Workspace",
+        descZh = "主力全能工作区，支持 4 套一键视频/首尾帧预置工作流包与自定义节点持久化。",
+        descEn = "Main general workspace with 4 1-tap video/FLF2V preset packs and persistent custom nodes.",
+        badgeZh = "SDXL / 视频包",
+        badgeEn = "SDXL / Video",
+        showPresetPacks = true,
+        supportsPrewarm = true
+    )
+)
+
+val ManifestAnnouncement.localizedTitle: String get() = L(titleZh, titleEn)
+val ManifestAnnouncement.localizedBody: String get() = L(bodyZh, bodyEn)
+val ManifestGpuOption.localizedLabel: String get() = L(labelZh, labelEn)
+val ComfyProfileItem.localizedTitle: String get() = L(titleZh, titleEn)
+val ComfyProfileItem.localizedDesc: String get() = L(descZh, descEn)
+val ComfyProfileItem.localizedBadge: String get() = L(badgeZh, badgeEn)
+
+fun ManifestModelExtra.toOpenModelSpec(): OpenModelSpec {
+    val mod = when (modality) {
+        "video_audio" -> ModelModality.VIDEO_AUDIO
+        "image" -> ModelModality.IMAGE
+        "comfyui" -> ModelModality.COMFY_UI
+        else -> ModelModality.LLM_VLM
+    }
+    val modes = when (mod) {
+        ModelModality.VIDEO_AUDIO -> listOf(
+            TaskModeItem("t2va", "文生音视频", "Text to Video+Audio", "输入镜头与声音描述生成视频", "Generate HD video & stereo audio from prompts"),
+            TaskModeItem("fl2va", "首尾帧生视频", "Keyframes to Video", "从相册选择首帧/尾帧参考图", "Pick start/end keyframes from Gallery")
+        )
+        ModelModality.IMAGE -> listOf(
+            TaskModeItem("t2i", "高清文生图", "HD Text-to-Image", "云端热更新图像生成管线", "Cloud hot-updated image generation"),
+            TaskModeItem("i2i_edit", "图生图重绘", "Image Restyle", "从手机相册选参考图重绘", "Pick a photo and adjust denoising strength")
+        )
+        ModelModality.COMFY_UI -> listOf(
+            TaskModeItem("comfy_canvas", "云端工作流与画布", "Workflows & Canvas", "管理工作区、预置包与内置画布", "Manage workspaces, packs & canvas"),
+            TaskModeItem("comfy_assets", "下权重与拉取成片", "Weights & Outputs", "8 线程极速下模型并拉回成片", "8-thread weight download & output pull")
+        )
+        else -> listOf(
+            TaskModeItem("chat", "深度推理对话", "Reasoning Chat", "云端模型对话与推理", "Cloud model chat & reasoning"),
+            TaskModeItem("vlm", "看图反推/视觉", "Vision & Prompt", "多模态看图分析与提示词生成", "Multimodal photo analysis & prompt generation"),
+            TaskModeItem("api", "API 协议网关", "API Gateway", "OpenAI (/v1) 与 Anthropic (/v1/messages) 接口", "OpenAI (/v1) & Anthropic (/v1/messages) endpoints")
+        )
+    }
+    return OpenModelSpec(
+        id = id,
+        nameZh = nameZh,
+        nameEn = nameEn,
+        shortTitleZh = shortTitleZh,
+        shortTitleEn = shortTitleEn,
+        repoId = repoId,
+        badgeZh = badgeZh,
+        badgeEn = badgeEn,
+        summaryZh = summaryZh,
+        summaryEn = summaryEn,
+        approxSizeGb = approxSizeGb,
+        modality = mod,
+        defaultSteps = defaultSteps,
+        modes = modes,
+        defaultFiles = emptyList(),
+        includePattern = includePattern,
+        isCustom = false
+    )
+}
+
+fun ManifestPromptTemplate.toPresetTemplate(): PresetTemplate {
+    val cat = when (category) {
+        "video_audio" -> ModelModality.VIDEO_AUDIO
+        "llm_vlm" -> ModelModality.LLM_VLM
+        "comfyui" -> ModelModality.COMFY_UI
+        else -> ModelModality.IMAGE
+    }
+    return PresetTemplate(
+        id = id,
+        category = cat,
+        nameZh = nameZh,
+        nameEn = nameEn,
+        visualZh = visualZh,
+        visualEn = visualEn,
+        soundscape = soundscape,
+        music = music
+    )
+}
+

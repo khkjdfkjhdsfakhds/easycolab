@@ -81,7 +81,7 @@ val generatedColabAssetsDir = layout.buildDirectory.dir("generated/colabAssets")
 
 val syncColabServerAssets by tasks.registering(Copy::class) {
     from(repoRoot) {
-        include("VERSION", "app.py", "EasyColab_Server.ipynb")
+        include("VERSION", "app.py", "runtime_auth.py", "EasyColab_Server.ipynb")
     }
     into(generatedColabAssetsDir)
 }
@@ -94,7 +94,7 @@ android {
         applicationId = "app.easycolab.studio"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10100
+        versionCode = 10200
         versionName = appVersionName
         manifestPlaceholders["googleOAuthScheme"] = googleOAuthReverseScheme
         vectorDrawables {
@@ -160,6 +160,10 @@ android {
         abortOnError = false
     }
 
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
+
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
@@ -203,4 +207,8 @@ dependencies {
 
     // Coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+
+    // JVM Unit Tests
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

@@ -19,7 +19,7 @@ RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 
 # 内置服务端与桥接资源，支持将 EasyColab.app 独立拖入 /Applications 开箱即用
-for res_file in "VERSION" "app.py" "runtime_auth.py" "colab_bridge.py" "EasyColab_Server.ipynb" "requirements.txt"; do
+for res_file in "VERSION" "app.py" "runtime_auth.py" "colab_bridge.py" "local_canvas_proxy.py" "EasyColab_Server.ipynb" "requirements.txt"; do
     if [ -f "${PROJECT_ROOT}/${res_file}" ]; then
         cp -f "${PROJECT_ROOT}/${res_file}" "${RESOURCES_DIR}/${res_file}"
     fi
@@ -53,6 +53,8 @@ cat > "${CONTENTS_DIR}/Info.plist" <<EOF
     <string>13.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSUserNotificationAlertStyle</key>
+    <string>alert</string>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsArbitraryLoads</key>
@@ -135,6 +137,7 @@ swiftc -O \
     -parse-as-library \
     -framework SwiftUI \
     -framework AppKit \
+    -framework UserNotifications \
     -framework AVKit \
     -framework UniformTypeIdentifiers \
     "${SCRIPT_DIR}/EasyColabStudio.swift" \
@@ -146,6 +149,7 @@ if swiftc -O \
     -parse-as-library \
     -framework SwiftUI \
     -framework AppKit \
+    -framework UserNotifications \
     -framework AVKit \
     -framework UniformTypeIdentifiers \
     "${SCRIPT_DIR}/EasyColabStudio.swift" \

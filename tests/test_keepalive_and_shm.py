@@ -3,12 +3,14 @@
 import ast
 from collections import namedtuple
 import io
+import json
 import os
 import socket
 import subprocess
 import sys
 import threading
 import time
+from typing import Optional, Tuple
 import unittest
 from unittest import mock
 
@@ -41,8 +43,8 @@ def _load_app_helpers():
         "os": os,
         "socket": socket,
         "shutil": mock.MagicMock(),
-        "Optional": object,
-        "Tuple": tuple,
+        "Optional": Optional,
+        "Tuple": Tuple,
         "LOADED_RUNTIMES": {},
         "_get_system_ram_gb": lambda: (0.0, 0.0),
     }
@@ -209,6 +211,41 @@ class ColabBridgeKeepaliveTest(unittest.TestCase):
         proc.stderr.close()
         self.assertEqual(rc, 0)
         self.assertLess(time.time() - t0, 2.0)
+
+    def test_cmd_keepalive_never_touches_client_hb_file(self):
+        sess = SessionState(
+            name="easycolab",
+            token="tok_abc",
+            url="https://8080-gpu-test.prod.r.colab.dev",
+            endpoint="m-s-test",
+            kernel_id="kid-main",
+            session_id="sid-fixed",
+        )
+        fake_info = type(
+            "I",
+            (),
+            {"paid_compute_units_balance": 120.0, "consumption_rate_hourly": 1.54, "assignments_count": 1},
+        )()
+        fake_client = type("C", (), {"get_consumption_user_info": lambda self: fake_info})()
+        fake_ws = mock.MagicMock()
+
+        out_buf = io.StringIO()
+        with mock.patch("colab_bridge._has_valid_token", return_value=True), \
+             mock.patch("colab_bridge._sync_and_adopt_sessions", return_value=({"easycolab": sess}, [])), \
+             mock.patch("colab_bridge._touch_colab_tunnel_keepalive"), \
+             mock.patch("colab_bridge._resolve_or_start_remote_kernel", return_value="kid-main"), \
+             mock.patch("colab_bridge._open_colab_proxy_ws", return_value=fake_ws), \
+             mock.patch("colab_bridge._send_proxy_ws_heartbeat", return_value=True) as m_hb, \
+             mock.patch("colab_bridge._build_session_items", return_value=[]), \
+             mock.patch.object(colab_bridge.state, "_client", fake_client), \
+             mock.patch.object(sys, "stdout", out_buf):
+            colab_bridge.cmd_keepalive()
+
+        m_hb.assert_called_once()
+        self.assertFalse(m_hb.call_args.kwargs.get("touch_client_hb", True))
+        payload = json.loads(out_buf.getvalue().strip())
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["touched_kernels"], 1)
 
 
 def _fake_assignment(endpoint: str, accel, shape=None, token: str = "tok_x", url: str = "https://8080-gpu.prod.r.colab.dev"):

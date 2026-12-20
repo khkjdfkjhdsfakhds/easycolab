@@ -85,6 +85,7 @@ struct EasyColabApp: App {
 class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         SleekScrollBarInstaller.install()
+        EasyColabNotificationManager.shared.configureOnLaunch()
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
     }

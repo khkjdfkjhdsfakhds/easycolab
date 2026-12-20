@@ -16,22 +16,64 @@ import base64
 import contextlib
 import secrets
 import signal
+import tempfile
 try:
-    from runtime_auth import authenticated_ingress, COMFY_BACKEND, COMFY_INGRESS, GRADIO_BACKEND, GRADIO_INGRESS
+    from runtime_auth import (
+        authenticated_ingress,
+        COMFY_BACKEND,
+        COMFY_INGRESS,
+        FORGE_BACKEND,
+        FORGE_INGRESS,
+        GRADIO_BACKEND,
+        GRADIO_INGRESS,
+        INGRESS_ACTIVITY_LOG,
+        SIMPAI_BACKEND,
+        SIMPAI_COMFY_BACKEND,
+        SIMPAI_COMFY_INGRESS,
+        SIMPAI_INGRESS,
+        get_nginx_upstreams,
+        is_nginx_ingress_active,
+        update_nginx_upstreams,
+    )
 except ImportError:
     authenticated_ingress = None
     GRADIO_INGRESS = 7860
     GRADIO_BACKEND = 27860
     COMFY_INGRESS = 8188
     COMFY_BACKEND = 28188
+    SIMPAI_INGRESS = 8186
+    SIMPAI_BACKEND = 28186
+    SIMPAI_COMFY_INGRESS = 8191
+    SIMPAI_COMFY_BACKEND = 8187
+    FORGE_INGRESS = 8192
+    FORGE_BACKEND = 27861
+    INGRESS_ACTIVITY_LOG = "/tmp/easycolab_ingress_activity.log"
+
+    def get_nginx_upstreams() -> Dict[int, int]:
+        return {
+            GRADIO_INGRESS: GRADIO_BACKEND,
+            COMFY_INGRESS: COMFY_BACKEND,
+            SIMPAI_INGRESS: SIMPAI_BACKEND,
+            SIMPAI_COMFY_INGRESS: SIMPAI_COMFY_BACKEND,
+            FORGE_INGRESS: FORGE_BACKEND,
+        }
+
+    def is_nginx_ingress_active() -> bool:
+        return False
+
+    def update_nginx_upstreams(_overrides: Dict[Any, int]) -> Tuple[bool, str]:
+        return False, "nginx ingress unavailable"
 if __name__ == "__main__" and not _DEPLOY_PASSWORD and (authenticated_ingress is None or not sys.stdin.isatty()):
     GRADIO_BACKEND = GRADIO_INGRESS
     COMFY_BACKEND = COMFY_INGRESS
+    SIMPAI_BACKEND = SIMPAI_INGRESS
+    SIMPAI_COMFY_BACKEND = SIMPAI_COMFY_INGRESS
+    FORGE_BACKEND = FORGE_INGRESS
 import subprocess
 import threading
 from collections import deque
 from datetime import datetime
-from typing import Optional, List, Tuple, Dict, Any
+from typing import Optional, List, Tuple, Dict, Any, Iterable
 
 # ==============================================================================
 # 实时终端进度与 tqdm 捕获器 (将 Colab 网页端的实时下载进度同步给 macOS App)
@@ -112,9 +154,14 @@ def get_live_console_Lines() -> List[str]:
 
 
 # ==============================================================================
-# 自动补齐音视频依赖 (防止出现 No module named 'av' 等错误)
+# 自动补齐音视频依赖 (异步延迟补齐，不阻塞 Gradio 隧道秒级上线)
 # ==============================================================================
+_RUNTIME_MEDIA_DEPS_LOCK = threading.Lock()
+_RUNTIME_MEDIA_DEPS_READY = False
+
+
 def ensure_runtime_dependencies():
+    import importlib.util
     missing = []
     for pkg, mod in [
         ("av", "av"),
@@ -129,13 +176,22 @@ def ensure_runtime_dependencies():
         except ImportError:
             missing.append(pkg)
     if missing:
-        print(f"正在自动安装缺失的运行期依赖: {', '.join(missing)} ...")
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q"] + missing)
-        print("缺失依赖自动安装完成。")
+        print(f"正在后台补齐运行期音视频依赖: {', '.join(missing)} ...")
+        uv_bin = "/usr/local/bin/uv"
+        if sys.platform.startswith("linux") and os.path.isfile(uv_bin) and os.access(uv_bin, os.X_OK):
+            rc = subprocess.call([uv_bin, "pip", "install", "--system", "-q", *missing])
+            if rc != 0:
+                subprocess.check_call([sys.executable, "-m", "pip", "install", "-q"] + missing)
+        else:
+            subprocess.check_call([sys.executable, "-m", "pip", "install", "-q"] + missing)
+        print("运行期音视频依赖后台补齐完成。")
+    if importlib.util.find_spec("hf_transfer") is not None:
+        os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
 
 
-ensure_runtime_dependencies()
-os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+import importlib.util as _imp_util
+if _imp_util.find_spec("hf_transfer") is not None:
+    os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
 # 强制 DiffSynth-Studio 所有内置下载走 HuggingFace 国际高速源 (彻底杜绝回退到国内 ModelScope 导致 1~2MB/s)
 os.environ["DIFFSYNTH_DOWNLOAD_SOURCE"] = "huggingface"
 # 将 DiskMap 的句柄缓冲阈值扩大至 1TB，避免加载 33B 模型时频繁关闭/重开 safetensors 映射
@@ -146,6 +202,7 @@ import json
 import shutil
 import urllib.parse
 import urllib.request
+import urllib.error
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import torch
 import gradio as gr
@@ -187,7 +244,23 @@ def _ensure_torchaudio_compatible():
                 pass
 
 
-_ensure_torchaudio_compatible()
+def ensure_server_media_deps_once():
+    """按需或开机后后台初始化 DiffSynth/音视频依赖与 torchaudio ABI，避免卡住端口就绪。"""
+    global _RUNTIME_MEDIA_DEPS_READY
+    if _RUNTIME_MEDIA_DEPS_READY:
+        return
+    with _RUNTIME_MEDIA_DEPS_LOCK:
+        if _RUNTIME_MEDIA_DEPS_READY:
+            return
+        try:
+            ensure_runtime_dependencies()
+        except Exception as ex:
+            print(f"[RuntimeDeps] 后台补齐音视频依赖异常: {ex}")
+        try:
+            _ensure_torchaudio_compatible()
+        except Exception:
+            pass
+        _RUNTIME_MEDIA_DEPS_READY = True
 
 
 def _register_triton_causal_conv1d_shim():
@@ -1076,8 +1149,9 @@ def _optimize_qwen35_for_fast_inference(mdl, max_context_len: int = 32768):
     except Exception as opt_err:
         print(f"[加速引擎] CUDAGraph 未捕获，融合算子仍保留 ({type(opt_err).__name__}: {opt_err})")
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
+from starlette.background import BackgroundTask
 
 # ==============================================================================
 # 全局状态、算力计费账本与 /dev/shm 内存盘加速 (借鉴 comfy-colab-kit)
@@ -1088,6 +1162,7 @@ try:
     IDLE_TIMEOUT_MINUTES = int(os.environ.get("EASYCOLAB_IDLE_TIMEOUT_MINUTES", "30").strip())
 except Exception:
     IDLE_TIMEOUT_MINUTES = 30  # 默认闲置 30 分钟自动释放 Colab 虚拟机，可在 Mac 端调节
+IDLE_AUTO_RELEASE_TRIGGERED = False
 
 import gc
 
@@ -1282,6 +1357,23 @@ def _is_drive_mounted_live() -> bool:
     return True
 
 
+def _is_rclone_fuse_mount(mount_point: str = "/content/drive/MyDrive") -> bool:
+    if not os.path.exists("/proc/mounts"):
+        return False
+    try:
+        with open("/proc/mounts", "r", encoding="utf-8", errors="ignore") as mf:
+            for raw in mf:
+                parts = raw.split()
+                if len(parts) < 3:
+                    continue
+                target = parts[1].replace("\\040", " ")
+                if target == mount_point and ("rclone" in parts[2] or "easycolab_gdrive" in parts[0]):
+                    return True
+    except Exception:
+        return False
+    return False
+
+
 DRIVE_MOUNTED = _is_drive_mounted_live()
 _RCLONE_DRIVE_PROBE_CACHE: Dict[str, Any] = {"mtime": -1.0, "ts": 0.0, "ok": False}
 
@@ -1321,22 +1413,68 @@ def _has_rclone_drive_remote() -> bool:
         return False
 
 
-COMFYUI_LOCK = threading.Lock()
+COMFYUI_LOCK = threading.RLock()
+_ASYNC_CLAIM_LOCK = threading.Lock()
+_DRIVE_SYNC_LOCK = threading.Lock()
+_DRIVE_SYNC_DONE_EVENT = threading.Event()
+_DRIVE_SYNC_DONE_EVENT.set()
+_WORKSPACE_SWITCH_SEQ = 0
+_ACTIVE_START_SEQ = 0
+_STATUS_SEQ = 0
+
+
+def _bump_status_seq_locked() -> int:
+    global _STATUS_SEQ
+    _STATUS_SEQ = int(_STATUS_SEQ or 0) + 1
+    COMFYUI_STATE["status_seq"] = _STATUS_SEQ
+    return _STATUS_SEQ
+
+
+def _bump_workspace_status_seq() -> int:
+    with _ASYNC_CLAIM_LOCK:
+        return _bump_status_seq_locked()
+
+
+_ACTIVE_LOG_TAILERS_LOCK = threading.Lock()
+_ACTIVE_LOG_TAILERS: List[threading.Event] = []
+_APP_STARTUP_GATED = (__name__ == "__main__")
+_APP_STARTUP_INIT_DONE = threading.Event()
+if not _APP_STARTUP_GATED:
+    _APP_STARTUP_INIT_DONE.set()
+_SIMPAI_COMFYD_FAIL_STREAK = 0
+_COMFY_QUEUE_FAIL_STREAK = 0
+
 COMFYUI_STATE: Dict[str, Any] = {
     "is_running": False,
     "is_starting": False,
+    "is_switching": False,
+    "comfy_unresponsive": False,
+    "switch_seq": 0,
+    "status_seq": 0,
+    "target_profile": "",
+    "simpai_comfy_ready": False,
     "is_syncing_drive": False,
     "is_downloading_weight": False,
     "installing_pack_id": "",
+    "is_building_cache": False,
+    "cache_build_result": None,
+    "cache_build_error": "",
+    "prewarm_state": "idle",
+    "prewarm_message": "",
+    "prewarm_groups": ["qwen21"],
     "progress": 0.0,
     "status_message": "尚未启动（支持一键拉起 ComfyUI + Google Drive 自动软链持久化）",
     "public_url": "",
     "local_port": COMFY_BACKEND,
+    "actual_simpai_main_port": int(globals().get("SIMPAI_BACKEND") or 28186),
+    "actual_simpai_comfy_port": int(globals().get("SIMPAI_COMFY_BACKEND") or 8187),
+    "actual_forge_port": int(globals().get("FORGE_BACKEND") or 27861),
     "queue_running": 0,
     "queue_pending": 0,
     "persistence_mode": "drive_symlink" if DRIVE_MOUNTED else ("rclone_drive_sync" if _has_rclone_drive_remote() else "local_only"),
     "persistence_label": "Google Drive 实时软链挂载" if DRIVE_MOUNTED else ("Google Drive 云盘自动持久化" if _has_rclone_drive_remote() else "实例本地高速存储"),
     "drive_persisted": bool(DRIVE_MOUNTED or _has_rclone_drive_remote()),
+    "active_profile": "sdxl",
     "custom_nodes_count": 0,
     "models_count": 0,
     "workflows_count": 0,
@@ -1345,6 +1483,233 @@ COMFYUI_STATE: Dict[str, Any] = {
     "comfy_proc": None,
     "tunnel_proc": None,
 }
+SIMPAI_REPO_ROOT = "/content/SimpAI_Studio"
+SIMPAI_VENV_DIR = "/content/simpai_venv"
+SIMPAI_STATE_ROOT = "/content/simpai_state"
+SIMPAI_MODELS_ROOT = "/content/SimpleModels"
+SIMPAI_DRIVE_PERSIST_DIR = "/content/drive/MyDrive/EasyColab_SimpAI"
+SIMPAI_STATE: Dict[str, Any] = {
+    "comfy_public_url": "",
+    "comfy_tunnel_obj": None,
+    "comfy_tunnel_proc": None,
+    "forge_neo_running": False,
+    "forge_neo_starting": False,
+    "forge_neo_url": "",
+    "forge_neo_status": "未启动",
+    "forge_proc": None,
+    "forge_tunnel_obj": None,
+    "forge_tunnel_proc": None,
+    "is_busy": False,
+    "last_sync_ts": 0.0,
+    "last_state_sig": "",
+}
+_SIMPAI_LOCK = threading.RLock()
+
+
+def _register_log_tailer_stop_event() -> threading.Event:
+    ev = threading.Event()
+    with _ACTIVE_LOG_TAILERS_LOCK:
+        _ACTIVE_LOG_TAILERS[:] = [e for e in _ACTIVE_LOG_TAILERS if not e.is_set()]
+        _ACTIVE_LOG_TAILERS.append(ev)
+    return ev
+
+
+def _stop_all_log_tailers() -> int:
+    with _ACTIVE_LOG_TAILERS_LOCK:
+        evs = list(_ACTIVE_LOG_TAILERS)
+        _ACTIVE_LOG_TAILERS.clear()
+    for ev in evs:
+        ev.set()
+    return len(evs)
+
+
+def _bump_workspace_switch_seq(
+    target_profile: Optional[str] = None,
+    *,
+    switching: Optional[bool] = None,
+    claim_start: bool = False,
+) -> int:
+    global _WORKSPACE_SWITCH_SEQ, _ACTIVE_START_SEQ
+    with _ASYNC_CLAIM_LOCK:
+        _WORKSPACE_SWITCH_SEQ += 1
+        seq = _WORKSPACE_SWITCH_SEQ
+        COMFYUI_STATE["switch_seq"] = seq
+        if target_profile is not None:
+            COMFYUI_STATE["target_profile"] = str(target_profile)
+        if switching is not None:
+            COMFYUI_STATE["is_switching"] = bool(switching)
+        if claim_start:
+            _ACTIVE_START_SEQ = seq
+        bump_st = globals().get("_bump_status_seq_locked")
+        if callable(bump_st):
+            bump_st()
+        return seq
+
+
+def _is_start_seq_stale(my_seq: Optional[int], expected_profile: Optional[str] = None) -> bool:
+    if my_seq is not None:
+        active_seq = int(globals().get("_ACTIVE_START_SEQ") or 0)
+        switch_seq = int(globals().get("_WORKSPACE_SWITCH_SEQ") or 0)
+        if active_seq and my_seq != active_seq:
+            return True
+        if switch_seq and my_seq < switch_seq:
+            return True
+    if expected_profile is not None:
+        get_prof = globals().get("_get_active_comfy_profile")
+        if callable(get_prof) and get_prof() != expected_profile:
+            return True
+    return False
+
+
+def _clear_stale_workspace_runtime_state(
+    *,
+    clear_starting: bool = False,
+    reset_local_port: bool = False,
+    status_message: Optional[str] = None,
+) -> None:
+    global _SIMPAI_COMFYD_FAIL_STREAK, _COMFY_QUEUE_FAIL_STREAK
+    _SIMPAI_COMFYD_FAIL_STREAK = 0
+    _COMFY_QUEUE_FAIL_STREAK = 0
+    COMFYUI_STATE["is_running"] = False
+    COMFYUI_STATE["comfy_unresponsive"] = False
+    if clear_starting:
+        COMFYUI_STATE["is_starting"] = False
+    COMFYUI_STATE["public_url"] = ""
+    COMFYUI_STATE["simpai_comfy_ready"] = False
+    COMFYUI_STATE["queue_running"] = 0
+    COMFYUI_STATE["queue_pending"] = 0
+    COMFYUI_STATE["progress"] = 0.0
+    COMFYUI_STATE["last_history_count"] = 0
+    COMFYUI_STATE["prewarm_state"] = "idle"
+    COMFYUI_STATE["prewarm_message"] = ""
+    if reset_local_port:
+        COMFYUI_STATE["local_port"] = int(globals().get("COMFY_BACKEND") or 28188)
+        COMFYUI_STATE["actual_simpai_main_port"] = int(globals().get("SIMPAI_BACKEND") or 28186)
+        COMFYUI_STATE["actual_simpai_comfy_port"] = int(globals().get("SIMPAI_COMFY_BACKEND") or 8187)
+        COMFYUI_STATE["actual_forge_port"] = int(globals().get("FORGE_BACKEND") or 27861)
+    if status_message is not None:
+        COMFYUI_STATE["status_message"] = status_message
+    simpai_st = globals().get("SIMPAI_STATE")
+    if isinstance(simpai_st, dict):
+        simpai_st["comfy_public_url"] = ""
+        simpai_st["forge_neo_running"] = False
+        simpai_st["forge_neo_starting"] = False
+        simpai_st["forge_neo_url"] = ""
+    st_cache = globals().get("_COMFY_STATUS_CACHE")
+    if isinstance(st_cache, dict):
+        st_cache["ts"] = 0.0
+        st_cache["packs_ts"] = 0.0
+        st_cache["packs_root"] = ""
+        st_cache["packs"] = []
+        st_cache["counts"] = (0, 0, 0)
+        st_cache["outputs"] = []
+        st_cache["workflows"] = []
+
+
+def _pick_free_loopback_port(
+    preferred_port: int,
+    *,
+    fallback_start: int = 28200,
+    fallback_end: int = 28299,
+    exclude: Optional[Iterable[int]] = None,
+) -> int:
+    """Return preferred_port if bindable & unused, else pick a clean free loopback port in fallback range."""
+    bindable_fn = globals().get("_is_port_bindable")
+    open_fn = globals().get("_is_loopback_port_open")
+
+    def _is_clean(p: int) -> bool:
+        if callable(open_fn) and open_fn(p):
+            return False
+        if callable(bindable_fn):
+            return bool(bindable_fn(p))
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.bind(("127.0.0.1", int(p)))
+            return True
+        except OSError:
+            return False
+
+    pref = int(preferred_port)
+    excluded = {int(x) for x in (exclude or ()) if x}
+    if pref not in excluded and _is_clean(pref):
+        return pref
+
+    reserved = set(excluded) | {
+        int(globals().get("GRADIO_INGRESS") or 7860),
+        int(globals().get("GRADIO_BACKEND") or 27860),
+        int(globals().get("COMFY_INGRESS") or 8188),
+        int(globals().get("COMFY_BACKEND") or 28188),
+        int(globals().get("SIMPAI_INGRESS") or 8186),
+        int(globals().get("SIMPAI_BACKEND") or 28186),
+        int(globals().get("SIMPAI_COMFY_INGRESS") or 8191),
+        int(globals().get("SIMPAI_COMFY_BACKEND") or 8187),
+        int(globals().get("FORGE_INGRESS") or 8192),
+        int(globals().get("FORGE_BACKEND") or 27861),
+    }
+    for cand in range(int(fallback_start), int(fallback_end) + 1):
+        if cand in reserved:
+            continue
+        if _is_clean(cand):
+            return cand
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _ensure_backend_port_with_nginx_fallback(
+    role: str,
+    ingress_port: int,
+    default_backend: int,
+    *,
+    exclude: Optional[Iterable[int]] = None,
+) -> Tuple[int, bool]:
+    """Ensure backend port is bindable; if default is pinned (e.g. D-state ghost), pick fallback & reload nginx."""
+    def_port = int(default_backend)
+    ing_port = int(ingress_port)
+    chosen = _pick_free_loopback_port(def_port, exclude=exclude)
+    upd_fn = globals().get("update_nginx_upstreams")
+    nginx_active_fn = globals().get("is_nginx_ingress_active")
+    nginx_active = bool(callable(nginx_active_fn) and nginx_active_fn())
+
+    if chosen == def_port:
+        if nginx_active and callable(upd_fn):
+            try:
+                upd_fn({ing_port: def_port})
+            except Exception:
+                pass
+        return def_port, False
+
+    classify_fn = globals().get("_classify_port_holders")
+    holder_info = {}
+    if callable(classify_fn):
+        try:
+            holder_info = classify_fn((def_port,)).get(def_port, {})
+        except Exception:
+            holder_info = {}
+    d_pids = holder_info.get("d_state_pids") or []
+    all_pids = holder_info.get("pids") or []
+    ghost_note = f"D态不可杀线程={d_pids}" if d_pids else f"残留占用PID={all_pids}"
+
+    if nginx_active and callable(upd_fn):
+        ok_rel, rel_msg = upd_fn({ing_port: chosen})
+        if ok_rel:
+            print(
+                f"[EasyColab] 🔀 {role} 默认端口 {def_port} 不可绑定 ({ghost_note})，"
+                f"已自动切换至空闲回环端口 {chosen} 并热重载 nginx ({ing_port} -> {chosen})"
+            )
+            return chosen, True
+        print(
+            f"[EasyColab] ⚠️ {role} 默认端口 {def_port} 被占用且 nginx 热重载失败 ({rel_msg})，继续尝试默认端口"
+        )
+        return def_port, False
+
+    print(
+        f"[EasyColab] 🔀 {role} 默认端口 {def_port} 不可绑定 ({ghost_note})，"
+        f"已自动切换至空闲回环端口 {chosen}"
+    )
+    return chosen, True
 MODEL_BASE_ROOT = (
     "/content/drive/MyDrive/EasyColab_Models"
     if DRIVE_MOUNTED
@@ -2585,7 +2950,12 @@ def _persist_generated_output_to_drive(output_path: str) -> str:
                     "rclone", "copy",
                     output_path,
                     "easycolab_gdrive:EasyColab_Drive/EasyColab_Outputs",
-                    "--drive-chunk-size", "64M",
+                    "--exclude", "custom_nodes/**",
+                    "--drive-chunk-size", "128M",
+                    "--tpslimit", "3",
+                    "--transfers", "2",
+                    "--checkers", "2",
+                    "--fast-list",
                 ],
                 capture_output=True,
                 text=True,
@@ -2627,6 +2997,7 @@ def fast_parallel_hf_download(
     使用 8 路并发 HTTP Range 连接直接从 HuggingFace CDN 下载大权重文件至内存盘/本地盘，
     规避单连接 ~60MB/s 限速，在 Colab 上可达 400~700 MB/s。
     """
+    ensure_server_media_deps_once()
     os.makedirs(dest_dir, exist_ok=True)
     dest_path = os.path.join(dest_dir, filename)
     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
@@ -3035,17 +3406,17 @@ class _ActiveApiStreamGuard:
         return False
 
 
-def estimate_cu_burn_rate(gpu_name: str) -> float:
+def estimate_cu_burn_rate(gpu_name: str, vram_total_gb: float = 0.0) -> float:
     """根据 Colab GPU 型号估算每小时消耗的计算单元 (CU/hr)"""
     name_up = (gpu_name or "").upper()
     if "H100" in name_up:
-        return 11.78
+        return 11.80
     elif "PRO 6000" in name_up or "BLACKWELL" in name_up or "G4" in name_up:
-        return 10.05
+        return 8.90
     elif "A100" in name_up:
-        return 5.37
+        return 6.77 if float(vram_total_gb or 0.0) >= 60.0 else 5.30
     elif "L4" in name_up:
-        return 1.71
+        return 1.54
     elif "T4" in name_up:
         return 1.17
     elif "V100" in name_up:
@@ -3053,49 +3424,139 @@ def estimate_cu_burn_rate(gpu_name: str) -> float:
     return 1.50
 
 
-def _idle_watchdog_loop():
-    """借鉴 comfy-colab-kit 的 stopper.py：当超过设定闲置时间无任务时自动释放 Colab 虚拟机"""
-    global _STOP_JUPYTER_KEEPALIVE
-    while True:
-        time.sleep(15)
-        # 检查客户端桥接层 (cmd_keepalive) 写入的保活时间戳文件
+def _check_ingress_activity_log(log_path: Optional[str] = None, max_bytes: int = 1024 * 1024) -> bool:
+    """检查 nginx 交互流量日志 mtime 是否晚于 LAST_ACTIVE_TIME，并在超限时保留原始 mtime 截断。"""
+    target_log = log_path or globals().get("INGRESS_ACTIVITY_LOG") or "/tmp/easycolab_ingress_activity.log"
+    try:
+        if not os.path.exists(target_log):
+            return False
+        st = os.stat(target_log)
+        active = st.st_mtime > LAST_ACTIVE_TIME
+        if st.st_size > max_bytes:
+            try:
+                with open(target_log, "r+b") as lf:
+                    lf.truncate(0)
+                os.utime(target_log, ns=(st.st_atime_ns, st.st_mtime_ns))
+            except OSError:
+                pass
+        return active
+    except Exception:
+        return False
+
+
+def _is_simpai_busy() -> bool:
+    """检查 SimpAI 主端、内置 ComfyD 之外的本地推理队列或 Forge Neo 是否正在执行任务。"""
+    simpai_st = globals().get("SIMPAI_STATE") or {}
+    if simpai_st.get("is_busy") or simpai_st.get("forge_neo_starting"):
+        return True
+    get_prof = globals().get("_get_active_comfy_profile")
+    cur_prof = get_prof() if callable(get_prof) else str(COMFYUI_STATE.get("active_profile") or "")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    if cur_prof == "simpai" and COMFYUI_STATE.get("is_running"):
+        simpai_port = int(globals().get("SIMPAI_BACKEND") or 28186)
         try:
-            if os.path.exists("/tmp/.easycolab_client_hb"):
-                hb_mtime = os.path.getmtime("/tmp/.easycolab_client_hb")
-                if hb_mtime > LAST_ACTIVE_TIME:
-                    touch_activity()
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{simpai_port}/gradio_api/run/get_start_timestamp",
+                data=b'{"data":[]}',
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with opener.open(req, timeout=0.8) as resp:
+                payload = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+            data_list = payload.get("data") if isinstance(payload, dict) else None
+            if isinstance(data_list, list) and data_list:
+                parts = str(data_list[0]).split(",")
+                if len(parts) >= 2 and int(float(parts[1])) > 0:
+                    return True
         except Exception:
             pass
+        try:
+            with opener.open(f"http://127.0.0.1:{simpai_port}/gradio_api/queue/status", timeout=0.8) as resp:
+                q_obj = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+            if isinstance(q_obj, dict) and int(q_obj.get("queue_size") or 0) > 0:
+                return True
+        except Exception:
+            pass
+    if simpai_st.get("forge_neo_running"):
+        forge_port = int(globals().get("FORGE_BACKEND") or 27861)
+        try:
+            with opener.open(
+                f"http://127.0.0.1:{forge_port}/sdapi/v1/progress?skip_current_image=true",
+                timeout=0.8,
+            ) as resp:
+                p_obj = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+            if isinstance(p_obj, dict):
+                st_obj = p_obj.get("state") if isinstance(p_obj.get("state"), dict) else {}
+                if int(st_obj.get("job_count") or 0) > 0 or float(p_obj.get("progress") or 0.0) > 0.0:
+                    return True
+        except Exception:
+            pass
+    return False
 
-        # 若正在下载、加载模型、生成视频/LLM推理或 ComfyUI 正在运行/安装/执行节点队列，持续刷新活跃时间并向本地 Jupyter 发送保活脉冲
-        if (
-            MODEL_DOWNLOAD_STATE["is_downloading"]
-            or MODEL_DOWNLOAD_STATE["is_loading_vram"]
-            or GPU_LOCK.locked()
-            or _ACTIVE_API_STREAMS > 0
-            or COMFYUI_STATE.get("is_running")
-            or COMFYUI_STATE["is_starting"]
-            or COMFYUI_STATE["is_downloading_weight"]
-            or COMFYUI_STATE["queue_running"] > 0
-            or COMFYUI_STATE["queue_pending"] > 0
-        ):
-            touch_activity()
-            continue
 
-        if IDLE_TIMEOUT_MINUTES <= 0:
-            _ping_local_colab_jupyter(force=False)
-            continue
+def _idle_watchdog_tick() -> bool:
+    """执行单次闲置看门狗检查；若触发超时释放则返回 True，否则返回 False。"""
+    global _STOP_JUPYTER_KEEPALIVE, IDLE_AUTO_RELEASE_TRIGGERED
+    # 检查客户端桥接层 (cmd_keepalive) 写入的保活时间戳文件
+    try:
+        if os.path.exists("/tmp/.easycolab_client_hb"):
+            hb_mtime = os.path.getmtime("/tmp/.easycolab_client_hb")
+            if hb_mtime > LAST_ACTIVE_TIME:
+                touch_activity()
+    except Exception:
+        pass
 
-        idle_sec = time.time() - LAST_ACTIVE_TIME
-        if idle_sec >= IDLE_TIMEOUT_MINUTES * 60:
-            _STOP_JUPYTER_KEEPALIVE = True
-            _JUPYTER_HB_WAKE_EVENT.set()
-            print(f"🛑 [自动省额度看门狗] 已连续闲置 {IDLE_TIMEOUT_MINUTES} 分钟，正在自动释放 Colab 虚拟机...")
-            disconnect_colab_runtime()
+    # 检查真实交互式入口流量（排除心跳/状态轮询），并在超 1MB 时截断日志
+    if _check_ingress_activity_log():
+        touch_activity()
+
+    # 仅在真实推理、下载、加载、排队或存在实时交互流量时保持活跃；不再因 is_running==True 无限续命
+    if (
+        MODEL_DOWNLOAD_STATE["is_downloading"]
+        or MODEL_DOWNLOAD_STATE["is_loading_vram"]
+        or GPU_LOCK.locked()
+        or _ACTIVE_API_STREAMS > 0
+        or COMFYUI_STATE["is_starting"]
+        or COMFYUI_STATE["is_downloading_weight"]
+        or COMFYUI_STATE.get("is_building_cache", False)
+        or COMFYUI_STATE["queue_running"] > 0
+        or COMFYUI_STATE["queue_pending"] > 0
+        or _is_simpai_busy()
+    ):
+        touch_activity()
+        return False
+
+    if IDLE_TIMEOUT_MINUTES <= 0:
+        _ping_local_colab_jupyter(force=False)
+        return False
+
+    idle_sec = time.time() - LAST_ACTIVE_TIME
+    if idle_sec >= IDLE_TIMEOUT_MINUTES * 60:
+        _STOP_JUPYTER_KEEPALIVE = True
+        IDLE_AUTO_RELEASE_TRIGGERED = True
+        _JUPYTER_HB_WAKE_EVENT.set()
+        print(f"🛑 [自动省额度看门狗] 已连续闲置 {IDLE_TIMEOUT_MINUTES} 分钟，正在安全保存状态并释放 Colab 虚拟机...")
+        try:
+            simpai_st = globals().get("SIMPAI_STATE") or {}
+            if COMFYUI_STATE.get("is_running") or simpai_st.get("forge_neo_running"):
+                stop_fn = globals().get("stop_comfyui_core")
+                if callable(stop_fn):
+                    stop_fn(sync_before_stop=True)
+        except Exception as stop_ex:
+            print(f"⚠️ [自动省额度看门狗] 停机前清理/同步异常（继续释放虚拟机）: {stop_ex}")
+        disconnect_colab_runtime()
+        return True
+    # 尚在用户设定的活跃保活窗口内，轻触本地 Jupyter 防止 Colab 提前强杀
+    _ping_local_colab_jupyter(force=False)
+    return False
+
+
+def _idle_watchdog_loop():
+    """借鉴 comfy-colab-kit 的 stopper.py：当超过设定闲置时间无真实任务与交互流量时自动停服同步并释放 Colab 虚拟机"""
+    while True:
+        time.sleep(15)
+        if _idle_watchdog_tick():
             break
-        else:
-            # 尚在用户设定的活跃保活窗口内，轻触本地 Jupyter 防止 Colab 提前强杀
-            _ping_local_colab_jupyter(force=False)
 
 
 threading.Thread(target=_idle_watchdog_loop, daemon=True).start()
@@ -3347,7 +3808,7 @@ def _sample_live_hardware_telemetry_once() -> Dict[str, Any]:
         free_gb = round(free_mem / (1024 ** 3), 2)
         total_gb = round(total_mem / (1024 ** 3), 2)
         used_gb = round(total_gb - free_gb, 2)
-        cu_rate = estimate_cu_burn_rate(gpu_name)
+        cu_rate = estimate_cu_burn_rate(gpu_name, total_gb)
 
     snap = {
         "cuda_available": cuda_avail,
@@ -3462,6 +3923,7 @@ def get_gpu_status_dict(model_id: Optional[str] = None) -> Dict[str, Any]:
         "session_cu_used": session_cu_used,
         "idle_timeout_minutes": IDLE_TIMEOUT_MINUTES,
         "idle_remaining_seconds": idle_remaining_seconds,
+        "idle_auto_released": bool(globals().get("IDLE_AUTO_RELEASE_TRIGGERED", False)),
         "api_key_enabled": True,
         "api_key_configured": API_AUTH_KEY != INITIAL_API_KEY,
         "api_request_count": API_REQUEST_COUNT,
@@ -3566,27 +4028,32 @@ def _async_backup_to_drive(src_file: str, dst_dir: str, fname: str):
         print(f"[后台云盘同步跳过] {fname}: {e}")
 
 
-def download_model_weights_core(model_id: Optional[str] = None, hf_token: str = "") -> Tuple[bool, str]:
+def download_model_weights_core(
+    model_id: Optional[str] = None,
+    hf_token: str = "",
+    _preclaimed: bool = False,
+) -> Tuple[bool, str]:
     global SELECTED_MODEL_ID
     touch_activity()
     _refresh_drive_mount_state()
-    if MODEL_DOWNLOAD_STATE["is_downloading"]:
+    if not _preclaimed and MODEL_DOWNLOAD_STATE["is_downloading"]:
         return False, "模型正在下载中，请稍候..."
 
-    norm_id = _normalize_builtin_model_alias(model_id)
-    target_id = norm_id if (norm_id and norm_id in MODEL_CATALOG) else SELECTED_MODEL_ID
-    SELECTED_MODEL_ID = target_id
-    spec = MODEL_CATALOG[target_id]
-    repo_id = spec["repo_id"]
-    req_files = spec["files"]
-
     MODEL_DOWNLOAD_STATE["is_downloading"] = True
-    MODEL_DOWNLOAD_STATE["progress"] = 0.02
-    MODEL_DOWNLOAD_STATE["message"] = f"正在为 {spec['name']} 启动 8 路并发 HTTP Range 极速下载通道..."
-    with CONSOLE_LOCK:
-        ACTIVE_TQDM_BARS.clear()
-
+    spec = None
     try:
+        norm_id = _normalize_builtin_model_alias(model_id)
+        target_id = norm_id if (norm_id and norm_id in MODEL_CATALOG) else SELECTED_MODEL_ID
+        SELECTED_MODEL_ID = target_id
+        spec = MODEL_CATALOG[target_id]
+        repo_id = spec["repo_id"]
+        req_files = spec["files"]
+
+        MODEL_DOWNLOAD_STATE["progress"] = 0.02
+        MODEL_DOWNLOAD_STATE["message"] = f"正在为 {spec['name']} 启动 8 路并发 HTTP Range 极速下载通道..."
+        with CONSOLE_LOCK:
+            ACTIVE_TQDM_BARS.clear()
+
         if hf_token and hf_token.strip():
             os.environ["HF_TOKEN"] = hf_token.strip()
             from huggingface_hub import login
@@ -3713,7 +4180,8 @@ def download_model_weights_core(model_id: Optional[str] = None, hf_token: str = 
         return True, msg
 
     except Exception as e:
-        err_msg = f"下载 {spec['name']} 权重出错: {str(e)}"
+        model_label = spec["name"] if spec else (model_id or SELECTED_MODEL_ID)
+        err_msg = f"下载 {model_label} 权重出错: {str(e)}"
         MODEL_DOWNLOAD_STATE["message"] = err_msg
         print(err_msg)
         return False, err_msg
@@ -4784,57 +5252,163 @@ class _CausalLMProcessorAdapter:
         return self.tokenizer(text, padding=padding, return_tensors=return_tensors)
 
 
+_DIFFSYNTH_INIT_LOCK = threading.Lock()
+
+
+def _ensure_diffsynth_studio_ready():
+    """仅在云端加载 DiffSynth 原生模型时按需克隆并配置 DiffSynth-Studio，避免 ComfyUI 纯生图开机空耗。"""
+    ds_dir = "/content/DiffSynth-Studio"
+    if not os.path.isdir("/content"):
+        return
+    if os.path.exists(ds_dir):
+        if os.path.isdir(ds_dir) and ds_dir not in sys.path:
+            sys.path.insert(0, ds_dir)
+        return
+    with _DIFFSYNTH_INIT_LOCK:
+        if not os.path.isdir("/content"):
+            return
+        if os.path.exists(ds_dir):
+            if os.path.isdir(ds_dir) and ds_dir not in sys.path:
+                sys.path.insert(0, ds_dir)
+            return
+
+        print("[DiffSynth] 检测到尚未部署 DiffSynth-Studio，正在按需极速克隆并补齐缺失依赖...", flush=True)
+        try:
+            subprocess.run(
+                ["git", "clone", "--depth", "1", "https://github.com/modelscope/DiffSynth-Studio.git", ds_dir],
+                check=True,
+            )
+        except Exception:
+            shutil.rmtree(ds_dir, ignore_errors=True)
+            raise
+
+        if ds_dir not in sys.path:
+            sys.path.insert(0, ds_dir)
+
+        required_specs = [
+            "bitsandbytes",
+            "hf_transfer",
+            "qwen-vl-utils",
+            "kernels>=0.17.2,<0.18.0",
+            "av",
+            "modelscope",
+            "soundfile",
+            "librosa",
+        ]
+        missing_specs: List[str] = []
+        try:
+            import importlib.metadata
+            from packaging.requirements import Requirement
+
+            installed_map: Dict[str, str] = {}
+            for dist in importlib.metadata.distributions():
+                dist_name = dist.metadata.get("Name") if dist.metadata else ""
+                if dist_name:
+                    installed_map[re.sub(r"[-_.]+", "-", dist_name).lower()] = str(dist.version)
+
+            for spec in required_specs:
+                try:
+                    req = Requirement(spec)
+                    norm_name = re.sub(r"[-_.]+", "-", req.name).lower()
+                    cur_ver = installed_map.get(norm_name)
+                    if not cur_ver or (req.specifier and not req.specifier.contains(cur_ver, prereleases=True)):
+                        missing_specs.append(spec)
+                except Exception:
+                    missing_specs.append(spec)
+        except Exception:
+            missing_specs = list(required_specs)
+
+        constraints_file = _ensure_runtime_pip_constraints_file()
+        if missing_specs:
+            print(f"[DiffSynth] 正在补齐 {len(missing_specs)} 项缺失依赖: {', '.join(missing_specs)}", flush=True)
+            subprocess.run(
+                [
+                    sys.executable, "-m", "pip", "install", "-q",
+                    "--no-input", "--prefer-binary", "--upgrade-strategy", "only-if-needed",
+                    "-c", constraints_file,
+                    *missing_specs,
+                ],
+                check=True,
+            )
+
+        subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-q", "--no-input", "--no-deps", "-e", ds_dir],
+            check=True,
+        )
+        import importlib
+        importlib.invalidate_caches()
+        print("[DiffSynth] DiffSynth-Studio 按需部署就绪。", flush=True)
+
+
 def load_model_to_vram_core(
     model_id: Optional[str] = None,
     precision_mode: str = "bf16",
     offload_mode: str = "disk",
     hf_token: str = "",
     context_length: Optional[int] = None,
+    _preclaimed: bool = False,
 ) -> Tuple[bool, str]:
     global SELECTED_MODEL_ID, QWEN_CONTEXT_LENGTH
     touch_activity()
-
-    if context_length is not None:
-        QWEN_CONTEXT_LENGTH = _clamp_context_length(context_length)
-    ctx_len = QWEN_CONTEXT_LENGTH
-
-    if MODEL_DOWNLOAD_STATE["is_loading_vram"]:
+    if not _preclaimed and MODEL_DOWNLOAD_STATE["is_loading_vram"]:
         return False, "模型正在加载进显存中，请稍候..."
 
-    if not torch.cuda.is_available():
-        return False, "未检测到 CUDA GPU！请在 Colab 中切换为 G4 / A100 / L4 GPU。"
-
-    norm_id = _normalize_builtin_model_alias(model_id)
-    target_id = norm_id if (norm_id and norm_id in MODEL_CATALOG) else SELECTED_MODEL_ID
-    SELECTED_MODEL_ID = target_id
-    spec = MODEL_CATALOG[target_id]
-    pipeline_arch = spec.get("pipeline_arch") or target_id
-    file_status = check_model_files_status(target_id)
-    auto_switched_notice = ""
-
-    if target_id == "qwen38_27b_gguf":
-        if not (
-            _find_existing_model_file("qwen38_27b_gguf", "Qwen3.8-27B-UD-Q4_K_M.gguf")
-            and _find_existing_model_file("qwen38_27b_gguf", "mmproj-F16.gguf")
-        ):
-            return False, f"{spec['name']} 权重尚未下载完整 ({file_status['downloaded_count']}/{file_status['total_count']})！请先点击「下载权重」。"
-    elif pipeline_arch == "gguf":
-        main_ggufs = [
-            fn for fn, _ in spec.get("files", [])
-            if fn.lower().endswith(".gguf") and "mmproj" not in fn.lower() and "/mtp" not in fn.lower() and not os.path.basename(fn.lower()).startswith("mtp")
-        ]
-        if not main_ggufs or not all(_find_existing_model_file(target_id, fn) for fn in main_ggufs):
-            return False, f"{spec['name']} GGUF 主权重尚未下载完整 ({file_status['downloaded_count']}/{file_status['total_count']})！请先点击「下载权重」。"
-    else:
-        if not file_status["all_downloaded"]:
-            return False, f"{spec['name']} 权重尚未下载完整 ({file_status['downloaded_count']}/{file_status['total_count']})！请先点击「下载权重」。"
-
-    t_start = time.time()
     MODEL_DOWNLOAD_STATE["is_loading_vram"] = True
-    MODEL_DOWNLOAD_STATE["progress"] = 0.12
-    MODEL_DOWNLOAD_STATE["message"] = f"正在评估显存余量并装载 {spec['name']} 至 GPU..."
-    with CONSOLE_LOCK:
-        ACTIVE_TQDM_BARS.clear()
+    entered_gpu_lock = False
+    try:
+        ensure_server_media_deps_once()
+        _ensure_diffsynth_studio_ready()
+
+        if context_length is not None:
+            QWEN_CONTEXT_LENGTH = _clamp_context_length(context_length)
+        ctx_len = QWEN_CONTEXT_LENGTH
+
+        if not torch.cuda.is_available():
+            err = "未检测到 CUDA GPU！请在 Colab 中切换为 G4 / A100 / L4 GPU。"
+            MODEL_DOWNLOAD_STATE["message"] = err
+            return False, err
+
+        norm_id = _normalize_builtin_model_alias(model_id)
+        target_id = norm_id if (norm_id and norm_id in MODEL_CATALOG) else SELECTED_MODEL_ID
+        SELECTED_MODEL_ID = target_id
+        spec = MODEL_CATALOG[target_id]
+        pipeline_arch = spec.get("pipeline_arch") or target_id
+        file_status = check_model_files_status(target_id)
+        auto_switched_notice = ""
+
+        if target_id == "qwen38_27b_gguf":
+            if not (
+                _find_existing_model_file("qwen38_27b_gguf", "Qwen3.8-27B-UD-Q4_K_M.gguf")
+                and _find_existing_model_file("qwen38_27b_gguf", "mmproj-F16.gguf")
+            ):
+                err = f"{spec['name']} 权重尚未下载完整 ({file_status['downloaded_count']}/{file_status['total_count']})！请先点击「下载权重」。"
+                MODEL_DOWNLOAD_STATE["message"] = err
+                return False, err
+        elif pipeline_arch == "gguf":
+            main_ggufs = [
+                fn for fn, _ in spec.get("files", [])
+                if fn.lower().endswith(".gguf") and "mmproj" not in fn.lower() and "/mtp" not in fn.lower() and not os.path.basename(fn.lower()).startswith("mtp")
+            ]
+            if not main_ggufs or not all(_find_existing_model_file(target_id, fn) for fn in main_ggufs):
+                err = f"{spec['name']} GGUF 主权重尚未下载完整 ({file_status['downloaded_count']}/{file_status['total_count']})！请先点击「下载权重」。"
+                MODEL_DOWNLOAD_STATE["message"] = err
+                return False, err
+        else:
+            if not file_status["all_downloaded"]:
+                err = f"{spec['name']} 权重尚未下载完整 ({file_status['downloaded_count']}/{file_status['total_count']})！请先点击「下载权重」。"
+                MODEL_DOWNLOAD_STATE["message"] = err
+                return False, err
+
+        t_start = time.time()
+        MODEL_DOWNLOAD_STATE["progress"] = 0.12
+        MODEL_DOWNLOAD_STATE["message"] = f"正在评估显存余量并装载 {spec['name']} 至 GPU..."
+        with CONSOLE_LOCK:
+            ACTIVE_TQDM_BARS.clear()
+        entered_gpu_lock = True
+    finally:
+        if not entered_gpu_lock:
+            MODEL_DOWNLOAD_STATE["is_loading_vram"] = False
+            touch_activity()
 
     with GPU_LOCK:
         try:
@@ -5765,16 +6339,232 @@ COMFY_STANDARD_MODEL_SUBDIRS = [
     "embeddings",
     "style_models",
     "gguf",
+    "sams",
+    "ultralytics",
+    "annotators",
+    "wd14_tagger",
+    "LLM",
 ]
 
 _COMFY_PROTECTED_PIP_PKGS = re.compile(
-    r"^\s*(torch|torchvision|torchaudio|xformers)($|[<>=!~;\s\[])",
+    r"^\s*(torch|torchvision|torchaudio|xformers|triton|numpy|bitsandbytes|nvidia-[a-z0-9_-]+)($|[<>=!~;\s\[@])",
     re.IGNORECASE,
 )
+_COMFY_KEEP_INSTALLED_RUNTIME_PKGS = {
+    "pillow", "typing-extensions", "packaging", "fsspec", "filelock", "jinja2",
+    "networkx", "sympy", "protobuf", "pydantic", "fastapi", "gradio",
+    "huggingface-hub", "transformers", "accelerate", "safetensors", "aiohttp",
+    "yarl", "requests", "urllib3", "certifi", "charset-normalizer", "idna",
+    "httpx", "httpcore", "anyio", "openai",
+    "matplotlib", "imageio", "opencv-python", "opencv-python-headless",
+    "opencv-contrib-python", "timm", "einops", "kornia", "albumentations",
+    "scikit-image", "scikit-learn",
+    "llvmlite", "numba", "pyarrow", "pandas", "dask", "cython", "lxml",
+    "h5py", "grpcio", "tensorboard", "cupy-cuda12x", "cffi", "cryptography",
+    "tokenizers", "sentencepiece", "tiktoken", "av", "librosa", "soundfile",
+    "pooch", "joblib", "threadpoolctl", "tifffile", "imagecodecs", "pywavelets",
+    "lazy-loader", "cloudpickle", "mpmath", "tqdm", "rich", "pygments",
+    "click", "pyyaml", "regex", "psutil", "pyzmq", "tornado", "sqlalchemy",
+    "greenlet", "beautifulsoup4", "fonttools", "kiwisolver", "contourpy",
+}
+_COMFY_PROTECTED_WHEEL_DISTS = {
+    "torch", "torchvision", "torchaudio", "xformers", "triton",
+    "numpy", "scipy", "gradio", "gradio-client", "pillow", "bitsandbytes",
+    "httpx", "httpcore", "anyio", "requests", "urllib3",
+    "fastapi", "starlette", "uvicorn", "pydantic", "pydantic-core",
+    "protobuf", "transformers", "huggingface-hub", "safetensors",
+    "accelerate", "diffusers", "aiohttp", "pyyaml", "packaging",
+    "typing-extensions", "tokenizers",
+}
 _COMFY_BG_SYNC_STARTED = False
 _COMFY_ADOPT_CHECKED = False
 _COMFY_STATE_FILE = "/tmp/.easycolab_comfy_state.json"
-_COMFY_STATUS_CACHE: Dict[str, Any] = {"ts": 0.0, "counts": (0, 0, 0), "outputs": [], "packs": []}
+ACTIVE_COMFY_PROFILE = "sdxl"
+_COMFY_PROFILE_FILE = "/content/drive/MyDrive/.easycolab_comfy_profile.json"
+_COMFY_PROFILE_LOADED = False
+_COMFY_STATUS_CACHE: Dict[str, Any] = {
+    "ts": 0.0,
+    "counts": (0, 0, 0),
+    "outputs": [],
+    "packs": [],
+    "packs_ts": 0.0,
+    "packs_root": "",
+    "workflows": [],
+}
+
+
+def _invalidate_comfy_status_cache(reset_packs: bool = False):
+    _COMFY_STATUS_CACHE["ts"] = 0.0
+    if reset_packs:
+        _COMFY_STATUS_CACHE["packs_ts"] = 0.0
+        _COMFY_STATUS_CACHE["packs_root"] = ""
+
+
+def _get_cached_comfy_preset_packs_status(persist_root: str) -> List[Dict[str, Any]]:
+    root_key = str(persist_root or "")
+    if os.environ.get("EASYCOLAB_SYNC_SCAN", "").strip() == "1":
+        packs = _get_comfy_preset_packs_status(root_key)
+        _COMFY_STATUS_CACHE["packs"] = list(packs)
+        _COMFY_STATUS_CACHE["packs_ts"] = time.time()
+        _COMFY_STATUS_CACHE["packs_root"] = root_key
+        return packs
+
+    now = time.time()
+    packs_ts = float(_COMFY_STATUS_CACHE.get("packs_ts") or 0.0)
+    packs_root = str(_COMFY_STATUS_CACHE.get("packs_root") or "")
+    cached_packs = _COMFY_STATUS_CACHE.get("packs")
+    downloading = bool(
+        COMFYUI_STATE.get("is_downloading_weight")
+        or str(COMFYUI_STATE.get("installing_pack_id") or "").strip()
+    )
+    ttl = 3.0 if downloading else 25.0
+    if (
+        isinstance(cached_packs, list)
+        and packs_root == root_key
+        and packs_ts > 0.0
+        and (now - packs_ts) < ttl
+    ):
+        return list(cached_packs)
+
+    packs = _get_comfy_preset_packs_status(root_key)
+    _COMFY_STATUS_CACHE["packs"] = list(packs)
+    _COMFY_STATUS_CACHE["packs_ts"] = time.time()
+    _COMFY_STATUS_CACHE["packs_root"] = root_key
+    return packs
+EASYCOLAB_DEFAULT_RUNTIME_VERSION = "1.2.0-20261121"
+_DRIVE_CLIENT_MANIFEST_FILE = "/content/drive/MyDrive/EasyColab_Runtime/client_manifest.json"
+_BUILTIN_GPU_OPTIONS: List[Dict[str, Any]] = [
+    {
+        "id": "L4",
+        "label": "L4 · Ada Lovelace (24GB)",
+        "label_zh": "L4 · Ada Lovelace (24GB)",
+        "label_en": "L4 · Ada Lovelace (24GB)",
+        "vram_gb": 24,
+        "recommended": True,
+    },
+    {
+        "id": "G4",
+        "label": "G4 · RTX PRO 6000 (96GB)",
+        "label_zh": "G4 · RTX PRO 6000 (96GB)",
+        "label_en": "G4 · RTX PRO 6000 (96GB)",
+        "vram_gb": 96,
+    },
+    {
+        "id": "H100",
+        "label": "H100 · Hopper SXM (80GB)",
+        "label_zh": "H100 · Hopper SXM (80GB)",
+        "label_en": "H100 · Hopper SXM (80GB)",
+        "vram_gb": 80,
+    },
+    {
+        "id": "A100",
+        "label": "A100 · Ampere SXM (80GB)",
+        "label_zh": "A100 · Ampere SXM (80GB)",
+        "label_en": "A100 · Ampere SXM (80GB)",
+        "vram_gb": 80,
+    },
+    {
+        "id": "A100_40G",
+        "label": "A100 · Ampere SXM (40GB)",
+        "label_zh": "A100 · Ampere SXM (40GB)",
+        "label_en": "A100 · Ampere SXM (40GB)",
+        "vram_gb": 40,
+    },
+    {
+        "id": "T4",
+        "label": "T4 · Turing (16GB)",
+        "label_zh": "T4 · Turing (16GB)",
+        "label_en": "T4 · Turing (16GB)",
+        "vram_gb": 16,
+    },
+]
+_BUILTIN_COMFY_PROFILES: List[Dict[str, Any]] = [
+    {
+        "id": "allinone",
+        "name": "全能整合工作区",
+        "label_zh": "全能整合工作区",
+        "label_en": "All-in-One Studio",
+        "subtitle_zh": "Qwen 2.1 + SDXL + MiniMax H3 一体化（共享云盘模型）",
+        "subtitle_en": "Qwen 2.1 + SDXL + MiniMax H3 Unified (Shared Drive Models)",
+        "description_zh": "合并 Qwen 2.1、SDXL 与 MiniMax H3 插件与工作流，直接挂载共享三个目录的云盘模型不占双倍空间",
+        "description_en": "Unifies Qwen 2.1, SDXL & MiniMax H3 nodes and workflows while mounting shared Drive models with zero duplication",
+        "persist_dir": "EasyColab_AllInOne",
+        "comfy_dir": "ComfyUI_allinone",
+        "local_dir": "EasyColab_AllInOne_Data",
+        "show_preset_packs": False,
+        "supports_prewarm": True,
+        "is_builtin": True,
+    },
+    {
+        "id": "simpai",
+        "name": "SimpAI 全能工作台",
+        "label_zh": "SimpAI 全能工作台",
+        "label_en": "SimpAI Studio",
+        "subtitle_zh": "105 预设 + 无限画布 + 内置 ComfyUI + 按需 Forge Neo（共享云盘模型）",
+        "subtitle_en": "105 Presets + Infinite Canvas + Embedded ComfyUI + Forge Neo (Shared Drive)",
+        "description_zh": "集成 SimpAI Studio 105 套预设、无限画布与并行内置 ComfyUI（含 15 个整合节点与 89 套工作流），支持按需启动 Forge Neo 并零冗余复用云盘权重",
+        "description_en": "Integrates SimpAI Studio 105 presets, Infinite Canvas, simultaneous Embedded ComfyUI (with 15 merged AllInOne nodes & 89 workflows), on-demand Forge Neo, and shared Drive models",
+        "persist_dir": "EasyColab_SimpAI",
+        "comfy_dir": "SimpAI_Studio",
+        "local_dir": "EasyColab_SimpAI_Data",
+        "show_preset_packs": False,
+        "supports_prewarm": True,
+        "is_builtin": True,
+    },
+    {
+        "id": "qwen21",
+        "name": "Qwen 2.1 独立工作区",
+        "label_zh": "Qwen 2.1 独立工作区",
+        "label_en": "Qwen 2.1 Studio",
+        "subtitle_zh": "图像编辑 / 扩图 / 消除 / 局部重绘 / 文生图",
+        "subtitle_en": "Image Edit / Outpaint / Remove / Inpaint / T2I",
+        "description_zh": "图像编辑 / 扩图 / 消除 / 局部重绘 / 文生图",
+        "description_en": "Image Edit / Outpaint / Remove / Inpaint / T2I",
+        "persist_dir": "EasyColab_Qwen21",
+        "comfy_dir": "ComfyUI_qwen21",
+        "local_dir": "EasyColab_Qwen21_Data",
+        "show_preset_packs": False,
+        "supports_prewarm": True,
+        "is_builtin": True,
+    },
+    {
+        "id": "h3",
+        "name": "MiniMax H3 独立工作区",
+        "label_zh": "MiniMax H3 独立工作区",
+        "label_en": "MiniMax H3 Studio",
+        "subtitle_zh": "图像 + 有声视频工作流（全显存自动适配）",
+        "subtitle_en": "Image + Stereo Audio-Video (Auto GPU Tier)",
+        "description_zh": "图像 + 有声视频工作流（24G 量化 / 40G+ INT8 / 80G+ 原版 BF16）",
+        "description_en": "Image + Stereo Audio-Video (24G GGUF / 40G+ INT8 / 80G+ Native BF16)",
+        "persist_dir": "EasyColab_H3",
+        "comfy_dir": "ComfyUI_h3",
+        "local_dir": "EasyColab_H3_Data",
+        "show_preset_packs": False,
+        "supports_prewarm": True,
+        "is_builtin": True,
+    },
+    {
+        "id": "sdxl",
+        "name": "SDXL 主力工作区",
+        "label_zh": "SDXL 主力工作区",
+        "label_en": "SDXL Main Studio",
+        "subtitle_zh": "WAI 二次元 & 通用视频工作流",
+        "subtitle_en": "WAI Anime & General Video Studio",
+        "description_zh": "WAI 二次元 & 通用视频工作流",
+        "description_en": "WAI Anime & General Video Studio",
+        "persist_dir": "EasyColab_ComfyUI",
+        "comfy_dir": "ComfyUI",
+        "local_dir": "EasyColab_ComfyUI_Data",
+        "show_preset_packs": True,
+        "supports_prewarm": True,
+        "is_builtin": True,
+    },
+]
+_COMFY_SCAN_LOCK = threading.Lock()
+_COMFY_SCAN_RUNNING = False
+_CACHE_BUILD_LOCK = threading.Lock()
+_COMFY_CACHE_BUILD_LOCK = threading.Lock()
+_COMFY_WF_BUNDLE_SIG_CACHE: Dict[str, str] = {"sig": ""}
 
 COMFY_TEMPLATE_RAW_BASE = "https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/"
 
@@ -5855,12 +6645,17 @@ COMFY_PRESET_WORKFLOW_PACKS: List[Dict[str, Any]] = [
 
 def _ensure_comfyui_beginner_assets(comfy_root: str, persist_root: str):
     """
-    为新手免折腾准备：
+    基础环境准备：
     1. 默认将 ComfyUI 界面语言设为简体中文 (Comfy.Locale = zh)；
-    2. 生成 1280x720 预设示例首帧/尾帧图片至 input/ 目录并建立软链，即使未传图直接点「运行」也零报错。
+    2. 确保 input/ 目录正确软链至持久化目录（不再自动写入内置示范占位图）。
     """
     try:
-        settings_dir = os.path.join(persist_root, "user", "default")
+        local_user_dir = os.path.join(comfy_root, "user", "default")
+        settings_dir = (
+            local_user_dir
+            if (_is_rclone_fuse_mount() and os.path.isdir(os.path.join(comfy_root, "user")))
+            else os.path.join(persist_root, "user", "default")
+        )
         os.makedirs(settings_dir, exist_ok=True)
         settings_path = os.path.join(settings_dir, "comfy.settings.json")
         cfg_obj: Dict[str, Any] = {}
@@ -5869,58 +6664,44 @@ def _ensure_comfyui_beginner_assets(comfy_root: str, persist_root: str):
                 cfg_obj = json.load(open(settings_path, "r", encoding="utf-8"))
             except Exception:
                 cfg_obj = {}
+        changed_cfg = False
         if not cfg_obj.get("Comfy.Locale"):
             cfg_obj["Comfy.Locale"] = "zh"
+            changed_cfg = True
+        if not cfg_obj.get("AGL.Locale"):
+            cfg_obj["AGL.Locale"] = "zh-CN"
+            changed_cfg = True
+        if changed_cfg:
             with open(settings_path, "w", encoding="utf-8") as sf:
                 json.dump(cfg_obj, sf, ensure_ascii=False, indent=2)
     except Exception:
         pass
 
     try:
-        from PIL import ImageDraw
         input_persist = os.path.join(persist_root, "input")
         os.makedirs(input_persist, exist_ok=True)
         if os.path.isdir(comfy_root):
-            _safe_symlink_dir(input_persist, os.path.join(comfy_root, "input"))
-
-        start_img_p = os.path.join(input_persist, "easycolab_sample_start.png")
-        end_img_p = os.path.join(input_persist, "easycolab_sample_end.png")
-
-        if not os.path.isfile(start_img_p):
-            w, h = 1280, 720
-            im = Image.new("RGB", (w, h), (16, 24, 48))
-            dr = ImageDraw.Draw(im)
-            for y in range(h):
-                t = y / float(h - 1)
-                r = int(18 * (1 - t) + 64 * t)
-                g = int(28 * (1 - t) + 108 * t)
-                b = int(68 * (1 - t) + 168 * t)
-                dr.line([(0, y), (w, y)], fill=(r, g, b))
-            # 太阳光晕与海平面剪影（首帧：朝阳初升左侧）
-            dr.ellipse([260, 210, 440, 390], fill=(255, 206, 126))
-            dr.ellipse([285, 235, 415, 365], fill=(255, 240, 196))
-            dr.polygon([(0, 520), (240, 430), (520, 495), (860, 410), (1140, 485), (1280, 450), (1280, 720), (0, 720)], fill=(18, 28, 46))
-            dr.rectangle([0, 565, w, h], fill=(12, 22, 38))
-            im.save(start_img_p, format="PNG")
-
-        if not os.path.isfile(end_img_p):
-            w, h = 1280, 720
-            im = Image.new("RGB", (w, h), (32, 18, 52))
-            dr = ImageDraw.Draw(im)
-            for y in range(h):
-                t = y / float(h - 1)
-                r = int(42 * (1 - t) + 232 * t)
-                g = int(24 * (1 - t) + 118 * t)
-                b = int(76 * (1 - t) + 88 * t)
-                dr.line([(0, y), (w, y)], fill=(r, g, b))
-            # 尾帧：晚霞金日移至右侧高空，测试首尾帧运镜与光影平滑过渡
-            dr.ellipse([800, 130, 1000, 330], fill=(255, 168, 92))
-            dr.ellipse([830, 160, 970, 300], fill=(255, 232, 178))
-            dr.polygon([(0, 540), (210, 460), (490, 510), (820, 395), (1090, 470), (1280, 430), (1280, 720), (0, 720)], fill=(24, 16, 36))
-            dr.rectangle([0, 575, w, h], fill=(16, 12, 28))
-            im.save(end_img_p, format="PNG")
+            comfy_input = os.path.join(comfy_root, "input")
+            preserve_fuse_split_input = False
+            is_fuse_fn = globals().get("_is_rclone_fuse_mount")
+            local_state_fn = globals().get("_get_local_comfy_state_root")
+            if callable(is_fuse_fn) and is_fuse_fn() and callable(local_state_fn):
+                expected_local_input = os.path.abspath(os.path.join(local_state_fn(comfy_root), "input"))
+                if os.path.islink(comfy_input):
+                    try:
+                        cur_target = os.path.abspath(
+                            os.readlink(comfy_input)
+                            if os.path.isabs(os.readlink(comfy_input))
+                            else os.path.join(os.path.dirname(comfy_input), os.readlink(comfy_input))
+                        )
+                        if cur_target == expected_local_input:
+                            preserve_fuse_split_input = True
+                    except OSError:
+                        pass
+            if not preserve_fuse_split_input:
+                _safe_symlink_dir(input_persist, comfy_input)
     except Exception as e:
-        print(f"[ComfyUI] 生成默认占位参考图提示: {e}")
+        print(f"[ComfyUI] 准备 input 目录软链提示: {e}")
 
 
 def _fetch_official_comfy_template(template_filename: str) -> Dict[str, Any]:
@@ -5992,9 +6773,24 @@ try:
                     try:
                         with open(ptr_path, "r", encoding="utf-8") as pf:
                             ptr = json.load(pf)
-                        cand = str(ptr.get("workflow_filename") or "").strip()
-                        if cand and os.path.isfile(os.path.join(wf_dir, cand)):
-                            target_fn = cand
+                        cand = str(ptr.get("workflow_filename") or "").strip().replace("\\\\", "/")
+                        while cand.startswith("./"):
+                            cand = cand[2:]
+                        cand_parts = [p for p in cand.split("/") if p]
+                        if (
+                            cand
+                            and not os.path.isabs(cand)
+                            and not cand.startswith("/")
+                            and ".." not in cand_parts
+                        ):
+                            wf_base_real = os.path.realpath(wf_dir)
+                            cand_path = os.path.join(wf_dir, *cand_parts)
+                            cand_real = os.path.realpath(cand_path)
+                            if (
+                                (cand_real == wf_base_real or cand_real.startswith(wf_base_real + os.sep))
+                                and os.path.isfile(cand_path)
+                            ):
+                                target_fn = "/".join(cand_parts)
                     except Exception:
                         pass
                 if not target_fn and os.path.isdir(wf_dir):
@@ -6004,8 +6800,18 @@ try:
                     )
                     if cands:
                         target_fn = cands[0]
+                    else:
+                        nested_cands = []
+                        for r_d, dirnames, filenames in os.walk(wf_dir):
+                            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+                            rel_d = os.path.relpath(r_d, wf_dir)
+                            for f in sorted(filenames):
+                                if f.lower().endswith(".json") and not f.startswith("."):
+                                    nested_cands.append(f if rel_d == "." else os.path.join(rel_d, f).replace("\\\\", "/"))
+                        if nested_cands:
+                            target_fn = sorted(nested_cands)[0]
                 if target_fn:
-                    wf_path = os.path.join(wf_dir, target_fn)
+                    wf_path = os.path.join(wf_dir, *target_fn.split("/"))
                     with open(wf_path, "r", encoding="utf-8") as wf:
                         wf_obj = json.load(wf)
                     return web.json_response({"ok": True, "filename": target_fn, "workflow": wf_obj})
@@ -6505,20 +7311,450 @@ def _get_comfy_preset_packs_status(persist_root: str) -> List[Dict[str, Any]]:
     return results
 
 
-def _resolve_comfyui_persistence_paths() -> Tuple[str, str, str, str, bool]:
-    comfy_root = "/content/ComfyUI" if os.path.exists("/content") else os.path.join(os.getcwd(), "ComfyUI")
+def _get_runtime_source() -> str:
+    src = (os.environ.get("EASYCOLAB_RUNTIME_SOURCE") or "").strip()
+    return src or "client_bundled"
+
+
+def _get_runtime_version() -> str:
+    ver = (os.environ.get("EASYCOLAB_RUNTIME_VERSION") or "").strip()
+    return ver or str(globals().get("EASYCOLAB_DEFAULT_RUNTIME_VERSION") or "1.2.0-20261121")
+
+
+def _sanitize_comfy_profile_id(raw_id: Any) -> Optional[str]:
+    if not isinstance(raw_id, str):
+        return None
+    val = raw_id.strip().lower()
+    if not val or "/" in val or "\\" in val or ".." in val or "\x00" in val:
+        return None
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", val):
+        return None
+    return val
+
+
+def _sanitize_comfy_persist_dir(raw_dir: Any) -> Optional[str]:
+    """严格校验持久化目录名为单层安全目录名，绝不允许路径穿越或绝对路径。"""
+    if not isinstance(raw_dir, str):
+        return None
+    val = raw_dir.strip()
+    if not val or val in (".", "..") or val.startswith("."):
+        return None
+    if "/" in val or "\\" in val or ".." in val or "\x00" in val:
+        return None
+    if os.path.isabs(val) or os.path.basename(val) != val:
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", val):
+        return None
+    return val
+
+
+def _default_client_manifest_dict() -> Dict[str, Any]:
+    import copy
+    builtins = globals().get("_BUILTIN_COMFY_PROFILES") or []
+    gpu_opts = globals().get("_BUILTIN_GPU_OPTIONS") or []
+    return {
+        "schema_version": 1,
+        "manifest_version": "2026.11.21.1",
+        "runtime_version": _get_runtime_version(),
+        "runtime_source": _get_runtime_source(),
+        "updated_at": "",
+        "announcements": [],
+        "gpu_options": copy.deepcopy(gpu_opts),
+        "comfy_profiles": copy.deepcopy(builtins),
+        "active_workflows": [],
+        "model_catalog_extras": [],
+        "prompt_templates": [],
+    }
+
+
+def _load_drive_client_manifest(manifest_path: Optional[str] = None) -> Dict[str, Any]:
+    """从 Drive 热更新目录加载 client_manifest.json，校验并安全合并内置默认值。"""
+    import copy
+
+    base = _default_client_manifest_dict()
+    candidates: List[str] = []
+    if manifest_path:
+        candidates.append(manifest_path)
+    else:
+        primary_p = str(globals().get("_DRIVE_CLIENT_MANIFEST_FILE") or "/content/drive/MyDrive/EasyColab_Runtime/client_manifest.json")
+        candidates.append(primary_p)
+        if primary_p.startswith("/content/drive/MyDrive/"):
+            rel_m = primary_p[len("/content/drive/MyDrive/"):]
+            candidates.append(os.path.join("/content/drive_mirror", rel_m))
+
+    raw: Optional[Dict[str, Any]] = None
+    for cand in candidates:
+        if cand and os.path.isfile(cand):
+            try:
+                with open(cand, "r", encoding="utf-8") as mf:
+                    loaded = json.load(mf)
+                if isinstance(loaded, dict):
+                    raw = loaded
+                    break
+            except Exception:
+                raw = None
+
+    if not raw:
+        return base
+
+    if raw.get("manifest_version"):
+        base["manifest_version"] = str(raw["manifest_version"])
+    if raw.get("updated_at"):
+        base["updated_at"] = str(raw["updated_at"])
+    if isinstance(raw.get("announcements"), list):
+        base["announcements"] = [a for a in raw["announcements"] if isinstance(a, (dict, str))]
+    if isinstance(raw.get("gpu_options"), list) and raw["gpu_options"]:
+        valid_gpus = [g for g in raw["gpu_options"] if isinstance(g, dict) and str(g.get("id") or "").strip()]
+        if valid_gpus:
+            base["gpu_options"] = valid_gpus
+    if isinstance(raw.get("model_catalog_extras"), list):
+        base["model_catalog_extras"] = [m for m in raw["model_catalog_extras"] if isinstance(m, dict)]
+    if isinstance(raw.get("prompt_templates"), list):
+        base["prompt_templates"] = [p for p in raw["prompt_templates"] if isinstance(p, dict)]
+
+    builtin_map: Dict[str, Dict[str, Any]] = {
+        str(p["id"]): copy.deepcopy(p)
+        for p in (globals().get("_BUILTIN_COMFY_PROFILES") or [])
+        if isinstance(p, dict) and p.get("id")
+    }
+    merged_profiles: List[Dict[str, Any]] = []
+    seen_ids: set = set()
+    raw_profiles = raw.get("comfy_profiles")
+    if isinstance(raw_profiles, list):
+        for entry in raw_profiles:
+            if not isinstance(entry, dict):
+                continue
+            pid = _sanitize_comfy_profile_id(entry.get("id"))
+            if not pid or pid in seen_ids:
+                continue
+            if pid in builtin_map:
+                prof_item = copy.deepcopy(builtin_map[pid])
+                for k in (
+                    "name", "label_zh", "label_en", "subtitle_zh", "subtitle_en",
+                    "description", "description_zh", "description_en", "badge_zh", "badge_en",
+                ):
+                    if entry.get(k) is not None and str(entry.get(k)).strip():
+                        prof_item[k] = str(entry.get(k)).strip()
+                prof_item["is_builtin"] = True
+                merged_profiles.append(prof_item)
+                seen_ids.add(pid)
+            else:
+                safe_pdir = _sanitize_comfy_persist_dir(entry.get("persist_dir"))
+                if not safe_pdir:
+                    continue
+                display_name = str(entry.get("name") or entry.get("label_zh") or entry.get("label_en") or pid).strip()
+                sub_zh = str(entry.get("description_zh") or entry.get("subtitle_zh") or entry.get("description") or "").strip()
+                sub_en = str(entry.get("description_en") or entry.get("subtitle_en") or entry.get("description") or sub_zh).strip()
+                prof_item = {
+                    "id": pid,
+                    "name": display_name,
+                    "label_zh": str(entry.get("label_zh") or display_name).strip(),
+                    "label_en": str(entry.get("label_en") or display_name).strip(),
+                    "subtitle_zh": sub_zh,
+                    "subtitle_en": sub_en,
+                    "description_zh": sub_zh,
+                    "description_en": sub_en,
+                    "persist_dir": safe_pdir,
+                    "comfy_dir": f"ComfyUI_{pid}",
+                    "local_dir": f"{safe_pdir}_Data",
+                    "show_preset_packs": bool(entry.get("show_preset_packs", False)),
+                    "supports_prewarm": bool(entry.get("supports_prewarm", True)),
+                    "is_builtin": False,
+                }
+                for extra_k in ("description", "badge_zh", "badge_en"):
+                    if entry.get(extra_k) is not None and str(entry.get(extra_k)).strip():
+                        prof_item[extra_k] = str(entry.get(extra_k)).strip()
+                merged_profiles.append(prof_item)
+                seen_ids.add(pid)
+
+    for b_id, b_item in builtin_map.items():
+        if b_id not in seen_ids:
+            merged_profiles.append(b_item)
+            seen_ids.add(b_id)
+
+    base["comfy_profiles"] = merged_profiles
+    return base
+
+
+def _get_merged_comfy_profiles(manifest_path: Optional[str] = None) -> List[Dict[str, Any]]:
+    manifest = _load_drive_client_manifest(manifest_path=manifest_path)
+    profs = manifest.get("comfy_profiles")
+    if isinstance(profs, list) and profs:
+        return profs
+    return list(globals().get("_BUILTIN_COMFY_PROFILES") or [])
+
+
+def _get_comfy_profile_entry(profile_id: Optional[str], manifest_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    pid = _sanitize_comfy_profile_id(profile_id)
+    if not pid:
+        return None
+    for item in _get_merged_comfy_profiles(manifest_path=manifest_path):
+        if isinstance(item, dict) and str(item.get("id") or "").strip().lower() == pid:
+            return item
+    return None
+
+
+def _is_known_comfy_profile(profile: Optional[str], manifest_path: Optional[str] = None) -> bool:
+    raw = (profile or "").strip().lower()
+    if not raw:
+        return False
+    builtin_aliases = {
+        "allinone", "all_in_one", "all-in-one", "merged", "unified", "all",
+        "simpai", "simpai_studio", "simpai-studio", "simpleai",
+        "sdxl", "h3", "h3_image", "minimax_h3", "minimax-h3",
+        "qwen21", "qwen2.1", "qwen2_1", "qwen_21", "qwen-21", "qwen_2.1", "qwen-2.1",
+        "qwen-image-2.1", "qwen_image_21", "qwen_image_2.1", "qwen-image-21", "qwenimage21",
+    }
+    if raw in builtin_aliases:
+        return True
+    pid = _sanitize_comfy_profile_id(raw)
+    if not pid:
+        return False
+    return _get_comfy_profile_entry(pid, manifest_path=manifest_path) is not None
+
+
+def _normalize_comfy_profile(profile: Optional[str]) -> str:
+    raw = (profile or "").strip().lower()
+    if raw in ("allinone", "all_in_one", "all-in-one", "merged", "unified", "all"):
+        return "allinone"
+    if raw in ("simpai", "simpai_studio", "simpai-studio", "simpleai"):
+        return "simpai"
+    if raw in ("h3", "h3_image", "minimax_h3", "minimax-h3"):
+        return "h3"
+    if raw in (
+        "qwen21", "qwen2.1", "qwen2_1", "qwen_21", "qwen-21", "qwen_2.1", "qwen-2.1",
+        "qwen-image-2.1", "qwen_image_21", "qwen_image_2.1", "qwen-image-21", "qwenimage21",
+    ):
+        return "qwen21"
+    if raw == "sdxl":
+        return "sdxl"
+    san_fn = globals().get("_sanitize_comfy_profile_id")
+    entry_fn = globals().get("_get_comfy_profile_entry")
+    if callable(san_fn) and callable(entry_fn):
+        cand = san_fn(raw)
+        if cand and entry_fn(cand) is not None:
+            return cand
+    return "sdxl"
+
+
+def _get_active_comfy_profile() -> str:
+    global ACTIVE_COMFY_PROFILE, _COMFY_PROFILE_LOADED
+    if not _COMFY_PROFILE_LOADED:
+        _COMFY_PROFILE_LOADED = True
+        try:
+            if os.path.isfile(_COMFY_PROFILE_FILE):
+                with open(_COMFY_PROFILE_FILE, "r", encoding="utf-8") as pf:
+                    data = json.load(pf)
+                if isinstance(data, dict) and data.get("profile"):
+                    ACTIVE_COMFY_PROFILE = _normalize_comfy_profile(str(data.get("profile")))
+        except Exception:
+            pass
+    return _normalize_comfy_profile(ACTIVE_COMFY_PROFILE)
+
+
+def _persist_active_comfy_profile(profile: str):
+    norm = _normalize_comfy_profile(profile)
+    try:
+        drive_root = os.path.dirname(_COMFY_PROFILE_FILE)
+        if os.path.isdir(drive_root) and _refresh_drive_mount_state():
+            tmp_p = _COMFY_PROFILE_FILE + ".tmp"
+            with open(tmp_p, "w", encoding="utf-8") as pf:
+                json.dump({"profile": norm, "updated_ts": int(time.time())}, pf)
+            os.replace(tmp_p, _COMFY_PROFILE_FILE)
+    except Exception:
+        pass
+
+
+def _resolve_comfyui_paths_safe(profile: Optional[str] = None) -> Tuple[str, str, str, str, bool]:
+    resolver = globals().get("_resolve_comfyui_persistence_paths")
+    if not callable(resolver):
+        return _resolve_comfyui_persistence_paths(profile=profile)
+    if profile is None:
+        return resolver()
+    try:
+        return resolver(profile=profile)
+    except TypeError:
+        return resolver()
+
+
+def set_comfyui_profile_core(profile: str) -> Tuple[bool, str, str]:
+    global ACTIVE_COMFY_PROFILE, _COMFY_PROFILE_LOADED
+    norm = _normalize_comfy_profile(profile)
+    prev = _get_active_comfy_profile()
+    ACTIVE_COMFY_PROFILE = norm
+    _COMFY_PROFILE_LOADED = True
+    COMFYUI_STATE["active_profile"] = norm
+    COMFYUI_STATE["target_profile"] = norm
+    _persist_active_comfy_profile(norm)
+    if prev != norm:
+        # Cancel any in-flight model prewarm immediately before cleaning /dev/shm
+        pw_lock = globals().get("_PREWARM_LOCK")
+        active_pw_thread = None
+        if pw_lock is not None:
+            with pw_lock:
+                globals()["_PREWARM_TOKEN"] = int(globals().get("_PREWARM_TOKEN") or 0) + 1
+                globals()["_PREWARM_ACTIVE_PROFILE"] = ""
+                globals()["_PREWARM_ACTIVE_PERSIST_ROOT"] = ""
+                globals()["_PREWARM_ACTIVE_GROUPS"] = None
+                active_pw_thread = globals().get("_PREWARM_ACTIVE_THREAD")
+        elif "_PREWARM_TOKEN" in globals():
+            globals()["_PREWARM_TOKEN"] = int(globals().get("_PREWARM_TOKEN") or 0) + 1
+        if active_pw_thread is not None and active_pw_thread is not threading.current_thread():
+            try:
+                if active_pw_thread.is_alive():
+                    active_pw_thread.join(timeout=1.0)
+            except Exception:
+                pass
+
+        _COMFY_STATUS_CACHE["ts"] = 0.0
+        _COMFY_STATUS_CACHE["counts"] = (0, 0, 0)
+        _COMFY_STATUS_CACHE["outputs"] = []
+        _COMFY_STATUS_CACHE["packs"] = []
+        _COMFY_STATUS_CACHE["packs_ts"] = 0.0
+        _COMFY_STATUS_CACHE["packs_root"] = ""
+        _COMFY_STATUS_CACHE["workflows"] = []
+        COMFYUI_STATE["last_history_count"] = 0
+        COMFYUI_STATE["simpai_comfy_ready"] = False
+        sig_cache = globals().get("_COMFY_WF_BUNDLE_SIG_CACHE")
+        if isinstance(sig_cache, dict):
+            sig_cache["sig"] = ""
+        COMFYUI_STATE["prewarm_state"] = "idle"
+        COMFYUI_STATE["prewarm_message"] = ""
+        shared_qwen_profiles = ("qwen21", "allinone", "simpai")
+        raw_pg = COMFYUI_STATE.get("prewarm_groups")
+        prev_has_qwen = (
+            prev != "allinone"
+            or raw_pg is None
+            or (isinstance(raw_pg, (list, tuple, set)) and "qwen21" in raw_pg)
+        )
+        keep_shared_shm = (
+            prev in shared_qwen_profiles
+            and norm in shared_qwen_profiles
+            and prev_has_qwen
+        )
+        cleanup_shm_fn = globals().get("_cleanup_fast_cache_shm_on_profile_switch")
+        if callable(cleanup_shm_fn) and not keep_shared_shm:
+            cleanup_shm_fn()
+        elif keep_shared_shm and prev == "allinone" and norm in ("simpai", "qwen21"):
+            prune_non_qwen_fn = globals().get("_cleanup_non_qwen_fast_cache_shm")
+            if callable(prune_non_qwen_fn):
+                prune_non_qwen_fn()
+    _, persist_root, mode, label, is_drive = _resolve_comfyui_paths_safe(norm)
+    COMFYUI_STATE["persistence_mode"] = mode
+    COMFYUI_STATE["persistence_label"] = label
+    COMFYUI_STATE["drive_persisted"] = is_drive
+
+    if prev != norm:
+        is_fuse_fn = globals().get("_is_rclone_fuse_mount")
+        refresh_vfs_fn = globals().get("_refresh_rclone_vfs_cache")
+        if callable(is_fuse_fn) and is_fuse_fn() and callable(refresh_vfs_fn):
+            drive_dir_name = os.path.basename(os.path.abspath(persist_root)) if persist_root else ""
+            target_dirs: List[str] = []
+            if drive_dir_name:
+                target_dirs.append(drive_dir_name)
+            if norm == "simpai" and "EasyColab_AllInOne" not in target_dirs:
+                target_dirs.append("EasyColab_AllInOne")
+            if target_dirs:
+                def _bg_vfs_refresh(_dirs=tuple(target_dirs)):
+                    try:
+                        refresh_vfs_fn(dirs=_dirs, timeout_s=4.0)
+                    except TypeError:
+                        try:
+                            refresh_vfs_fn()
+                        except Exception:
+                            pass
+                    except Exception:
+                        pass
+                threading.Thread(target=_bg_vfs_refresh, daemon=True).start()
+    if norm == "allinone":
+        desc = "全能整合工作区 (Qwen 2.1 + SDXL + MiniMax H3)"
+    elif norm == "simpai":
+        desc = "SimpAI 全能工作台 (105 预设 + 无限画布 + 内置 ComfyUI + 按需 Forge Neo)"
+    elif norm == "h3":
+        desc = "MiniMax H3 独立工作区 (图像+有声视频)"
+    elif norm == "qwen21":
+        desc = "Qwen 2.1 独立工作区 (图像编辑/扩图/消除/重绘/生图)"
+    elif norm == "sdxl":
+        desc = "SDXL 主力工作区"
+    else:
+        entry_fn = globals().get("_get_comfy_profile_entry")
+        entry = entry_fn(norm) if callable(entry_fn) else None
+        desc = str((entry or {}).get("label_zh") or (entry or {}).get("name") or norm)
+    return True, f"已切换至 {desc}", norm
+
+
+def _resolve_comfyui_persistence_paths(profile: Optional[str] = None) -> Tuple[str, str, str, str, bool]:
+    if profile is not None:
+        prof = _normalize_comfy_profile(profile)
+    else:
+        get_prof = globals().get("_get_active_comfy_profile")
+        prof = get_prof() if callable(get_prof) else _normalize_comfy_profile(globals().get("ACTIVE_COMFY_PROFILE", "sdxl"))
+    is_allinone = (prof == "allinone")
+    is_simpai = (prof == "simpai")
+    is_h3 = (prof == "h3")
+    is_qwen21 = (prof == "qwen21")
+    if is_allinone:
+        comfy_dir_name, drive_dir_name, local_dir_name = "ComfyUI_allinone", "EasyColab_AllInOne", "EasyColab_AllInOne_Data"
+        labels = (
+            "全能整合工作区 (Google Drive 直连共享三区模型)",
+            "全能整合工作区 (Google Drive 自动同步)",
+            "全能整合工作区 实例本地存储",
+        )
+    elif is_simpai:
+        comfy_dir_name, drive_dir_name, local_dir_name = "SimpAI_Studio", "EasyColab_SimpAI", "EasyColab_SimpAI_Data"
+        labels = (
+            "SimpAI 全能工作台 (Google Drive 共享权重直连)",
+            "SimpAI 全能工作台 (Google Drive 自动同步)",
+            "SimpAI 全能工作台 实例本地存储",
+        )
+    elif is_h3:
+        comfy_dir_name, drive_dir_name, local_dir_name = "ComfyUI_h3", "EasyColab_H3", "EasyColab_H3_Data"
+        labels = (
+            "MiniMax H3 独立工作区 (Google Drive 直连)",
+            "MiniMax H3 独立工作区 (Google Drive 自动同步)",
+            "MiniMax H3 实例本地存储",
+        )
+    elif is_qwen21:
+        comfy_dir_name, drive_dir_name, local_dir_name = "ComfyUI_qwen21", "EasyColab_Qwen21", "EasyColab_Qwen21_Data"
+        labels = (
+            "Qwen 2.1 独立工作区 (Google Drive 直连)",
+            "Qwen 2.1 独立工作区 (Google Drive 自动同步)",
+            "Qwen 2.1 实例本地存储",
+        )
+    elif prof == "sdxl":
+        comfy_dir_name, drive_dir_name, local_dir_name = "ComfyUI", "EasyColab_ComfyUI", "EasyColab_ComfyUI_Data"
+        labels = ("Google Drive 实时软链直连", "Google Drive 自动软链持久化", "实例本地高速存储")
+    else:
+        entry_fn = globals().get("_get_comfy_profile_entry")
+        san_dir_fn = globals().get("_sanitize_comfy_persist_dir")
+        entry = entry_fn(prof) if callable(entry_fn) else None
+        safe_drive_dir = san_dir_fn((entry or {}).get("persist_dir")) if callable(san_dir_fn) else None
+        if not entry or not safe_drive_dir:
+            comfy_dir_name, drive_dir_name, local_dir_name = "ComfyUI", "EasyColab_ComfyUI", "EasyColab_ComfyUI_Data"
+            labels = ("Google Drive 实时软链直连", "Google Drive 自动软链持久化", "实例本地高速存储")
+        else:
+            disp = str(entry.get("label_zh") or entry.get("name") or prof).strip()
+            comfy_dir_name = f"ComfyUI_{prof}"
+            drive_dir_name = safe_drive_dir
+            local_dir_name = f"{safe_drive_dir}_Data"
+            labels = (
+                f"{disp} (Google Drive 直连)",
+                f"{disp} (Google Drive 自动同步)",
+                f"{disp} 实例本地存储",
+            )
+    comfy_root = f"/content/{comfy_dir_name}" if os.path.exists("/content") else os.path.join(os.getcwd(), comfy_dir_name)
     if _refresh_drive_mount_state():
-        persist_root = "/content/drive/MyDrive/EasyColab_ComfyUI"
-        return comfy_root, persist_root, "drive_symlink", "Google Drive 实时软链直连", True
+        persist_root = f"/content/drive/MyDrive/{drive_dir_name}"
+        return comfy_root, persist_root, "drive_symlink", labels[0], True
     if _has_rclone_drive_remote():
-        persist_root = "/content/drive_mirror/EasyColab_ComfyUI"
-        return comfy_root, persist_root, "rclone_drive_sync", "Google Drive 自动软链持久化", True
+        persist_root = f"/content/drive_mirror/{drive_dir_name}"
+        return comfy_root, persist_root, "rclone_drive_sync", labels[1], True
     persist_root = (
-        "/content/EasyColab_ComfyUI_Data"
+        f"/content/{local_dir_name}"
         if os.path.exists("/content")
-        else os.path.join(os.getcwd(), "EasyColab_ComfyUI_Data")
+        else os.path.join(os.getcwd(), local_dir_name)
     )
-    return comfy_root, persist_root, "local_only", "实例本地高速存储", False
+    return comfy_root, persist_root, "local_only", labels[2], False
 
 
 def _safe_symlink_dir(target_dir: str, link_path: str):
@@ -6544,115 +7780,1476 @@ def _safe_symlink_dir(target_dir: str, link_path: str):
     os.symlink(target_dir, link_path)
 
 
-def _scan_comfyui_counts_and_outputs() -> Tuple[Tuple[int, int, int], List[Dict[str, Any]]]:
-    now = time.time()
-    if (now - _COMFY_STATUS_CACHE["ts"]) < 6.0:
-        return _COMFY_STATUS_CACHE["counts"], list(_COMFY_STATUS_CACHE["outputs"])
+def _file_sha256(path: str) -> str:
+    import hashlib
 
-    comfy_root, persist_root, _, _, _ = _resolve_comfyui_persistence_paths()
-    cn_count = 0
-    cn_base = os.path.join(comfy_root, "custom_nodes")
-    if not os.path.isdir(cn_base):
-        cn_base = os.path.join(persist_root, "custom_nodes")
-    if os.path.isdir(cn_base):
-        try:
-            for d in os.listdir(cn_base):
-                if d.startswith(".") or d == "__pycache__":
+    h = hashlib.sha256()
+    with open(path, "rb") as rf:
+        while True:
+            chunk = rf.read(1048576)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _copy_output_file_no_overwrite(
+    src_p: str,
+    dst_p: str,
+    deadline_ts: Optional[float] = None,
+) -> Tuple[bool, str]:
+    """将输出媒体文件安全复制到目标路径：完全相同跳过（幂等），同名不同内容自动改名，绝不覆盖旧图。
+    当源/目标位于 /content/drive FUSE 时，通过子进程隔离 SHA256 与写盘以避免主进程陷入内核 D 态。"""
+    from datetime import datetime
+
+    if not src_p or not os.path.isfile(src_p):
+        return False, dst_p
+    if deadline_ts is not None and time.time() >= deadline_ts:
+        return False, dst_p
+
+    is_fuse_fn = globals().get("_is_fuse_drive_path")
+    safe_sha_fn = globals().get("_safe_fuse_file_sha256")
+    safe_copy_fn = globals().get("_safe_fuse_copy2_replace")
+
+    def _rem_t(cap_s: float) -> float:
+        if deadline_ts is None:
+            return cap_s
+        return max(1.0, min(cap_s, deadline_ts - time.time()))
+
+    def _hash_safe(p: str) -> Optional[str]:
+        if callable(is_fuse_fn) and is_fuse_fn(p) and callable(safe_sha_fn):
+            return safe_sha_fn(p, timeout_s=_rem_t(8.0))
+        return _file_sha256(p)
+
+    def _copy_safe(s: str, d: str) -> bool:
+        if callable(is_fuse_fn) and (is_fuse_fn(s) or is_fuse_fn(d)) and callable(safe_copy_fn):
+            return bool(safe_copy_fn(s, d, timeout_s=_rem_t(12.0)))
+        os.makedirs(os.path.dirname(d), exist_ok=True)
+        tmp_dst = d + ".tmp"
+        shutil.copy2(s, tmp_dst)
+        os.replace(tmp_dst, d)
+        return True
+
+    os.makedirs(os.path.dirname(dst_p), exist_ok=True)
+    if not os.path.exists(dst_p):
+        ok_c = _copy_safe(src_p, dst_p)
+        return ok_c, dst_p
+
+    src_sz = os.path.getsize(src_p)
+    src_sha: Optional[str] = None
+    if os.path.isfile(dst_p) and os.path.getsize(dst_p) == src_sz:
+        src_sha = _hash_safe(src_p)
+        dst_sha = _hash_safe(dst_p)
+        if src_sha is None or dst_sha is None:
+            return False, dst_p
+        if dst_sha == src_sha:
+            return False, dst_p
+
+    if src_sha is None:
+        src_sha = _hash_safe(src_p)
+        if src_sha is None:
+            return False, dst_p
+    try:
+        ts = datetime.fromtimestamp(os.path.getmtime(src_p)).strftime("%Y%m%d_%H%M%S")
+    except Exception:
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    sha6 = src_sha[:6]
+    dst_dir = os.path.dirname(dst_p)
+    stem, ext = os.path.splitext(os.path.basename(dst_p))
+
+    idx = 1
+    while True:
+        if deadline_ts is not None and time.time() >= deadline_ts:
+            return False, dst_p
+        suffix = "" if idx == 1 else f"_{idx}"
+        cand = os.path.join(dst_dir, f"{stem}__{ts}_{sha6}{suffix}{ext}")
+        if not os.path.exists(cand):
+            ok_c = _copy_safe(src_p, cand)
+            return ok_c, cand
+        if os.path.isfile(cand) and os.path.getsize(cand) == src_sz:
+            cand_sha = _hash_safe(cand)
+            if cand_sha is None or cand_sha == src_sha:
+                return False, cand
+        idx += 1
+
+
+def _migrate_dir_outputs_no_overwrite(
+    src_dir: str,
+    dst_dir: str,
+    deadline_ts: Optional[float] = None,
+) -> int:
+    """将源目录中的输出文件无覆盖迁入目标目录，跳过隐藏与临时文件，返回实际复制文件数。"""
+    if not src_dir or not os.path.isdir(src_dir):
+        return 0
+    if os.path.realpath(src_dir) == os.path.realpath(dst_dir):
+        return 0
+
+    dst_exists = os.path.isdir(dst_dir)
+    copied = 0
+    for root_d, dirnames, filenames in os.walk(src_dir):
+        if deadline_ts is not None and time.time() >= deadline_ts:
+            break
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        for fn in sorted(filenames):
+            if deadline_ts is not None and time.time() >= deadline_ts:
+                break
+            if fn.startswith(".") or fn.lower().endswith((".tmp", ".part")):
+                continue
+            src_p = os.path.join(root_d, fn)
+            if not os.path.isfile(src_p):
+                continue
+            rel_p = os.path.relpath(src_p, src_dir)
+            dst_p = os.path.join(dst_dir, rel_p)
+            if fn == "_output_images_will_be_put_here" and (dst_exists or os.path.exists(dst_p)):
+                continue
+            try:
+                if deadline_ts is not None:
+                    did_copy, _ = _copy_output_file_no_overwrite(src_p, dst_p, deadline_ts=deadline_ts)
+                else:
+                    did_copy, _ = _copy_output_file_no_overwrite(src_p, dst_p)
+                if did_copy:
+                    copied += 1
+                    dst_exists = True
+            except Exception:
+                pass
+    return copied
+
+
+def _flush_rclone_vfs_writeback(wait_s: float = 0.0) -> bool:
+    """通知本地 rclone VFS RC (127.0.0.1:5572) 立即将缓存写入推送至 Google Drive。"""
+    import urllib.request
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def _rc_post(endpoint: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:5572/{endpoint.lstrip('/')}",
+            data=json.dumps(payload or {}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with opener.open(req, timeout=2.0) as resp:
+            raw = resp.read().decode("utf-8", errors="replace") or "{}"
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else {}
+
+    try:
+        deadline = time.time() + max(0.0, float(wait_s or 0.0))
+        while True:
+            q_items = _rc_post("vfs/queue").get("queue") or []
+            for item in q_items:
+                if not isinstance(item, dict):
                     continue
-                if os.path.isdir(os.path.join(cn_base, d)):
-                    cn_count += 1
-        except Exception:
-            pass
-
-    model_exts = {".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".gguf", ".onnx"}
-    m_count = 0
-    m_base = os.path.join(persist_root, "models")
-    if os.path.isdir(m_base):
-        try:
-            for root_d, _, fnames in os.walk(m_base):
-                for fn in fnames:
-                    if os.path.splitext(fn)[1].lower() in model_exts:
-                        m_count += 1
-        except Exception:
-            pass
-
-    wf_count = 0
-    wf_dir = os.path.join(persist_root, "user", "default", "workflows")
-    if os.path.isdir(wf_dir):
-        try:
-            wf_count = sum(1 for fn in os.listdir(wf_dir) if fn.lower().endswith(".json"))
-        except Exception:
-            pass
-
-    recent_outputs: List[Dict[str, Any]] = []
-    out_dir = os.path.join(comfy_root, "output")
-    if not os.path.isdir(out_dir):
-        out_dir = os.path.join(persist_root, "output")
-    valid_media = {".mp4", ".webm", ".mov", ".webp", ".gif", ".png", ".jpg", ".jpeg"}
-    if os.path.isdir(out_dir):
-        collected = []
-        try:
-            for root_d, _, fnames in os.walk(out_dir):
-                for fn in fnames:
-                    if fn.startswith("."):
-                        continue
-                    ext = os.path.splitext(fn)[1].lower()
-                    if ext not in valid_media:
-                        continue
-                    full_p = os.path.join(root_d, fn)
+                if not item.get("uploading") and float(item.get("expiry") or 0) > 0 and "id" in item:
                     try:
-                        st = os.stat(full_p)
-                        if st.st_size < 512:
-                            continue
-                        rel_p = os.path.relpath(full_p, out_dir).replace("\\", "/")
-                        mtype = "video" if ext in {".mp4", ".webm", ".mov"} else "image"
-                        collected.append((st.st_mtime, {
-                            "rel_path": rel_p,
-                            "filename": fn,
-                            "media_type": mtype,
-                            "size_mb": round(st.st_size / (1024 ** 2), 2),
-                            "mtime": int(st.st_mtime),
-                        }))
+                        _rc_post("vfs/queue-set-expiry", {"id": item["id"], "expiry": -1000000000})
                     except Exception:
                         pass
-            collected.sort(key=lambda x: x[0], reverse=True)
-            recent_outputs = [item for _, item in collected[:16]]
-        except Exception:
+            dc = _rc_post("vfs/stats").get("diskCache") or {}
+            in_prog = int(dc.get("uploadsInProgress") or 0)
+            queued = int(dc.get("uploadsQueued") or 0)
+            if in_prog == 0 and queued == 0 and not q_items:
+                return True
+            if wait_s <= 0 or time.time() >= deadline:
+                return wait_s <= 0
+            time.sleep(0.4)
+    except Exception:
+        return False
+
+
+def _get_local_comfy_state_root(comfy_root: str) -> str:
+    abs_root = os.path.abspath(comfy_root)
+    parent_dir = os.path.dirname(abs_root) or "/content"
+    base_name = os.path.basename(abs_root)
+    if base_name == "SimpAI_Studio" or base_name.endswith("_simpai"):
+        return os.path.join(parent_dir, "simpai_state")
+    if base_name.endswith("_allinone") or base_name == "ComfyUI_allinone":
+        return os.path.join(parent_dir, "local_comfy_state_allinone")
+    if base_name.endswith("_h3") or base_name == "ComfyUI_h3":
+        return os.path.join(parent_dir, "local_comfy_state_h3")
+    if base_name.endswith("_qwen21") or base_name == "ComfyUI_qwen21":
+        return os.path.join(parent_dir, "local_comfy_state_qwen21")
+    if base_name.startswith("ComfyUI_") and len(base_name) > len("ComfyUI_"):
+        return os.path.join(parent_dir, f"local_comfy_state_{base_name[len('ComfyUI_'):]}")
+    return os.path.join(parent_dir, "local_comfy_state")
+
+
+ALLINONE_SHARED_SIBLING_DIRS = ("EasyColab_Qwen21", "EasyColab_ComfyUI", "EasyColab_H3")
+
+
+def _allinone_shared_model_roots(persist_root: str) -> List[Tuple[str, str]]:
+    """返回已存在的同级独立工作区 models 目录列表：[(tag, sibling_models_dir), ...]。"""
+    if not persist_root:
+        return []
+    parent_dir = os.path.dirname(os.path.abspath(persist_root))
+    if not parent_dir or not os.path.isdir(parent_dir):
+        return []
+    sibling_dirs = globals().get("ALLINONE_SHARED_SIBLING_DIRS") or (
+        "EasyColab_Qwen21", "EasyColab_ComfyUI", "EasyColab_H3"
+    )
+    dir_to_tag = {
+        "EasyColab_Qwen21": "qwen21",
+        "EasyColab_ComfyUI": "sdxl",
+        "EasyColab_H3": "h3",
+    }
+    roots: List[Tuple[str, str]] = []
+    for sib_name in sibling_dirs:
+        tag = dir_to_tag.get(sib_name)
+        if not tag:
+            continue
+        models_dir = os.path.join(parent_dir, sib_name, "models")
+        if os.path.isdir(models_dir):
+            roots.append((tag, models_dir))
+    return roots
+
+
+def _resolve_allinone_special_model_dir(persist_root: str, sub: str) -> str:
+    """全能整合工作区特殊模型目录：LLM 复用 EasyColab_Qwen21/models/LLM，wd14_tagger/annotators/sams/ultralytics 复用 EasyColab_ComfyUI/models/<sub>，不存在时回退 persist_root/models/<sub>。"""
+    fallback = os.path.join(persist_root, "models", sub)
+    if not persist_root or not sub:
+        return fallback
+    parent_dir = os.path.dirname(os.path.abspath(persist_root))
+    if sub == "LLM":
+        cand = os.path.join(parent_dir, "EasyColab_Qwen21", "models", "LLM")
+        if os.path.isdir(cand):
+            return cand
+    elif sub in ("wd14_tagger", "annotators", "sams", "ultralytics"):
+        cand = os.path.join(parent_dir, "EasyColab_ComfyUI", "models", sub)
+        if os.path.isdir(cand):
+            return cand
+    return fallback
+
+
+def _is_zst_path(path: str) -> bool:
+    return str(path or "").lower().endswith((".tar.zst", ".tzst", ".zst"))
+
+
+def _has_zstd_support() -> bool:
+    import importlib.util
+    if shutil.which("zstd"):
+        return True
+    try:
+        return importlib.util.find_spec("zstandard") is not None
+    except Exception:
+        return False
+
+
+def _preferred_archive_ext() -> str:
+    has_zstd_fn = globals().get("_has_zstd_support")
+    ok = has_zstd_fn() if callable(has_zstd_fn) else False
+    return ".tar.zst" if ok else ".tar.gz"
+
+
+def _resolve_archive_path(directory: str, stem: str) -> str:
+    zst_p = os.path.join(directory, f"{stem}.tar.zst")
+    gz_p = os.path.join(directory, f"{stem}.tar.gz")
+    has_zstd_fn = globals().get("_has_zstd_support")
+    zstd_ok = has_zstd_fn() if callable(has_zstd_fn) else False
+    has_zst = zstd_ok and os.path.isfile(zst_p) and os.path.getsize(zst_p) > 0
+    has_gz = os.path.isfile(gz_p) and os.path.getsize(gz_p) > 0
+    if has_zst and has_gz:
+        try:
+            if os.path.getmtime(gz_p) > (os.path.getmtime(zst_p) + 5.0):
+                return gz_p
+        except OSError:
+            pass
+        return zst_p
+    if has_zst:
+        return zst_p
+    if os.path.isfile(gz_p):
+        return gz_p
+    if zstd_ok and os.path.isfile(zst_p):
+        return zst_p
+    pref_fn = globals().get("_preferred_archive_ext")
+    ext = pref_fn() if callable(pref_fn) else ".tar.gz"
+    return os.path.join(directory, f"{stem}{ext}")
+
+
+def _open_tar_for_read(tar_path: str):
+    import contextlib
+    import importlib.util
+    import tarfile
+    import tempfile
+
+    @contextlib.contextmanager
+    def _cm():
+        is_zst_magic = False
+        try:
+            with open(tar_path, "rb") as head_f:
+                is_zst_magic = head_f.read(4) == b"\x28\xb5\x2f\xfd"
+        except OSError:
+            pass
+        is_zst_fn = globals().get("_is_zst_path")
+        is_zst = bool((is_zst_fn(tar_path) if callable(is_zst_fn) else False) or is_zst_magic)
+        if not is_zst:
+            with tarfile.open(tar_path, "r:gz") as tf:
+                yield tf
+            return
+
+        tmp_raw_tar = ""
+        try:
+            tmp_fd, tmp_raw_tar = tempfile.mkstemp(prefix="easycolab_zst_read_", suffix=".tar")
+            os.close(tmp_fd)
+            zstd_bin = shutil.which("zstd")
+            decompressed = False
+            if zstd_bin:
+                res = subprocess.run([zstd_bin, "-d", "-f", "-q", "-o", tmp_raw_tar, tar_path], check=False)
+                if res.returncode == 0 and os.path.isfile(tmp_raw_tar) and os.path.getsize(tmp_raw_tar) > 0:
+                    decompressed = True
+            if not decompressed and importlib.util.find_spec("zstandard") is not None:
+                import zstandard as _zstd
+                dctx = _zstd.ZstdDecompressor()
+                with open(tar_path, "rb") as fin, open(tmp_raw_tar, "wb") as fout:
+                    dctx.copy_stream(fin, fout, read_size=1 << 20, write_size=1 << 20)
+                decompressed = True
+            if not decompressed:
+                raise RuntimeError(f"无法读取 .tar.zst 归档（未检测到 zstd 命令或 python zstandard 库）: {tar_path}")
+            with tarfile.open(tmp_raw_tar, "r:") as tf:
+                yield tf
+        finally:
+            if tmp_raw_tar and os.path.exists(tmp_raw_tar):
+                try:
+                    os.remove(tmp_raw_tar)
+                except OSError:
+                    pass
+
+    return _cm()
+
+
+def _pack_tar_entries(entries: List[Tuple[str, str]], out_tar_path: str, *, zstd_level: int = 3) -> None:
+    import gzip
+    import importlib.util
+    import tarfile
+
+    parent_dir = os.path.dirname(os.path.abspath(out_tar_path))
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+    tmp_path = out_tar_path + ".tmp"
+    if os.path.exists(tmp_path):
+        try:
+            os.remove(tmp_path)
+        except OSError:
             pass
 
-    _COMFY_STATUS_CACHE["ts"] = now
-    _COMFY_STATUS_CACHE["counts"] = (cn_count, m_count, wf_count)
-    _COMFY_STATUS_CACHE["outputs"] = recent_outputs
-    return (cn_count, m_count, wf_count), recent_outputs
+    is_zst_fn = globals().get("_is_zst_path")
+    want_zst = bool(is_zst_fn(out_tar_path) if callable(is_zst_fn) else str(out_tar_path).lower().endswith(".tar.zst"))
+    lvl = max(1, min(19, int(zstd_level)))
+    try:
+        if want_zst:
+            packed = False
+            zstd_bin = shutil.which("zstd")
+            if zstd_bin:
+                proc = None
+                try:
+                    proc = subprocess.Popen([zstd_bin, f"-{lvl}", "-T0", "-f", "-q", "-o", tmp_path], stdin=subprocess.PIPE)
+                    if proc.stdin is None:
+                        raise RuntimeError("zstd stdin pipe unavailable")
+                    with tarfile.open(fileobj=proc.stdin, mode="w|") as tf:
+                        for fp, arc in entries:
+                            try:
+                                tf.add(fp, arcname=arc, recursive=False)
+                            except OSError:
+                                pass
+                    proc.stdin.close()
+                    rc = proc.wait()
+                    if rc == 0 and os.path.isfile(tmp_path):
+                        packed = True
+                except Exception:
+                    if proc is not None:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+            if not packed:
+                if importlib.util.find_spec("zstandard") is None:
+                    raise RuntimeError("zstd CLI 与 python zstandard 均不可用，无法写入 .tar.zst")
+                import zstandard as _zstd
+                cctx = _zstd.ZstdCompressor(level=lvl, threads=-1)
+                with open(tmp_path, "wb") as raw_f:
+                    with cctx.stream_writer(raw_f, closefd=False) as zw:
+                        with tarfile.open(fileobj=zw, mode="w|") as tf:
+                            for fp, arc in entries:
+                                try:
+                                    tf.add(fp, arcname=arc, recursive=False)
+                                except OSError:
+                                    pass
+                    raw_f.flush()
+                    os.fsync(raw_f.fileno())
+        else:
+            with open(tmp_path, "wb") as raw_f:
+                with gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, mtime=0) as gz_f:
+                    with tarfile.open(fileobj=gz_f, mode="w") as tf:
+                        for fp, arc in entries:
+                            try:
+                                tf.add(fp, arcname=arc, recursive=False)
+                            except OSError:
+                                pass
+                raw_f.flush()
+                os.fsync(raw_f.fileno())
+        os.replace(tmp_path, out_tar_path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
-def _try_adopt_running_comfyui():
-    """若 app.py 热更新重启前实例上已有在线 ComfyUI 与 cloudflared 隧道，自动无缝接管，不断开用户已打开的画布"""
+def _pack_tar_dir_fast(
+    parent_dir: str,
+    base_name: str,
+    out_tar_path: str,
+    excludes: Optional[List[str]] = None,
+    *,
+    zstd_level: int = 3,
+) -> Tuple[int, str]:
+    import importlib.util
+
+    out_dir = os.path.dirname(os.path.abspath(out_tar_path))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    tmp_path = out_tar_path + ".tmp"
+    if os.path.exists(tmp_path):
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+    exc_args = list(excludes or [])
+    is_zst_fn = globals().get("_is_zst_path")
+    want_zst = bool(is_zst_fn(out_tar_path) if callable(is_zst_fn) else str(out_tar_path).lower().endswith(".tar.zst"))
+    lvl = max(1, min(19, int(zstd_level)))
+    try:
+        if want_zst:
+            tar_cmd = ["tar", *exc_args, "-cf", "-", "-C", parent_dir, base_name]
+            zstd_bin = shutil.which("zstd")
+            if zstd_bin:
+                p1 = None
+                p2 = None
+                try:
+                    p1 = subprocess.Popen(tar_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    p2 = subprocess.Popen([zstd_bin, f"-{lvl}", "-T0", "-f", "-q", "-o", tmp_path], stdin=p1.stdout, stderr=subprocess.PIPE)
+                    if p1.stdout is not None:
+                        p1.stdout.close()
+                    _, err2 = p2.communicate()
+                    _, err1 = p1.communicate()
+                    if p1.returncode == 0 and p2.returncode == 0 and os.path.isfile(tmp_path):
+                        os.replace(tmp_path, out_tar_path)
+                        return 0, ""
+                    err_txt = ((err1 or b"") + b"\n" + (err2 or b"")).decode("utf-8", errors="ignore")[-400:]
+                    return int(p1.returncode or p2.returncode or 1), err_txt
+                except Exception as ex:
+                    for p in (p2, p1):
+                        if p is not None:
+                            try:
+                                p.kill()
+                            except Exception:
+                                pass
+                    return 1, str(ex)
+            if importlib.util.find_spec("zstandard") is not None:
+                import zstandard as _zstd
+                p1 = None
+                try:
+                    p1 = subprocess.Popen(tar_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    cctx = _zstd.ZstdCompressor(level=lvl, threads=-1)
+                    with open(tmp_path, "wb") as fout:
+                        if p1.stdout is not None:
+                            cctx.copy_stream(p1.stdout, fout, read_size=1 << 20, write_size=1 << 20)
+                            p1.stdout.close()
+                    _, err1 = p1.communicate()
+                    if p1.returncode == 0 and os.path.isfile(tmp_path):
+                        os.replace(tmp_path, out_tar_path)
+                        return 0, ""
+                    return int(p1.returncode or 1), (err1 or b"").decode("utf-8", errors="ignore")[-400:]
+                except Exception as ex:
+                    if p1 is not None:
+                        try:
+                            p1.kill()
+                        except Exception:
+                            pass
+                    return 1, str(ex)
+            return 1, "zstd CLI 与 python zstandard 均不可用"
+
+        pigz_bin = shutil.which("pigz")
+        if pigz_bin:
+            p1 = None
+            p2 = None
+            try:
+                p1 = subprocess.Popen(["tar", *exc_args, "-cf", "-", "-C", parent_dir, base_name], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                with open(tmp_path, "wb") as fout:
+                    p2 = subprocess.Popen([pigz_bin, "-1"], stdin=p1.stdout, stdout=fout, stderr=subprocess.PIPE)
+                    if p1.stdout is not None:
+                        p1.stdout.close()
+                    _, err2 = p2.communicate()
+                _, err1 = p1.communicate()
+                if p1.returncode == 0 and p2.returncode == 0 and os.path.isfile(tmp_path):
+                    os.replace(tmp_path, out_tar_path)
+                    return 0, ""
+            except Exception:
+                for p in (p2, p1):
+                    if p is not None:
+                        try:
+                            p.kill()
+                        except Exception:
+                            pass
+        b_res = subprocess.run(
+            ["tar", *exc_args, "-czf", tmp_path, "-C", parent_dir, base_name],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if b_res.returncode == 0 and os.path.isfile(tmp_path):
+            os.replace(tmp_path, out_tar_path)
+            return 0, ""
+        return int(b_res.returncode or 1), (b_res.stderr or "")[-400:]
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def _safe_extract_tar_to_dir(tar_path: str, dest_dir: str):
+    import tarfile
+    os.makedirs(dest_dir, exist_ok=True)
+    open_fn = globals().get("_open_tar_for_read")
+    ctx = open_fn(tar_path) if callable(open_fn) else tarfile.open(tar_path, "r:gz")
+    with ctx as tf:
+        use_data_filter = hasattr(tarfile, "data_filter")
+        for m in tf.getmembers():
+            raw_name = m.name
+            if os.path.isabs(raw_name):
+                continue
+            clean = os.path.normpath(raw_name)
+            if clean == ".." or clean.startswith("../") or "/../" in clean or m.issym() or m.islnk():
+                continue
+            if use_data_filter:
+                tf.extract(m, path=dest_dir, filter="data")
+            else:
+                tf.extract(m, path=dest_dir)
+
+
+def _pack_workflows_bundle(src_wf_dir: str, out_tar_path: str) -> int:
+    if not os.path.isdir(src_wf_dir):
+        return 0
+    files_to_pack: List[Tuple[str, str]] = []
+    for root_d, dirnames, filenames in os.walk(src_wf_dir):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        rel_root = os.path.relpath(root_d, src_wf_dir)
+        for fn in sorted(filenames):
+            if fn.endswith((".tmp", ".part")):
+                continue
+            if not (fn.lower().endswith(".json") or fn == ".easycolab_wf_schema_v2"):
+                continue
+            fp = os.path.join(root_d, fn)
+            if not os.path.isfile(fp):
+                continue
+            arc = fn if rel_root == "." else os.path.join(rel_root, fn)
+            files_to_pack.append((fp, arc))
+    if not files_to_pack:
+        return 0
+    pack_fn = globals().get("_pack_tar_entries")
+    if callable(pack_fn):
+        pack_fn(files_to_pack, out_tar_path, zstd_level=3)
+    else:
+        import gzip
+        import tarfile
+        os.makedirs(os.path.dirname(out_tar_path), exist_ok=True)
+        tmp_path = out_tar_path + ".tmp"
+        with open(tmp_path, "wb") as raw_f:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, mtime=0) as gz_f:
+                with tarfile.open(fileobj=gz_f, mode="w") as tf:
+                    for fp, arc in files_to_pack:
+                        tf.add(fp, arcname=arc, recursive=False)
+            raw_f.flush()
+            os.fsync(raw_f.fileno())
+        os.replace(tmp_path, out_tar_path)
+    return sum(1 for _, arc in files_to_pack if arc.lower().endswith(".json"))
+
+
+def _link_comfyui_custom_node_model_dirs(comfy_root: str, persist_root: str):
+    """将固定在 custom_nodes/<node> 内写入模型的插件目录软链至 persist_root/models/<subdir>（allinone 优先复用同级工作区），确保跨 GPU 持久化。"""
+    cn_root = os.path.join(comfy_root, "custom_nodes")
+    if not os.path.isdir(cn_root):
+        return
+    is_allinone = (
+        os.path.basename(os.path.abspath(comfy_root)) == "ComfyUI_allinone"
+        or os.path.basename(os.path.abspath(persist_root)) in ("EasyColab_AllInOne", "EasyColab_AllInOne_Data")
+    )
+    resolve_special = globals().get("_resolve_allinone_special_model_dir") if is_allinone else None
+    for node_name, local_rel, model_sub in (
+        ("ComfyUI-WD14-Tagger", "models", "wd14_tagger"),
+        ("comfyui_controlnet_aux", "ckpts", "annotators"),
+    ):
+        node_dir = os.path.join(cn_root, node_name)
+        if os.path.isdir(node_dir):
+            target_dir = (
+                resolve_special(persist_root, model_sub)
+                if callable(resolve_special)
+                else os.path.join(persist_root, "models", model_sub)
+            )
+            _safe_symlink_dir(target_dir, os.path.join(node_dir, local_rel))
+
+
+def _setup_comfyui_state_symlinks(comfy_root: str, persist_root: str):
+    """建立 models 与 output 持久软链；rclone FUSE 挂载时将高元数据频率的 user 拆分至本地高速 NVMe，output 直接指向持久化目录以保留跨 GPU 历史成片与连续编号。"""
+    os.makedirs(os.path.join(persist_root, "models"), exist_ok=True)
+    is_allinone = (
+        os.path.basename(os.path.abspath(comfy_root)) == "ComfyUI_allinone"
+        or os.path.basename(os.path.abspath(persist_root)) in ("EasyColab_AllInOne", "EasyColab_AllInOne_Data")
+    )
+    resolve_special = globals().get("_resolve_allinone_special_model_dir") if is_allinone else None
+    all_model_subdirs = set(COMFY_STANDARD_MODEL_SUBDIRS)
+    for existing_sub in os.listdir(os.path.join(persist_root, "models")):
+        if not existing_sub.startswith(".") and os.path.isdir(os.path.join(persist_root, "models", existing_sub)):
+            all_model_subdirs.add(existing_sub)
+    for sub in sorted(all_model_subdirs):
+        if is_allinone and sub in ("LLM", "wd14_tagger", "annotators", "sams", "ultralytics") and callable(resolve_special):
+            target_sub = resolve_special(persist_root, sub)
+        else:
+            target_sub = os.path.join(persist_root, "models", sub)
+        _safe_symlink_dir(
+            target_sub,
+            os.path.join(comfy_root, "models", sub),
+        )
+    persist_input = os.path.join(persist_root, "input")
+    os.makedirs(persist_input, exist_ok=True)
+
+    link_cn_fn = globals().get("_link_comfyui_custom_node_model_dirs")
+    if callable(link_cn_fn):
+        link_cn_fn(comfy_root, persist_root)
+
+    if _is_rclone_fuse_mount():
+        local_state_root = _get_local_comfy_state_root(comfy_root)
+        local_user = os.path.join(local_state_root, "user")
+        local_input = os.path.join(local_state_root, "input")
+        local_output_legacy = os.path.join(local_state_root, "output")
+        persist_output = os.path.join(persist_root, "output")
+        comfy_output_path = os.path.join(comfy_root, "output")
+        comfy_input_path = os.path.join(comfy_root, "input")
+        os.makedirs(local_input, exist_ok=True)
+        if os.path.isdir(comfy_input_path) and not os.path.islink(comfy_input_path):
+            _migrate_dir_outputs_no_overwrite(comfy_input_path, local_input)
+        try:
+            for entry in sorted(os.listdir(persist_input)):
+                if entry.startswith(".") or entry.endswith((".tmp", ".part")):
+                    continue
+                src_entry = os.path.join(persist_input, entry)
+                dst_entry = os.path.join(local_input, entry)
+                if not os.path.lexists(dst_entry):
+                    is_tiny_builtin = (
+                        entry.startswith(("qwen21_sample_", "easycolab_sample_"))
+                        or entry == "example.png"
+                    )
+                    try:
+                        if (
+                            is_tiny_builtin
+                            and os.path.isfile(src_entry)
+                            and not os.path.islink(src_entry)
+                            and os.path.getsize(src_entry) <= 256 * 1024
+                        ):
+                            shutil.copy2(src_entry, dst_entry)
+                        else:
+                            os.symlink(src_entry, dst_entry)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        _safe_symlink_dir(local_input, comfy_input_path)
+        os.makedirs(persist_output, exist_ok=True)
+        _migrate_dir_outputs_no_overwrite(local_output_legacy, persist_output)
+        if os.path.isdir(comfy_output_path) and not os.path.islink(comfy_output_path):
+            _migrate_dir_outputs_no_overwrite(comfy_output_path, persist_output)
+        _safe_symlink_dir(local_user, os.path.join(comfy_root, "user"))
+        _safe_symlink_dir(persist_output, comfy_output_path)
+
+        local_default_dir = os.path.join(local_user, "default")
+        local_wf_dir = os.path.join(local_default_dir, "workflows")
+        os.makedirs(local_wf_dir, exist_ok=True)
+
+        cache_dir = os.path.join(persist_root, ".runtime_cache")
+        resolve_arc_fn = globals().get("_resolve_archive_path")
+        wf_bundle = (
+            resolve_arc_fn(cache_dir, "workflows_bundle")
+            if callable(resolve_arc_fn)
+            else os.path.join(cache_dir, "workflows_bundle.tar.gz")
+        )
+        persist_wf_dir = os.path.join(persist_root, "user", "default", "workflows")
+        extracted_wf_ok = False
+        if os.path.isfile(wf_bundle):
+            try:
+                _safe_extract_tar_to_dir(wf_bundle, local_wf_dir)
+                extracted_wf_ok = True
+                sig_fn = globals().get("_compute_wf_dir_sig")
+                sig_cache = globals().get("_COMFY_WF_BUNDLE_SIG_CACHE")
+                if callable(sig_fn) and isinstance(sig_cache, dict):
+                    sig_cache["sig"] = sig_fn(local_wf_dir)
+            except Exception as ex:
+                print(f"[ComfyUI] ⚠️ 解压 {os.path.basename(wf_bundle)} 失败（回退逐文件恢复）: {ex}")
+        if not extracted_wf_ok and os.path.isdir(persist_wf_dir):
+            for root_d, dirnames, filenames in os.walk(persist_wf_dir):
+                dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+                rel_root = os.path.relpath(root_d, persist_wf_dir)
+                for fn in filenames:
+                    if not (fn.lower().endswith(".json") or fn == ".easycolab_wf_schema_v2"):
+                        continue
+                    src_p = os.path.join(root_d, fn)
+                    dst_sub = local_wf_dir if rel_root == "." else os.path.join(local_wf_dir, rel_root)
+                    os.makedirs(dst_sub, exist_ok=True)
+                    dst_p = os.path.join(dst_sub, fn)
+                    if not os.path.exists(dst_p):
+                        try:
+                            shutil.copy2(src_p, dst_p)
+                        except Exception:
+                            pass
+
+        has_new_mgr_cfg = os.path.isfile(os.path.join(persist_root, "user", "__manager", "config.ini"))
+        cfg_rel_list = [
+            os.path.join("default", "comfy.settings.json"),
+            os.path.join("default", "easycolab_active_preset.json"),
+        ]
+        if not has_new_mgr_cfg:
+            cfg_rel_list.append(os.path.join("default", "ComfyUI-Manager", "config.ini"))
+        cfg_rel_list.append(os.path.join("__manager", "config.ini"))
+        for rel_cfg in cfg_rel_list:
+            src_cfg = os.path.join(persist_root, "user", rel_cfg)
+            dst_cfg = os.path.join(local_user, rel_cfg)
+            if os.path.isfile(src_cfg) and not os.path.exists(dst_cfg):
+                os.makedirs(os.path.dirname(dst_cfg), exist_ok=True)
+                try:
+                    shutil.copy2(src_cfg, dst_cfg)
+                except Exception:
+                    pass
+
+        if has_new_mgr_cfg or os.path.isfile(os.path.join(local_user, "__manager", "config.ini")):
+            stale_legacy_mgr_cfg = os.path.join(local_user, "default", "ComfyUI-Manager", "config.ini")
+            if os.path.isfile(stale_legacy_mgr_cfg):
+                try:
+                    os.remove(stale_legacy_mgr_cfg)
+                    stale_dir = os.path.dirname(stale_legacy_mgr_cfg)
+                    if os.path.isdir(stale_dir) and not os.listdir(stale_dir):
+                        os.rmdir(stale_dir)
+                except Exception:
+                    pass
+    else:
+        _safe_symlink_dir(persist_input, os.path.join(comfy_root, "input"))
+        _safe_symlink_dir(os.path.join(persist_root, "user"), os.path.join(comfy_root, "user"))
+        _safe_symlink_dir(os.path.join(persist_root, "output"), os.path.join(comfy_root, "output"))
+
+
+def _sync_h3_gpu_tier_default_workflow(comfy_root: str, persist_root: str = "") -> str:
+    """按当前 GPU 显存档位为 H3 工作区自动选择开箱默认预置工作流。"""
+    if not comfy_root:
+        return ""
+    select_fn = globals().get("_select_h3_gpu_tier")
+    tier_key = select_fn() if callable(select_fn) else "vram_24g_q4"
+    if tier_key == "ultra_vram_bf16":
+        target = "01_H3-Image_80G+原版BF16_6步标准(开箱即用).json"
+    elif tier_key == "high_vram_int8":
+        target = "01_H3-Image_40G+高精度INT8_6步标准(开箱即用).json"
+    else:
+        target = "01_H3-Image_24G二次元文生图_6步标准(开箱即用).json"
+    default_dir = os.path.join(comfy_root, "user", "default")
+    wf_dir = os.path.join(default_dir, "workflows")
+    if not os.path.isfile(os.path.join(wf_dir, target)):
+        return ""
+    ptr_path = os.path.join(default_dir, "easycolab_active_preset.json")
+    tmp_path = ptr_path + ".tmp"
+    try:
+        os.makedirs(default_dir, exist_ok=True)
+        with open(tmp_path, "w", encoding="utf-8") as pf:
+            json.dump({"workflow_filename": target}, pf, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, ptr_path)
+        print(f"[ComfyUI H3] 已按 GPU 显存档位 ({tier_key}) 自动设为默认工作流: {target}")
+        return target
+    except Exception as ex:
+        print(f"[ComfyUI H3] ⚠️ 写入默认工作流指针失败: {ex}")
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        return ""
+
+
+QWEN21_DEFAULT_WORKFLOW_FILENAME = "Qwen2.1_Base+Turbo_双线工作流(默认).json"
+QWEN21_TIER_MODEL_FILES: Dict[str, Dict[str, str]] = {
+    "ultra_vram_bf16": {
+        "base_unet": "qwen_image_2.1_bf16.safetensors",
+        "unet": "qwen_image_2.1_turbo_bf16.safetensors",
+        "clip": "qwen3vl_8b_bf16.safetensors",
+    },
+    "vram_24g_int8": {
+        "base_unet": "qwen_image_2.1_int8_convrot.safetensors",
+        "unet": "qwen_image_2.1_turbo_int8_convrot.safetensors",
+        "clip": "qwen3vl_8b_int8_convrot.safetensors",
+    },
+}
+
+
+def _find_qwen21_model_relpath(basename: str, search_roots: List[str]) -> str:
+    """在多个模型根目录内查找文件，返回 ComfyUI 下拉框使用的相对路径（优先 Qwen/ 子目录，跳过 .part/.tmp 半成品）。"""
+    if not basename:
+        return ""
+    for root in search_roots:
+        if not root or not os.path.isdir(root):
+            continue
+        for pref in (f"Qwen/{basename}", basename):
+            fp = os.path.join(root, pref)
+            if os.path.isfile(fp) and os.path.getsize(fp) > 0:
+                return pref
+    for root in search_roots:
+        if not root or not os.path.isdir(root):
+            continue
+        base_depth = root.rstrip(os.sep).count(os.sep)
+        for walk_root, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            if walk_root.count(os.sep) - base_depth >= 3:
+                dirnames[:] = []
+            if basename in filenames:
+                fp = os.path.join(walk_root, basename)
+                if os.path.isfile(fp) and os.path.getsize(fp) > 0:
+                    return os.path.relpath(fp, root).replace("\\", "/")
+    return ""
+
+
+def _sync_qwen21_gpu_tier_default_workflow(comfy_root: str, persist_root: str = "") -> str:
+    """Qwen 2.1 分精度：按 GPU 显存档位把默认工作流里的 Base/Turbo UNETLoader 与 CLIPLoader(qwen3vl_8b) 切换为 bf16 (>=36G) 或 int8_convrot (<36G)。
+    支持仅含 Base、仅含 Turbo 或 Base+Turbo 双线的工作流；只在目标精度文件真实存在于云盘 models 或高速缓存时才切换，否则回退到已存在的另一精度。
+    同时写入 easycolab_active_preset.json，让首次打开画布自动加载该工作流。返回实际生效的档位 (或空串)。"""
+    if not comfy_root:
+        return ""
+    default_dir = os.path.join(comfy_root, "user", "default")
+    wf_dir = os.path.join(default_dir, "workflows")
+    if not os.path.isdir(wf_dir):
+        return ""
+    target_name = globals().get("QWEN21_DEFAULT_WORKFLOW_FILENAME") or "Qwen2.1_Base+Turbo_双线工作流(默认).json"
+    wf_name = target_name if os.path.isfile(os.path.join(wf_dir, target_name)) else ""
+    if not wf_name:
+        exact_matches: List[str] = []
+        qwen_matches: List[str] = []
+        try:
+            for root_d, dirnames, filenames in os.walk(wf_dir):
+                dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+                rel_root = os.path.relpath(root_d, wf_dir)
+                for fn in sorted(filenames):
+                    if fn.startswith(".") or not fn.lower().endswith(".json"):
+                        continue
+                    rel_wf = fn if rel_root == "." else os.path.join(rel_root, fn).replace("\\", "/")
+                    if fn == target_name:
+                        exact_matches.append(rel_wf)
+                    elif any(tok in fn.lower() for tok in ("qwen2.1", "qwen21", "qwen-image21", "qwen_image_2.1")):
+                        qwen_matches.append(rel_wf)
+        except OSError:
+            pass
+        if exact_matches:
+            wf_name = sorted(exact_matches)[0]
+        elif qwen_matches:
+            wf_name = sorted(qwen_matches)[0]
+    if not wf_name:
+        return ""
+    wf_path = os.path.join(wf_dir, wf_name)
+
+    try:
+        with open(wf_path, "r", encoding="utf-8") as wf:
+            wf_obj = json.load(wf)
+    except Exception as ex:
+        print(f"[ComfyUI Qwen2.1] ⚠️ 读取工作流失败，跳过分精度切换: {ex}")
+        return ""
+
+    tier_files = globals().get("QWEN21_TIER_MODEL_FILES") or {}
+    base_unet_variants = {f.get("base_unet") for f in tier_files.values() if f.get("base_unet")}
+    turbo_unet_variants = {f.get("unet") for f in tier_files.values() if f.get("unet")}
+    clip_variants = {f.get("clip") for f in tier_files.values() if f.get("clip")}
+
+    node_lists = [wf_obj.get("nodes") or []]
+    for sg in ((wf_obj.get("definitions") or {}).get("subgraphs") or []):
+        if isinstance(sg, dict):
+            node_lists.append(sg.get("nodes") or [])
+
+    has_base_unet = False
+    has_turbo_unet = False
+    for nodes in node_lists:
+        for node in nodes:
+            if not isinstance(node, dict) or str(node.get("type") or "") != "UNETLoader":
+                continue
+            wv = node.get("widgets_values")
+            if not isinstance(wv, list) or not wv or not isinstance(wv[0], str):
+                continue
+            cur_base = wv[0].replace("\\", "/").rsplit("/", 1)[-1]
+            if cur_base in base_unet_variants:
+                has_base_unet = True
+            elif cur_base in turbo_unet_variants:
+                has_turbo_unet = True
+
+    select_fn = globals().get("_select_qwen21_gpu_tier")
+    want_tier = select_fn() if callable(select_fn) else "vram_24g_int8"
+    fallback_tier = "vram_24g_int8" if want_tier == "ultra_vram_bf16" else "ultra_vram_bf16"
+
+    fast_fn = globals().get("_resolve_comfy_fast_model_cache_root")
+    fast_root = fast_fn() if callable(fast_fn) else ""
+    models_roots = []
+    for base in (os.path.join(persist_root, "models") if persist_root else "", os.path.join(comfy_root, "models")):
+        if base:
+            models_roots.append(base)
+    get_prof = globals().get("_get_active_comfy_profile")
+    cur_prof = get_prof() if callable(get_prof) else ""
+    is_allinone = (
+        cur_prof in ("allinone", "simpai")
+        or os.path.basename(os.path.abspath(comfy_root)) == "ComfyUI_allinone"
+        or os.path.basename(os.path.abspath(os.path.dirname(os.path.abspath(comfy_root)))) == "SimpAI_Studio"
+        or (bool(persist_root) and os.path.basename(os.path.abspath(persist_root)) in ("EasyColab_AllInOne", "EasyColab_AllInOne_Data", "EasyColab_SimpAI", "EasyColab_SimpAI_Data"))
+    )
+    shared_fn = globals().get("_allinone_shared_model_roots")
+    if is_allinone and persist_root and callable(shared_fn):
+        for _, sib_models in shared_fn(persist_root):
+            if sib_models and sib_models not in models_roots:
+                models_roots.append(sib_models)
+    unet_roots: List[str] = []
+    clip_roots: List[str] = []
+    for base in models_roots:
+        unet_roots += [os.path.join(base, "diffusion_models"), os.path.join(base, "unet"), os.path.join(base, "checkpoints")]
+        clip_roots += [os.path.join(base, "text_encoders"), os.path.join(base, "clip")]
+    if fast_root:
+        unet_roots.append(os.path.join(fast_root, "diffusion_models"))
+        clip_roots += [os.path.join(fast_root, "text_encoders"), os.path.join(fast_root, "clip")]
+
+    chosen_tier = ""
+    base_unet_rel = ""
+    turbo_unet_rel = ""
+    clip_rel = ""
+    for tier in (want_tier, fallback_tier):
+        files = tier_files.get(tier) or {}
+        bu = _find_qwen21_model_relpath(files.get("base_unet", ""), unet_roots) if has_base_unet else ""
+        tu = _find_qwen21_model_relpath(files.get("unet", ""), unet_roots) if has_turbo_unet else ""
+        c = _find_qwen21_model_relpath(files.get("clip", ""), clip_roots)
+        base_ok = (not has_base_unet) or bool(bu)
+        turbo_ok = (not has_turbo_unet) or bool(tu)
+        if c and base_ok and turbo_ok:
+            chosen_tier, base_unet_rel, turbo_unet_rel, clip_rel = tier, bu, tu, c
+            break
+    if not chosen_tier and has_base_unet and has_turbo_unet:
+        # 若刚完成主模型预热（Base + CLIP 已就绪，Turbo 仍在后台次要队列下载），优先切换主用 Base 分支
+        for tier in (want_tier, fallback_tier):
+            files = tier_files.get(tier) or {}
+            bu = _find_qwen21_model_relpath(files.get("base_unet", ""), unet_roots)
+            tu = _find_qwen21_model_relpath(files.get("unet", ""), unet_roots)
+            c = _find_qwen21_model_relpath(files.get("clip", ""), clip_roots)
+            if c and bu:
+                chosen_tier, base_unet_rel, turbo_unet_rel, clip_rel = tier, bu, tu, c
+                break
+    if not chosen_tier:
+        return ""
+
+    changed = False
+    for nodes in node_lists:
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            ntype = str(node.get("type") or "")
+            wv = node.get("widgets_values")
+            if not isinstance(wv, list) or not wv or not isinstance(wv[0], str):
+                continue
+            cur_base = wv[0].replace("\\", "/").rsplit("/", 1)[-1]
+            if ntype == "UNETLoader":
+                if cur_base in base_unet_variants and base_unet_rel:
+                    variants, new_rel, hf_dir = base_unet_variants, base_unet_rel, "diffusion_models"
+                elif cur_base in turbo_unet_variants and turbo_unet_rel:
+                    variants, new_rel, hf_dir = turbo_unet_variants, turbo_unet_rel, "diffusion_models"
+                else:
+                    continue
+            elif ntype == "CLIPLoader":
+                if cur_base in clip_variants and clip_rel:
+                    variants, new_rel, hf_dir = clip_variants, clip_rel, "text_encoders"
+                else:
+                    continue
+            else:
+                continue
+            if wv[0] != new_rel:
+                wv[0] = new_rel
+                changed = True
+            props = node.get("properties")
+            if isinstance(props, dict) and isinstance(props.get("models"), list):
+                new_base = new_rel.rsplit("/", 1)[-1]
+                for m in props["models"]:
+                    if isinstance(m, dict) and str(m.get("name") or "").rsplit("/", 1)[-1] in variants and m.get("name") != new_base:
+                        m["name"] = new_base
+                        m["url"] = f"https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/{hf_dir}/{new_base}"
+                        m["directory"] = hf_dir
+                        changed = True
+
+    if changed:
+        tmp_wf = wf_path + ".tmp"
+        try:
+            with open(tmp_wf, "w", encoding="utf-8") as wf:
+                json.dump(wf_obj, wf, ensure_ascii=False, indent=2)
+            os.replace(tmp_wf, wf_path)
+        except Exception as ex:
+            print(f"[ComfyUI Qwen2.1] ⚠️ 写回工作流失败: {ex}")
+            try:
+                if os.path.exists(tmp_wf):
+                    os.remove(tmp_wf)
+            except OSError:
+                pass
+            return ""
+
+    ptr_path = os.path.join(default_dir, "easycolab_active_preset.json")
+    try:
+        cur_ptr = ""
+        if os.path.isfile(ptr_path):
+            with open(ptr_path, "r", encoding="utf-8") as pf:
+                cur_ptr = str((json.load(pf) or {}).get("workflow_filename") or "")
+        if cur_ptr != wf_name:
+            tmp_ptr = ptr_path + ".tmp"
+            with open(tmp_ptr, "w", encoding="utf-8") as pf:
+                json.dump({"workflow_filename": wf_name}, pf, ensure_ascii=False, indent=2)
+            os.replace(tmp_ptr, ptr_path)
+    except Exception:
+        pass
+    tier_label = "bf16 原版精度" if chosen_tier == "ultra_vram_bf16" else "int8_convrot 量化"
+    note = "" if chosen_tier == want_tier else f"（目标档位 {want_tier} 的权重尚未就绪，已回退）"
+    unet_desc = " · ".join(
+        p for p in (
+            f"BASE={base_unet_rel}" if base_unet_rel else "",
+            f"TURBO={turbo_unet_rel}" if turbo_unet_rel else "",
+        ) if p
+    )
+    print(f"[ComfyUI Qwen2.1] 已按 GPU 显存档位切换工作流为 {tier_label}: {unet_desc} · CLIP={clip_rel}{note}")
+    return chosen_tier
+
+
+def _sync_allinone_default_workflow(
+    comfy_root: str,
+    persist_root: str = "",
+    prewarm_groups: Any = None,
+    *,
+    _sync_qwen21: bool = True,
+) -> str:
+    """为 All-in-One 工作区按已勾选的预热模型组与 GPU 显存自动匹配开箱默认工作流（先校准 Qwen 2.1 精度，再写入指针）。"""
+    if _sync_qwen21:
+        q_sync_fn = globals().get("_sync_qwen21_gpu_tier_default_workflow")
+        if callable(q_sync_fn) and comfy_root:
+            q_sync_fn(comfy_root, persist_root)
+    if not comfy_root:
+        return ""
+    default_dir = os.path.join(comfy_root, "user", "default")
+    wf_dir = os.path.join(default_dir, "workflows")
+    if not os.path.isdir(wf_dir):
+        return ""
+
+    norm_fn = globals().get("_normalize_allinone_prewarm_groups")
+    if prewarm_groups is not None:
+        groups = norm_fn(prewarm_groups) if callable(norm_fn) else list(prewarm_groups)
+    else:
+        raw_env = os.environ.get("EASYCOLAB_PREWARM_GROUPS")
+        if raw_env is not None and raw_env.strip() != "":
+            groups = norm_fn(raw_env) if callable(norm_fn) else [raw_env.strip()]
+        else:
+            state_obj = globals().get("COMFYUI_STATE")
+            cur_pg = state_obj.get("prewarm_groups") if isinstance(state_obj, dict) else None
+            if isinstance(cur_pg, (list, tuple)) and cur_pg:
+                groups = norm_fn(cur_pg) if callable(norm_fn) else list(cur_pg)
+            else:
+                groups = ["qwen21"]
+    groups = list(groups or [])
+
+    select_h3_fn = globals().get("_select_h3_gpu_tier")
+    h3_tier = select_h3_fn() if callable(select_h3_fn) else "vram_24g_q4"
+
+    target_rel = ""
+    if not groups or "qwen21" in groups:
+        q_name = globals().get("QWEN21_DEFAULT_WORKFLOW_FILENAME") or "Qwen2.1_Base+Turbo_双线工作流(默认).json"
+        for cand in (q_name, f"Qwen2.1/{q_name}"):
+            if os.path.isfile(os.path.join(wf_dir, *cand.split("/"))):
+                target_rel = cand
+                break
+        if not target_rel:
+            q_sub = os.path.join(wf_dir, "Qwen2.1")
+            if os.path.isdir(q_sub):
+                cands = sorted(f for f in os.listdir(q_sub) if f.lower().endswith(".json") and not f.startswith("."))
+                if cands:
+                    target_rel = f"Qwen2.1/{cands[0]}"
+    elif "h3_image" in groups:
+        if h3_tier == "ultra_vram_bf16":
+            leaf = "01_H3-Image_80G+原版BF16_6步标准(开箱即用).json"
+        elif h3_tier == "high_vram_int8":
+            leaf = "01_H3-Image_40G+高精度INT8_6步标准(开箱即用).json"
+        else:
+            leaf = "01_H3-Image_24G二次元文生图_6步标准(开箱即用).json"
+        for cand in (f"MiniMax_H3/{leaf}", leaf):
+            if os.path.isfile(os.path.join(wf_dir, *cand.split("/"))):
+                target_rel = cand
+                break
+    elif "h3_video" in groups:
+        if h3_tier == "ultra_vram_bf16":
+            leaf = "04_H3-Video_80G+原版BF16_单图生有声视频(8步Turbo带立体声).json"
+        elif h3_tier == "high_vram_int8":
+            leaf = "04_H3-Video_40G+高精度INT8_单图生有声视频(8步Turbo带立体声).json"
+        else:
+            leaf = "04_H3-Video_24G单图生有声视频(8步Turbo带立体声).json"
+        for cand in (f"MiniMax_H3/{leaf}", leaf):
+            if os.path.isfile(os.path.join(wf_dir, *cand.split("/"))):
+                target_rel = cand
+                break
+    elif "sdxl" in groups:
+        if os.path.isfile(os.path.join(wf_dir, "SDXL", "基础工作流.json")):
+            target_rel = "SDXL/基础工作流.json"
+        else:
+            sdxl_sub = os.path.join(wf_dir, "SDXL")
+            if os.path.isdir(sdxl_sub):
+                cands = sorted(f for f in os.listdir(sdxl_sub) if f.lower().endswith(".json") and not f.startswith("."))
+                if cands:
+                    target_rel = f"SDXL/{cands[0]}"
+            if not target_rel and os.path.isfile(os.path.join(wf_dir, "基础工作流.json")):
+                target_rel = "基础工作流.json"
+
+    if not target_rel:
+        return ""
+
+    ptr_path = os.path.join(default_dir, "easycolab_active_preset.json")
+    tmp_path = ptr_path + ".tmp"
+    try:
+        cur_ptr = ""
+        if os.path.isfile(ptr_path):
+            with open(ptr_path, "r", encoding="utf-8") as pf:
+                cur_ptr = str((json.load(pf) or {}).get("workflow_filename") or "")
+        if cur_ptr != target_rel:
+            os.makedirs(default_dir, exist_ok=True)
+            with open(tmp_path, "w", encoding="utf-8") as pf:
+                json.dump({"workflow_filename": target_rel}, pf, ensure_ascii=False, indent=2)
+            os.replace(tmp_path, ptr_path)
+        print(f"[ComfyUI All-in-One] 已按勾选模型组 ({','.join(groups) or 'qwen21'}) 与显存档位 ({h3_tier}) 设为默认工作流: {target_rel}")
+        return target_rel
+    except Exception as ex:
+        print(f"[ComfyUI All-in-One] ⚠️ 写入默认工作流指针失败: {ex}")
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        return ""
+
+
+def _collect_workflow_relpaths(wf_dir: str) -> List[str]:
+    """递归收集 workflows 目录下的全部 .json 工作流相对路径（支持 Qwen2.1/*、SDXL/*、MiniMax_H3/* 子目录）。"""
+    if not wf_dir or not os.path.isdir(wf_dir):
+        return []
+    found: List[str] = []
+    try:
+        for root_d, dirnames, filenames in os.walk(wf_dir):
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            rel_root = os.path.relpath(root_d, wf_dir)
+            for fn in sorted(filenames):
+                if fn.startswith(".") or not fn.lower().endswith(".json"):
+                    continue
+                rel_p = fn if rel_root == "." else os.path.join(rel_root, fn).replace("\\", "/")
+                found.append(rel_p)
+    except Exception:
+        return []
+    return sorted(found)
+
+
+def _do_scan_comfyui_counts_and_outputs_sync() -> Tuple[Tuple[int, int, int], List[Dict[str, Any]]]:
+    global _COMFY_SCAN_RUNNING
+    with _COMFY_SCAN_LOCK:
+        _COMFY_SCAN_RUNNING = True
+    try:
+        comfy_root, persist_root, _, _, _ = _resolve_comfyui_persistence_paths()
+        get_prof = globals().get("_get_active_comfy_profile")
+        cur_prof = get_prof() if callable(get_prof) else ""
+        is_simpai = (
+            cur_prof == "simpai"
+            or os.path.basename(os.path.abspath(comfy_root)) == "SimpAI_Studio"
+            or os.path.basename(os.path.abspath(persist_root)) in ("EasyColab_SimpAI", "EasyColab_SimpAI_Data")
+        )
+        cn_count = 0
+        cn_base = os.path.join(comfy_root, "comfy", "custom_nodes") if is_simpai else os.path.join(comfy_root, "custom_nodes")
+        if not os.path.isdir(cn_base):
+            cn_base = os.path.join(persist_root, "custom_nodes")
+        if os.path.isdir(cn_base):
+            try:
+                for d in os.listdir(cn_base):
+                    if d.startswith(".") or d == "__pycache__":
+                        continue
+                    if os.path.isdir(os.path.join(cn_base, d)):
+                        cn_count += 1
+            except Exception:
+                pass
+
+        model_exts = {".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".gguf", ".onnx"}
+        is_allinone = (
+            cur_prof == "allinone"
+            or os.path.basename(os.path.abspath(comfy_root)) == "ComfyUI_allinone"
+            or os.path.basename(os.path.abspath(persist_root)) in ("EasyColab_AllInOne", "EasyColab_AllInOne_Data")
+        )
+        m_base = os.path.join(persist_root, "models")
+        model_scan_roots: List[str] = [m_base] if os.path.isdir(m_base) else []
+        if is_allinone or is_simpai:
+            shared_fn = globals().get("_allinone_shared_model_roots")
+            if callable(shared_fn):
+                for _, sib_models in shared_fn(persist_root):
+                    if sib_models and sib_models not in model_scan_roots:
+                        model_scan_roots.append(sib_models)
+        seen_model_rels: set = set()
+        for scan_root in model_scan_roots:
+            if not os.path.isdir(scan_root):
+                continue
+            try:
+                for walk_root, dirnames, fnames in os.walk(scan_root):
+                    dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+                    for fn in fnames:
+                        if fn.startswith(".") or os.path.splitext(fn)[1].lower() not in model_exts:
+                            continue
+                        rel_m = os.path.relpath(os.path.join(walk_root, fn), scan_root).replace("\\", "/")
+                        seen_model_rels.add(rel_m)
+            except Exception:
+                pass
+        m_count = len(seen_model_rels)
+
+        wf_names: List[str] = []
+        local_wf_dir = (
+            os.path.join(comfy_root, "comfy", "user", "default", "workflows")
+            if is_simpai
+            else os.path.join(comfy_root, "user", "default", "workflows")
+        )
+        persist_wf_dir = os.path.join(persist_root, "user", "default", "workflows")
+        collect_wf_fn = globals().get("_collect_workflow_relpaths")
+        wf_dir = local_wf_dir if os.path.isdir(local_wf_dir) else persist_wf_dir
+        if os.path.isdir(wf_dir) and callable(collect_wf_fn):
+            wf_names = collect_wf_fn(wf_dir)
+        if not wf_names and wf_dir == local_wf_dir and os.path.isdir(persist_wf_dir) and callable(collect_wf_fn):
+            wf_names = collect_wf_fn(persist_wf_dir)
+        wf_count = len(wf_names)
+
+        recent_outputs: List[Dict[str, Any]] = []
+        if is_simpai:
+            out_dir = os.path.join(persist_root, "outputs")
+        else:
+            out_dir = os.path.join(comfy_root, "output")
+            if not os.path.isdir(out_dir):
+                out_dir = os.path.join(persist_root, "output")
+        valid_media = {".mp4", ".webm", ".mov", ".webp", ".gif", ".png", ".jpg", ".jpeg"}
+        if os.path.isdir(out_dir):
+            collected = []
+            try:
+                for root_d, _, fnames in os.walk(out_dir):
+                    for fn in fnames:
+                        if fn.startswith("."):
+                            continue
+                        ext = os.path.splitext(fn)[1].lower()
+                        if ext not in valid_media:
+                            continue
+                        full_p = os.path.join(root_d, fn)
+                        try:
+                            st = os.stat(full_p)
+                            if st.st_size < 512:
+                                continue
+                            rel_p = os.path.relpath(full_p, out_dir).replace("\\", "/")
+                            mtype = "video" if ext in {".mp4", ".webm", ".mov"} else "image"
+                            collected.append((st.st_mtime, {
+                                "rel_path": rel_p,
+                                "filename": fn,
+                                "media_type": mtype,
+                                "size_mb": round(st.st_size / (1024 ** 2), 2),
+                                "mtime": int(st.st_mtime),
+                            }))
+                        except Exception:
+                            pass
+                collected.sort(key=lambda x: x[0], reverse=True)
+                recent_outputs = [item for _, item in collected[:16]]
+            except Exception:
+                pass
+
+        with _COMFY_SCAN_LOCK:
+            _COMFY_STATUS_CACHE["ts"] = time.time()
+            _COMFY_STATUS_CACHE["counts"] = (cn_count, m_count, wf_count)
+            _COMFY_STATUS_CACHE["outputs"] = recent_outputs
+            _COMFY_STATUS_CACHE["workflows"] = wf_names
+        return (cn_count, m_count, wf_count), list(recent_outputs)
+    finally:
+        with _COMFY_SCAN_LOCK:
+            _COMFY_SCAN_RUNNING = False
+
+
+def _scan_comfyui_counts_and_outputs() -> Tuple[Tuple[int, int, int], List[Dict[str, Any]]]:
+    global _COMFY_SCAN_RUNNING
+    if os.environ.get("EASYCOLAB_SYNC_SCAN") == "1":
+        return _do_scan_comfyui_counts_and_outputs_sync()
+    now = time.time()
+    cache_ts = float(_COMFY_STATUS_CACHE.get("ts") or 0.0)
+    if cache_ts <= 0.0 or (now - cache_ts) >= 15.0:
+        should_spawn = False
+        with _COMFY_SCAN_LOCK:
+            if not _COMFY_SCAN_RUNNING:
+                _COMFY_SCAN_RUNNING = True
+                should_spawn = True
+        if should_spawn:
+            try:
+                threading.Thread(
+                    target=_do_scan_comfyui_counts_and_outputs_sync,
+                    daemon=True,
+                ).start()
+            except Exception:
+                with _COMFY_SCAN_LOCK:
+                    _COMFY_SCAN_RUNNING = False
+    with _COMFY_SCAN_LOCK:
+        return _COMFY_STATUS_CACHE["counts"], list(_COMFY_STATUS_CACHE["outputs"])
+
+
+def _match_cloudflared_metrics_target_port(metrics_port: int, expected_ingress_port: int) -> bool:
+    """Verify the cloudflared process owning metrics_port actually proxies expected_ingress_port."""
+    find_pids_fn = globals().get("_find_pids_holding_tcp_ports")
+    if not callable(find_pids_fn):
+        return True
+    try:
+        holders = find_pids_fn((int(metrics_port),)).get(int(metrics_port)) or []
+    except Exception:
+        return True
+    if not holders:
+        return True
+    target_tok = f":{int(expected_ingress_port)}"
+    other_ports = [
+        p for p in (
+            int(globals().get("COMFY_INGRESS") or 8188),
+            int(globals().get("SIMPAI_INGRESS") or 8186),
+            int(globals().get("SIMPAI_COMFY_INGRESS") or 8191),
+            int(globals().get("FORGE_INGRESS") or 8192),
+            int(globals().get("GRADIO_INGRESS") or 7860),
+        )
+        if p != int(expected_ingress_port)
+    ]
+    matched_any_cmd = False
+    for pid_val in holders:
+        try:
+            with open(f"/proc/{pid_val}/cmdline", "rb") as cf:
+                cmd = cf.read().replace(b"\x00", b" ").decode("utf-8", errors="ignore")
+        except OSError:
+            continue
+        if not cmd:
+            continue
+        matched_any_cmd = True
+        if target_tok in cmd:
+            return True
+        if any(f":{op}" in cmd for op in other_ports):
+            return False
+    return not matched_any_cmd
+
+
+def _try_adopt_running_comfyui(_bypass_startup_gate: bool = False):
+    """若 app.py 热更新重启前实例上已有在线 ComfyUI / SimpAI 与隧道，自动无缝接管，不断开用户已打开的画布"""
     global _COMFY_ADOPT_CHECKED, _COMFY_BG_SYNC_STARTED
-    if _COMFY_ADOPT_CHECKED or COMFYUI_STATE.get("is_running") or COMFYUI_STATE.get("is_starting"):
+    if not _bypass_startup_gate and globals().get("_APP_STARTUP_GATED"):
+        init_ev = globals().get("_APP_STARTUP_INIT_DONE")
+        if init_ev is not None and not init_ev.is_set():
+            return
+    if (
+        _COMFY_ADOPT_CHECKED
+        or COMFYUI_STATE.get("is_running")
+        or COMFYUI_STATE.get("is_starting")
+        or COMFYUI_STATE.get("is_switching")
+    ):
         return
     _COMFY_ADOPT_CHECKED = True
 
-    port = int(COMFYUI_STATE.get("local_port") or COMFY_BACKEND)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        with opener.open(f"http://127.0.0.1:{port}/system_stats", timeout=1.0) as resp:
-            if resp.status != 200:
-                return
-    except Exception:
-        return
-
-    pub_url = ""
+    saved_state: Dict[str, Any] = {}
     if os.path.isfile(_COMFY_STATE_FILE):
         try:
-            st_obj = json.load(open(_COMFY_STATE_FILE, "r", encoding="utf-8"))
-            pub_url = str(st_obj.get("public_url") or "").strip()
+            with open(_COMFY_STATE_FILE, "r", encoding="utf-8") as sf:
+                loaded_st = json.load(sf)
+            if isinstance(loaded_st, dict):
+                saved_state = loaded_st
         except Exception:
+            saved_state = {}
+
+    simpai_port_candidates = []
+    if saved_state.get("profile") == "simpai" and saved_state.get("port"):
+        simpai_port_candidates.append(int(saved_state["port"]))
+    def_simpai_port = int(globals().get("SIMPAI_BACKEND") or 28186)
+    if def_simpai_port not in simpai_port_candidates:
+        simpai_port_candidates.append(def_simpai_port)
+
+    simpai_comfy_candidates = []
+    if saved_state.get("profile") == "simpai" and saved_state.get("comfy_port"):
+        simpai_comfy_candidates.append(int(saved_state["comfy_port"]))
+    def_simpai_comfy_port = int(globals().get("SIMPAI_COMFY_BACKEND") or 8187)
+    if def_simpai_comfy_port not in simpai_comfy_candidates:
+        simpai_comfy_candidates.append(def_simpai_comfy_port)
+
+    simpai_alive = False
+    for sp_cand in simpai_port_candidates:
+        try:
+            with opener.open(f"http://127.0.0.1:{sp_cand}/simpai/logs/raw?limit=1", timeout=0.8) as s_resp:
+                if s_resp.status == 200:
+                    simpai_alive = True
+                    COMFYUI_STATE["local_port"] = sp_cand
+                    break
+        except Exception:
+            pass
+    if not simpai_alive:
+        for sc_cand in simpai_comfy_candidates:
+            try:
+                with opener.open(f"http://127.0.0.1:{sc_cand}/simpai/health", timeout=0.8) as c_resp:
+                    if c_resp.status == 200:
+                        simpai_alive = True
+                        COMFYUI_STATE["actual_simpai_comfy_port"] = sc_cand
+                        break
+            except Exception:
+                pass
+
+    if simpai_alive:
+        adopt_simpai_fn = globals().get("_try_adopt_running_simpai")
+        if callable(adopt_simpai_fn) and adopt_simpai_fn():
+            return
+
+    port_candidates = []
+    if saved_state.get("profile") and saved_state.get("profile") != "simpai" and saved_state.get("port"):
+        port_candidates.append(int(saved_state["port"]))
+    cur_port = int(COMFYUI_STATE.get("local_port") or COMFY_BACKEND)
+    if cur_port not in port_candidates:
+        port_candidates.append(cur_port)
+    if int(COMFY_BACKEND) not in port_candidates:
+        port_candidates.append(int(COMFY_BACKEND))
+
+    port = 0
+    for cand_p in port_candidates:
+        try:
+            with opener.open(f"http://127.0.0.1:{cand_p}/system_stats", timeout=1.0) as resp:
+                if resp.status == 200:
+                    port = cand_p
+                    break
+        except Exception:
+            continue
+    if not port:
+        return
+
+    pub_url = str(saved_state.get("public_url") or "").strip()
+    adopted_prof = str(saved_state.get("profile") or "").strip()
+    if adopted_prof and adopted_prof != "simpai":
+        set_prof = globals().get("set_comfyui_profile_core")
+        if callable(set_prof):
+            set_prof(adopted_prof)
+
+    if pub_url:
+        probe_alive = False
+        try:
+            probe_req = urllib.request.Request(pub_url, method="GET")
+            with opener.open(probe_req, timeout=2.0) as pr:
+                probe_alive = getattr(pr, "status", 0) in (200, 302, 401)
+        except urllib.error.HTTPError as he:
+            probe_alive = getattr(he, "code", 0) in (200, 302, 401)
+        except Exception:
+            probe_alive = False
+        if not probe_alive:
+            print("[ComfyUI] ⚠️ 缓存的公网隧道地址已失效，将自动探测/重建可用隧道...")
             pub_url = ""
 
     if not pub_url:
         cf_re = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+        match_port_fn = globals().get("_match_cloudflared_metrics_target_port")
         for m_port in range(20241, 20247):
+            if callable(match_port_fn) and not match_port_fn(m_port, COMFY_INGRESS):
+                continue
             for ep in ("/quicktunnel", "/metrics"):
                 try:
                     with opener.open(f"http://127.0.0.1:{m_port}{ep}", timeout=0.6) as mr:
@@ -6672,31 +9269,23 @@ def _try_adopt_running_comfyui():
 
     if not pub_url:
         try:
-            cf_bin = _ensure_cloudflared_binary()
-            tunnel_proc = subprocess.Popen(
-                [cf_bin, "tunnel", "--url", f"http://127.0.0.1:{COMFY_INGRESS}", "--no-autoupdate"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-            )
+            pub_url, tunnel_obj, tunnel_proc = _start_comfy_public_tunnel(COMFY_INGRESS)
+            COMFYUI_STATE["tunnel_obj"] = tunnel_obj
             COMFYUI_STATE["tunnel_proc"] = tunnel_proc
-            cf_re = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
-            if tunnel_proc.stdout is not None:
-                t_end = time.time() + 12.0
-                while time.time() < t_end:
-                    ln = tunnel_proc.stdout.readline()
-                    if not ln:
-                        break
-                    m = cf_re.search(ln)
-                    if m:
-                        pub_url = m.group(0)
-                        break
         except Exception:
             pass
 
+    if port != int(COMFY_BACKEND):
+        upd_fn = globals().get("update_nginx_upstreams")
+        if callable(upd_fn):
+            try:
+                upd_fn({COMFY_INGRESS: port})
+            except Exception:
+                pass
+
     comfy_root, persist_root, _, label, _ = _resolve_comfyui_persistence_paths()
     _ensure_comfyui_beginner_assets(comfy_root, persist_root)
+    COMFYUI_STATE["local_port"] = port
     COMFYUI_STATE["is_running"] = True
     COMFYUI_STATE["public_url"] = pub_url
     COMFYUI_STATE["progress"] = 1.0
@@ -6704,7 +9293,7 @@ def _try_adopt_running_comfyui():
     if pub_url:
         try:
             with open(_COMFY_STATE_FILE, "w", encoding="utf-8") as sf:
-                json.dump({"public_url": pub_url, "port": port}, sf)
+                json.dump({"public_url": pub_url, "port": port, "profile": _get_active_comfy_profile()}, sf)
         except Exception:
             pass
     if not _COMFY_BG_SYNC_STARTED:
@@ -6714,14 +9303,48 @@ def _try_adopt_running_comfyui():
 
 
 def _poll_local_comfyui_runtime_quiet():
+    global _SIMPAI_COMFYD_FAIL_STREAK, _COMFY_QUEUE_FAIL_STREAK
+    if COMFYUI_STATE.get("is_switching"):
+        return
+    simpai_st = globals().get("SIMPAI_STATE")
+    if isinstance(simpai_st, dict):
+        f_proc = simpai_st.get("forge_proc")
+        if f_proc is not None and f_proc.poll() is not None:
+            simpai_st["forge_neo_running"] = False
+            simpai_st["forge_neo_starting"] = False
+            simpai_st["forge_neo_url"] = ""
+            simpai_st["forge_neo_status"] = f"Forge Neo 进程已退出 (code={f_proc.returncode})"
+            simpai_st["forge_proc"] = None
+
+    get_prof = globals().get("_get_active_comfy_profile")
+    cur_prof = get_prof() if callable(get_prof) else str(COMFYUI_STATE.get("active_profile") or "sdxl")
+
     proc = COMFYUI_STATE.get("comfy_proc")
     if proc is not None and proc.poll() is not None:
+        exit_code = proc.returncode
         COMFYUI_STATE["is_running"] = False
+        COMFYUI_STATE["simpai_comfy_ready"] = False
+        COMFYUI_STATE["comfy_unresponsive"] = False
         COMFYUI_STATE["queue_running"] = 0
         COMFYUI_STATE["queue_pending"] = 0
-        if not COMFYUI_STATE["is_starting"]:
-            COMFYUI_STATE["status_message"] = f"ComfyUI 进程已退出 (code={proc.returncode})，可点击重新启动"
         COMFYUI_STATE["comfy_proc"] = None
+        _SIMPAI_COMFYD_FAIL_STREAK = 0
+        _COMFY_QUEUE_FAIL_STREAK = 0
+        if isinstance(simpai_st, dict):
+            simpai_st["comfy_public_url"] = ""
+        if not COMFYUI_STATE["is_starting"] and not COMFYUI_STATE.get("is_switching"):
+            COMFYUI_STATE["status_message"] = f"后台推理服务已退出 (code={exit_code})，可点击重新启动"
+            if cur_prof == "simpai":
+                stop_forge_fn = globals().get("stop_forge_neo_core")
+                stop_sp_fn = globals().get("_stop_simpai_processes_and_ports")
+                try:
+                    if callable(stop_forge_fn):
+                        stop_forge_fn()
+                    if callable(stop_sp_fn):
+                        stop_sp_fn()
+                except Exception:
+                    pass
+                COMFYUI_STATE["public_url"] = ""
         return
 
     if not COMFYUI_STATE.get("is_running"):
@@ -6730,7 +9353,12 @@ def _poll_local_comfyui_runtime_quiet():
             return
 
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    port = int(COMFYUI_STATE.get("local_port") or COMFY_BACKEND)
+    port = (
+        int(COMFYUI_STATE.get("actual_simpai_comfy_port") or globals().get("SIMPAI_COMFY_BACKEND") or 8187)
+        if cur_prof == "simpai"
+        else int(COMFYUI_STATE.get("local_port") or COMFY_BACKEND)
+    )
+    comfy_queue_ok = False
     try:
         with opener.open(f"http://127.0.0.1:{port}/queue", timeout=1.2) as r:
             q_data = json.loads(r.read().decode("utf-8", errors="replace"))
@@ -6738,10 +9366,49 @@ def _poll_local_comfyui_runtime_quiet():
         q_pend = len(q_data.get("queue_pending") or [])
         COMFYUI_STATE["queue_running"] = q_run
         COMFYUI_STATE["queue_pending"] = q_pend
+        comfy_queue_ok = True
         if q_run > 0 or q_pend > 0:
             touch_activity()
     except Exception:
         pass
+
+    if cur_prof == "simpai":
+        if comfy_queue_ok:
+            _SIMPAI_COMFYD_FAIL_STREAK = 0
+            _COMFY_QUEUE_FAIL_STREAK = 0
+            COMFYUI_STATE["simpai_comfy_ready"] = True
+            COMFYUI_STATE["comfy_unresponsive"] = False
+        else:
+            _SIMPAI_COMFYD_FAIL_STREAK = int(globals().get("_SIMPAI_COMFYD_FAIL_STREAK") or 0) + 1
+            if _SIMPAI_COMFYD_FAIL_STREAK >= 3:
+                COMFYUI_STATE["simpai_comfy_ready"] = False
+                if COMFYUI_STATE.get("comfy_proc") is None and not COMFYUI_STATE.get("is_starting"):
+                    main_port = int(COMFYUI_STATE.get("local_port") or globals().get("SIMPAI_BACKEND") or 28186)
+                    main_alive = False
+                    try:
+                        with opener.open(f"http://127.0.0.1:{main_port}/", timeout=1.0) as mr:
+                            main_alive = getattr(mr, "status", 0) in (200, 307, 401)
+                    except urllib.error.HTTPError as he:
+                        main_alive = getattr(he, "code", 0) in (200, 307, 401)
+                    except Exception:
+                        main_alive = False
+                    if not main_alive:
+                        COMFYUI_STATE["is_running"] = False
+                        COMFYUI_STATE["public_url"] = ""
+                        if isinstance(simpai_st, dict):
+                            simpai_st["comfy_public_url"] = ""
+                        COMFYUI_STATE["status_message"] = "SimpAI 主服务与内置 ComfyD 均已离线，请点击重新启动"
+                        return
+    else:
+        if comfy_queue_ok:
+            _COMFY_QUEUE_FAIL_STREAK = 0
+            COMFYUI_STATE["comfy_unresponsive"] = False
+        elif not COMFYUI_STATE.get("is_starting"):
+            _COMFY_QUEUE_FAIL_STREAK = int(globals().get("_COMFY_QUEUE_FAIL_STREAK") or 0) + 1
+            if _COMFY_QUEUE_FAIL_STREAK >= 5:
+                COMFYUI_STATE["comfy_unresponsive"] = True
+                if _COMFY_QUEUE_FAIL_STREAK == 5 or ((_COMFY_QUEUE_FAIL_STREAK - 5) % 10 == 0):
+                    print(f"[ComfyUI] ⚠️ 后端 /queue 连续 {_COMFY_QUEUE_FAIL_STREAK} 次无响应 (port={port})，可能正在加载或主循环阻塞")
 
     try:
         with opener.open(f"http://127.0.0.1:{port}/history?max_items=5", timeout=1.2) as r:
@@ -6756,26 +9423,117 @@ def _poll_local_comfyui_runtime_quiet():
         pass
 
 
+def _list_active_comfy_workflows(profile: Optional[str] = None) -> List[str]:
+    """扫描当前激活工作区的 user/default/workflows/**/*.json（按相对路径排序）。"""
+    resolve_safe = globals().get("_resolve_comfyui_paths_safe")
+    if callable(resolve_safe):
+        comfy_root, persist_root, _, _, _ = resolve_safe(profile)
+    else:
+        comfy_root, persist_root, _, _, _ = _resolve_comfyui_persistence_paths(profile)
+    collect_wf_fn = globals().get("_collect_workflow_relpaths")
+    for wf_dir in (
+        os.path.join(comfy_root, "comfy", "user", "default", "workflows"),
+        os.path.join(comfy_root, "user", "default", "workflows"),
+        os.path.join(persist_root, "user", "default", "workflows"),
+    ):
+        if os.path.isdir(wf_dir) and callable(collect_wf_fn):
+            names = collect_wf_fn(wf_dir)
+            if names:
+                return names
+    return []
+
+
+def get_client_manifest_dict(manifest_path: Optional[str] = None) -> Dict[str, Any]:
+    """返回合并后的 client_manifest.json + 实时活跃工作流列表 + 运行时版本/来源。"""
+    manifest = _load_drive_client_manifest(manifest_path=manifest_path)
+    list_wf_fn = globals().get("_list_active_comfy_workflows")
+    active_workflows = list_wf_fn() if callable(list_wf_fn) else []
+    get_prof = globals().get("_get_active_comfy_profile")
+    active_profile = get_prof() if callable(get_prof) else str(COMFYUI_STATE.get("active_profile") or "sdxl")
+    rt_ver_fn = globals().get("_get_runtime_version")
+    rt_src_fn = globals().get("_get_runtime_source")
+    runtime_version = rt_ver_fn() if callable(rt_ver_fn) else str(globals().get("EASYCOLAB_DEFAULT_RUNTIME_VERSION") or "1.2.0-20261121")
+    runtime_source = rt_src_fn() if callable(rt_src_fn) else (os.environ.get("EASYCOLAB_RUNTIME_SOURCE") or "client_bundled")
+    return {
+        **manifest,
+        "ok": True,
+        "runtime_version": runtime_version,
+        "runtime_source": runtime_source,
+        "active_profile": active_profile,
+        "active_workflows": active_workflows,
+    }
+
+
 def get_comfyui_status_dict() -> Dict[str, Any]:
     _, persist_root, mode, label, is_drive = _resolve_comfyui_persistence_paths()
+    get_prof = globals().get("_get_active_comfy_profile")
+    active_profile = get_prof() if callable(get_prof) else str(COMFYUI_STATE.get("active_profile") or "sdxl")
     (cn_count, m_count, wf_count), recent_outputs = _scan_comfyui_counts_and_outputs()
-    preset_packs = _get_comfy_preset_packs_status(persist_root)
+    packs_fn = globals().get("_get_cached_comfy_preset_packs_status")
+    preset_packs = packs_fn(persist_root) if callable(packs_fn) else _get_comfy_preset_packs_status(persist_root)
+    profiles_fn = globals().get("_get_merged_comfy_profiles")
+    available_profiles = profiles_fn() if callable(profiles_fn) else list(globals().get("_BUILTIN_COMFY_PROFILES") or [])
+    active_workflows = list(_COMFY_STATUS_CACHE.get("workflows") or [])
+    if not active_workflows and wf_count > 0:
+        list_wf_fn = globals().get("_list_active_comfy_workflows")
+        if callable(list_wf_fn):
+            active_workflows = list(list_wf_fn())
+    rt_ver_fn = globals().get("_get_runtime_version")
+    rt_src_fn = globals().get("_get_runtime_source")
+    runtime_version = rt_ver_fn() if callable(rt_ver_fn) else str(globals().get("EASYCOLAB_DEFAULT_RUNTIME_VERSION") or "1.2.0-20261121")
+    runtime_source = rt_src_fn() if callable(rt_src_fn) else (os.environ.get("EASYCOLAB_RUNTIME_SOURCE") or "client_bundled")
+    COMFYUI_STATE["active_profile"] = active_profile
     COMFYUI_STATE["persistence_mode"] = mode
     COMFYUI_STATE["persistence_label"] = label
     COMFYUI_STATE["drive_persisted"] = is_drive
     COMFYUI_STATE["custom_nodes_count"] = cn_count
     COMFYUI_STATE["models_count"] = m_count
     COMFYUI_STATE["workflows_count"] = wf_count
+    raw_pg = COMFYUI_STATE.get("prewarm_groups")
+    prewarm_groups_out = list(raw_pg) if isinstance(raw_pg, (list, tuple)) else ["qwen21"]
+    simpai_st = globals().get("SIMPAI_STATE") or {}
     return {
         "is_running": bool(COMFYUI_STATE["is_running"]),
         "is_starting": bool(COMFYUI_STATE["is_starting"]),
+        "is_switching": bool(COMFYUI_STATE.get("is_switching", False)),
+        "comfy_unresponsive": bool(COMFYUI_STATE.get("comfy_unresponsive", False)),
+        "switch_seq": int(COMFYUI_STATE.get("switch_seq", 0)),
+        "status_seq": int(COMFYUI_STATE.get("status_seq", 0)),
+        "target_profile": str(COMFYUI_STATE.get("target_profile") or active_profile),
+        "simpai_comfy_ready": bool(COMFYUI_STATE.get("simpai_comfy_ready", False)),
         "is_syncing_drive": bool(COMFYUI_STATE["is_syncing_drive"]),
         "is_downloading_weight": bool(COMFYUI_STATE["is_downloading_weight"]),
         "installing_pack_id": str(COMFYUI_STATE.get("installing_pack_id") or ""),
+        "is_building_cache": bool(COMFYUI_STATE.get("is_building_cache", False)),
+        "cache_build_result": COMFYUI_STATE.get("cache_build_result"),
+        "cache_build_error": str(COMFYUI_STATE.get("cache_build_error") or ""),
+        "prewarm_state": str(COMFYUI_STATE.get("prewarm_state") or "idle"),
+        "prewarm_message": str(COMFYUI_STATE.get("prewarm_message") or ""),
+        "prewarm_groups": prewarm_groups_out,
+        "active_profile": active_profile,
+        "available_profiles": available_profiles,
+        "active_workflows": active_workflows,
+        "runtime_version": runtime_version,
+        "runtime_source": runtime_source,
         "progress": float(COMFYUI_STATE["progress"]),
         "status_message": str(COMFYUI_STATE["status_message"]),
         "public_url": str(COMFYUI_STATE["public_url"] or ""),
+        "simpai_comfy_url": str(simpai_st.get("comfy_public_url") or ""),
+        "forge_neo_running": bool(simpai_st.get("forge_neo_running", False)),
+        "forge_neo_starting": bool(simpai_st.get("forge_neo_starting", False)),
+        "forge_neo_url": str(simpai_st.get("forge_neo_url") or ""),
+        "forge_neo_status": str(simpai_st.get("forge_neo_status") or "未启动"),
         "local_port": int(COMFYUI_STATE["local_port"]),
+        "simpai_comfy_port": int(
+            COMFYUI_STATE.get("actual_simpai_comfy_port")
+            or globals().get("SIMPAI_COMFY_BACKEND")
+            or 8187
+        ),
+        "forge_neo_port": int(
+            COMFYUI_STATE.get("actual_forge_port")
+            or globals().get("FORGE_BACKEND")
+            or 27861
+        ),
         "queue_running": int(COMFYUI_STATE["queue_running"]),
         "queue_pending": int(COMFYUI_STATE["queue_pending"]),
         "persistence_mode": mode,
@@ -6794,7 +9552,13 @@ def get_comfyui_status_dict() -> Dict[str, Any]:
 def free_comfyui_vram_core() -> Tuple[bool, str]:
     if not COMFYUI_STATE.get("is_running"):
         return False, "ComfyUI 当前未运行"
-    port = int(COMFYUI_STATE.get("local_port") or COMFY_BACKEND)
+    get_prof = globals().get("_get_active_comfy_profile")
+    cur_prof = get_prof() if callable(get_prof) else str(COMFYUI_STATE.get("active_profile") or "sdxl")
+    port = (
+        int(COMFYUI_STATE.get("actual_simpai_comfy_port") or globals().get("SIMPAI_COMFY_BACKEND") or 8187)
+        if cur_prof == "simpai"
+        else int(COMFYUI_STATE.get("local_port") or COMFY_BACKEND)
+    )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         req = urllib.request.Request(
@@ -6814,17 +9578,777 @@ def free_comfyui_vram_core() -> Tuple[bool, str]:
         return False, f"释放 ComfyUI 显存失败: {e}"
 
 
-def sync_comfyui_to_drive_core(quiet: bool = False) -> Tuple[bool, str]:
-    if COMFYUI_STATE["is_syncing_drive"]:
-        return True, "正在后台同步 ComfyUI 数据到 Google Drive..."
-    comfy_root, persist_root, mode, label, is_drive = _resolve_comfyui_persistence_paths()
-    if not os.path.isdir(comfy_root) and not os.path.isdir(persist_root):
-        return False, "ComfyUI 尚未初始化"
+def _rclone_comfy_copy_cmd(src: str, dst: str, extra_excludes: Optional[List[str]] = None) -> List[str]:
+    cmd = [
+        "rclone", "copy",
+        src,
+        dst,
+        "--exclude", "custom_nodes/**",
+    ]
+    for pat in (extra_excludes or []):
+        cmd.extend(["--exclude", pat])
+    cmd.extend([
+        "--drive-chunk-size", "128M",
+        "--tpslimit", "3",
+        "--transfers", "2",
+        "--checkers", "2",
+        "--fast-list",
+        "--timeout", "30s",
+        "--contimeout", "15s",
+        "--low-level-retries", "3",
+        "--retries", "2",
+    ])
+    return cmd
 
-    COMFYUI_STATE["is_syncing_drive"] = True
+
+def _compute_custom_node_content_sig(node_dir: str) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    records: List[str] = []
+    for root_d, dirnames, filenames in os.walk(node_dir):
+        dirnames[:] = sorted(d for d in dirnames if d not in (".git", "__pycache__"))
+        rel_root = os.path.relpath(root_d, node_dir)
+        for fn in sorted(filenames):
+            if fn.endswith((".pyc", ".pyo", ".part", ".tmp")):
+                continue
+            fp = os.path.join(root_d, fn)
+            try:
+                st = os.lstat(fp)
+            except OSError:
+                continue
+            rel_p = fn if rel_root == "." else os.path.join(rel_root, fn)
+            records.append(f"{rel_p}|{st.st_size}|{int(st.st_mtime)}")
+    h.update("\n".join(records).encode("utf-8"))
+    return h.hexdigest()
+
+
+def _pack_custom_node_archive(node_dir: str, node_name: str, archive_path: str):
+    entries: List[Tuple[str, str]] = []
+    for root_d, dirnames, filenames in os.walk(node_dir):
+        dirnames[:] = sorted(d for d in dirnames if d not in (".git", "__pycache__"))
+        rel_root = os.path.relpath(root_d, node_dir)
+        for fn in sorted(filenames):
+            if fn.endswith((".pyc", ".pyo", ".part", ".tmp")):
+                continue
+            fp = os.path.join(root_d, fn)
+            rel_p = fn if rel_root == "." else os.path.join(rel_root, fn)
+            arcname = os.path.join(node_name, rel_p)
+            entries.append((fp, arcname))
+    pack_fn = globals().get("_pack_tar_entries")
+    if callable(pack_fn):
+        pack_fn(entries, archive_path, zstd_level=3)
+        return
+    import gzip
+    import tarfile
+    os.makedirs(os.path.dirname(archive_path), exist_ok=True)
+    tmp_path = archive_path + ".tmp"
+    with open(tmp_path, "wb") as raw_f:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, mtime=0) as gz_f:
+            with tarfile.open(fileobj=gz_f, mode="w") as tf:
+                for fp, arcname in entries:
+                    try:
+                        tf.add(fp, arcname=arcname, recursive=False)
+                    except OSError:
+                        pass
+    os.replace(tmp_path, archive_path)
+
+
+def _sync_custom_nodes_manifest_and_archives(cn_local: str, persist_root: str) -> Dict[str, Any]:
+    manifest: Dict[str, Any] = {}
+    manifest_path = os.path.join(persist_root, "custom_nodes_manifest.json")
+    archives_dir = os.path.join(persist_root, "custom_nodes_archives")
+    os.makedirs(archives_dir, exist_ok=True)
+    if os.path.exists(manifest_path):
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as mf:
+                loaded = json.load(mf)
+            if isinstance(loaded, dict):
+                manifest = loaded
+        except Exception:
+            manifest = {}
+
+    if os.path.isdir(cn_local):
+        for entry in sorted(os.listdir(cn_local)):
+            if entry.startswith(".") or entry in ("__pycache__", "easycolab_preset_helper"):
+                continue
+            src_node = os.path.join(cn_local, entry)
+            if not os.path.isdir(src_node):
+                continue
+
+            prev_meta = manifest.get(entry) if isinstance(manifest.get(entry), dict) else {}
+            git_url = str(prev_meta.get("git_url") or "").strip()
+            commit = str(prev_meta.get("commit") or "").strip()
+            git_dir = os.path.join(src_node, ".git")
+            is_clean_public_git = False
+
+            if os.path.isdir(git_dir):
+                url_res = subprocess.run(
+                    ["git", "-C", src_node, "remote", "get-url", "origin"],
+                    capture_output=True, text=True, check=False,
+                )
+                if url_res.returncode == 0 and url_res.stdout.strip():
+                    git_url = url_res.stdout.strip()
+                else:
+                    git_cfg = os.path.join(git_dir, "config")
+                    if os.path.exists(git_cfg):
+                        try:
+                            cfg_txt = open(git_cfg, "r", encoding="utf-8", errors="ignore").read()
+                            m_url = re.search(r"url\s*=\s*(\S+)", cfg_txt)
+                            if m_url:
+                                git_url = m_url.group(1).strip()
+                        except Exception:
+                            pass
+                rev_res = subprocess.run(
+                    ["git", "-C", src_node, "rev-parse", "HEAD"],
+                    capture_output=True, text=True, check=False,
+                )
+                if rev_res.returncode == 0 and rev_res.stdout.strip():
+                    commit = rev_res.stdout.strip()
+
+                if git_url and re.match(r"^https?://", git_url, re.IGNORECASE) and commit:
+                    st_res = subprocess.run(
+                        ["git", "-C", src_node, "-c", "core.fileMode=false", "status", "--porcelain"],
+                        capture_output=True, text=True, check=False,
+                    )
+                    dirty_lines = [
+                        ln for ln in (st_res.stdout or "").splitlines()
+                        if ln.strip() and "__pycache__" not in ln and not ln.strip().endswith((".pyc", ".pyo"))
+                    ]
+                    if st_res.returncode == 0 and not dirty_lines:
+                        is_clean_public_git = True
+
+            if is_clean_public_git:
+                manifest[entry] = {
+                    "git_url": git_url,
+                    "commit": commit,
+                    "archived": False,
+                }
+            else:
+                sig = _compute_custom_node_content_sig(src_node)
+                pref_ext_fn = globals().get("_preferred_archive_ext")
+                ext = pref_ext_fn() if callable(pref_ext_fn) else ".tar.gz"
+                archive_name = f"{entry}{ext}"
+                archive_path = os.path.join(archives_dir, archive_name)
+                if not os.path.isfile(archive_path) or prev_meta.get("archive_sig") != sig:
+                    _pack_custom_node_archive(src_node, entry, archive_path)
+                    if ext == ".tar.zst":
+                        stale_gz = os.path.join(archives_dir, f"{entry}.tar.gz")
+                        if os.path.isfile(stale_gz):
+                            try:
+                                os.remove(stale_gz)
+                            except OSError:
+                                pass
+                meta_out: Dict[str, Any] = {
+                    "archived": True,
+                    "archive": archive_name,
+                    "archive_sig": sig,
+                }
+                if git_url:
+                    meta_out["git_url"] = git_url
+                if commit:
+                    meta_out["commit"] = commit
+                manifest[entry] = meta_out
+
+    new_raw = json.dumps(manifest, ensure_ascii=False, indent=2)
+    prev_raw = ""
+    if os.path.isfile(manifest_path):
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as mf:
+                prev_raw = mf.read()
+        except Exception:
+            prev_raw = ""
+    if prev_raw != new_raw:
+        tmp_manifest = manifest_path + ".tmp"
+        with open(tmp_manifest, "w", encoding="utf-8") as mf:
+            mf.write(new_raw)
+        os.replace(tmp_manifest, manifest_path)
+    return manifest
+
+
+def _safe_extract_custom_node_archive(tar_path: str, cn_local: str, node_name: str):
+    import tarfile
+    open_fn = globals().get("_open_tar_for_read")
+    ctx = open_fn(tar_path) if callable(open_fn) else tarfile.open(tar_path, "r:gz")
+    with ctx as tf:
+        members = tf.getmembers()
+        top_dirs = set()
+        safe_members = []
+        for m in members:
+            raw_name = m.name
+            if os.path.isabs(raw_name):
+                raise RuntimeError(f"Unsafe absolute tar member: {raw_name}")
+            clean = os.path.normpath(raw_name)
+            if clean == ".." or clean.startswith("../") or "/../" in clean:
+                raise RuntimeError(f"Unsafe traversal tar member: {raw_name}")
+            if m.issym() or m.islnk():
+                raise RuntimeError(f"Unsafe link tar member: {raw_name}")
+            parts = clean.split("/")
+            if ".git" in parts or "__pycache__" in parts or clean.endswith((".pyc", ".pyo")):
+                continue
+            first = parts[0]
+            if first and first != ".":
+                top_dirs.add(first)
+            safe_members.append(m)
+
+        extract_dest = cn_local if top_dirs == {node_name} else os.path.join(cn_local, node_name)
+        os.makedirs(extract_dest, exist_ok=True)
+        use_data_filter = hasattr(tarfile, "data_filter")
+        for m in safe_members:
+            if use_data_filter:
+                tf.extract(m, path=extract_dest, filter="data")
+            else:
+                tf.extract(m, path=extract_dest)
+
+
+def _restore_custom_nodes_from_archives_and_manifest(cn_local: str, persist_root: str):
+    os.makedirs(cn_local, exist_ok=True)
+    cache_dir = os.path.join(persist_root, ".runtime_cache")
+    resolve_arc_fn = globals().get("_resolve_archive_path")
+    bundle_path = (
+        resolve_arc_fn(cache_dir, "comfy_bundle_v1")
+        if callable(resolve_arc_fn)
+        else os.path.join(cache_dir, "comfy_bundle_v1.tar.gz")
+    )
+    bundle_mtime: Optional[float] = None
+    if os.path.isfile(bundle_path):
+        try:
+            bundle_mtime = os.path.getmtime(bundle_path)
+        except OSError:
+            bundle_mtime = None
+
+    archives_dir = os.path.join(persist_root, "custom_nodes_archives")
+    if os.path.isdir(archives_dir):
+        arc_by_node: Dict[str, str] = {}
+        for fname in sorted(os.listdir(archives_dir)):
+            if fname.startswith("."):
+                continue
+            node_name = ""
+            if fname.endswith(".tar.zst"):
+                node_name = fname[:-len(".tar.zst")]
+            elif fname.endswith(".tar.gz"):
+                node_name = fname[:-len(".tar.gz")]
+            if not node_name:
+                continue
+            arc_p = os.path.join(archives_dir, fname)
+            if not os.path.isfile(arc_p):
+                continue
+            if node_name not in arc_by_node:
+                arc_by_node[node_name] = (
+                    resolve_arc_fn(archives_dir, node_name)
+                    if callable(resolve_arc_fn)
+                    else arc_p
+                )
+        for node_name, tar_p in sorted(arc_by_node.items()):
+            fname = os.path.basename(tar_p)
+            dst_p = os.path.join(cn_local, node_name)
+            if not os.path.isfile(tar_p):
+                continue
+            if os.path.exists(dst_p):
+                should_overlay = False
+                if bundle_mtime is not None:
+                    try:
+                        should_overlay = os.path.getmtime(tar_p) > (bundle_mtime + 2.0)
+                    except OSError:
+                        should_overlay = False
+                if not should_overlay:
+                    continue
+            try:
+                _safe_extract_custom_node_archive(tar_p, cn_local, node_name)
+            except Exception as ex:
+                print(f"[ComfyUI] ⚠️ 解压自定义节点归档失败 {fname}: {ex}")
+
+    manifest_path = os.path.join(persist_root, "custom_nodes_manifest.json")
+    if os.path.exists(manifest_path):
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as mf:
+                manifest = json.load(mf)
+            if isinstance(manifest, dict):
+                for node_name, meta in manifest.items():
+                    if not node_name or node_name.startswith(".") or node_name in ("__pycache__", "easycolab_preset_helper"):
+                        continue
+                    dst_p = os.path.join(cn_local, node_name)
+                    if os.path.exists(dst_p):
+                        continue
+                    meta_d = meta if isinstance(meta, dict) else {}
+                    archive_name = str(meta_d.get("archive") or "").strip()
+                    cand_arcs: List[str] = []
+                    if archive_name:
+                        cand_arcs.append(os.path.join(archives_dir, archive_name))
+                    if callable(resolve_arc_fn):
+                        cand_arcs.append(resolve_arc_fn(archives_dir, node_name))
+                    arc_p = next((p for p in cand_arcs if p and os.path.isfile(p)), "")
+                    if arc_p:
+                        try:
+                            _safe_extract_custom_node_archive(arc_p, cn_local, node_name)
+                            continue
+                        except Exception as ex:
+                            print(f"[ComfyUI] ⚠️ 按清单解压归档失败 {os.path.basename(arc_p)}: {ex}")
+                    git_url = str(meta_d.get("git_url") or "").strip()
+                    commit = str(meta_d.get("commit") or "").strip()
+                    if git_url:
+                        c_res = subprocess.run(["git", "clone", "--depth", "1", git_url, dst_p], check=False)
+                        if c_res.returncode == 0 and os.path.isdir(os.path.join(dst_p, ".git")):
+                            if commit:
+                                rev = subprocess.run(
+                                    ["git", "-C", dst_p, "rev-parse", "HEAD"],
+                                    capture_output=True, text=True, check=False,
+                                )
+                                if rev.stdout.strip() != commit:
+                                    f_res = subprocess.run(
+                                        ["git", "-C", dst_p, "fetch", "--depth", "1", "origin", commit],
+                                        check=False,
+                                    )
+                                    if f_res.returncode == 0:
+                                        subprocess.run(["git", "-C", dst_p, "checkout", commit], check=False)
+                                    else:
+                                        subprocess.run(["git", "-C", dst_p, "fetch", "--unshallow"], check=False)
+                                        subprocess.run(["git", "-C", dst_p, "checkout", commit], check=False)
+                                if os.path.isfile(os.path.join(dst_p, ".gitmodules")):
+                                    subprocess.run(
+                                        ["git", "-C", dst_p, "submodule", "update", "--init", "--recursive", "--depth", "1"],
+                                        check=False,
+                                    )
+        except Exception:
+            pass
+
+
+def _prune_disabled_custom_nodes(comfy_root: str, persist_root: str) -> List[str]:
+    """根据 persist_root/disabled_custom_nodes/ 强制移除本地残留的已禁用自定义节点，防止旧快照复活。"""
+    if not comfy_root or not persist_root:
+        return []
+    disabled_dir = os.path.join(persist_root, "disabled_custom_nodes")
+    cn_local = os.path.join(comfy_root, "custom_nodes")
+    if not os.path.isdir(disabled_dir) or not os.path.isdir(cn_local):
+        return []
+
+    disabled_names = set()
     try:
+        entries = sorted(os.listdir(disabled_dir))
+    except OSError:
+        return []
+
+    for entry in entries:
+        if not entry or entry.startswith(".") or entry == "__pycache__":
+            continue
+        entry_path = os.path.join(disabled_dir, entry)
+        name = ""
+        if os.path.isdir(entry_path):
+            name = entry
+        elif os.path.isfile(entry_path) or os.path.islink(entry_path):
+            lower = entry.lower()
+            for ext in (".tar.zst", ".tzst", ".tar.gz", ".tgz", ".zip"):
+                if lower.endswith(ext) and len(entry) > len(ext):
+                    name = entry[:-len(ext)]
+                    break
+        if name and name not in (".", "..") and "/" not in name and "\\" not in name:
+            disabled_names.add(name)
+
+    removed: List[str] = []
+    for name in sorted(disabled_names):
+        target = os.path.join(cn_local, name)
+        if not os.path.lexists(target):
+            continue
+        try:
+            if os.path.islink(target) or os.path.isfile(target):
+                os.unlink(target)
+            elif os.path.isdir(target):
+                shutil.rmtree(target, ignore_errors=True)
+            if not os.path.lexists(target):
+                removed.append(name)
+                print(f"[ComfyUI] 🧹 已跳过并移除已禁用自定义节点 (disabled_custom_nodes): {name}")
+        except Exception as ex:
+            print(f"[ComfyUI] ⚠️ 移除已禁用节点 {name} 失败: {ex}")
+    return removed
+
+
+def _compute_wf_dir_sig(wf_dir: str) -> str:
+    if not os.path.isdir(wf_dir):
+        return ""
+    parts: List[str] = []
+    for root_d, dirnames, filenames in os.walk(wf_dir):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        rel_root = os.path.relpath(root_d, wf_dir)
+        for fn in sorted(filenames):
+            if fn.endswith((".tmp", ".part")):
+                continue
+            if not (fn.lower().endswith(".json") or fn == ".easycolab_wf_schema_v2"):
+                continue
+            fp = os.path.join(root_d, fn)
+            try:
+                st = os.stat(fp)
+            except OSError:
+                continue
+            rel_p = fn if rel_root == "." else os.path.join(rel_root, fn)
+            parts.append(f"{rel_p}:{st.st_size}:{st.st_mtime_ns}")
+    return "|".join(parts)
+
+
+def _is_fuse_drive_path(path: str) -> bool:
+    if not path:
+        return False
+    is_fuse_fn = globals().get("_is_rclone_fuse_mount")
+    is_fuse = bool(callable(is_fuse_fn) and is_fuse_fn())
+    iso_root = (os.environ.get("EASYCOLAB_FUSE_ISOLATION_ROOT") or "").strip()
+    if iso_root:
+        try:
+            abs_p = os.path.abspath(path)
+            abs_r = os.path.abspath(iso_root)
+            if os.path.commonpath([abs_p, abs_r]) == abs_r:
+                return True
+        except (OSError, ValueError):
+            pass
+    if not is_fuse:
+        return False
+    try:
+        abs_p = os.path.abspath(path)
+        return abs_p == "/content/drive" or abs_p.startswith("/content/drive/")
+    except OSError:
+        return False
+
+
+def _safe_fuse_file_sha256(path: str, timeout_s: float = 8.0) -> Optional[str]:
+    """Compute SHA-256 safely: isolate /content/drive FUSE reads in a bounded subprocess so D-state wedges never freeze app.py."""
+    if not path:
+        return None
+    if _is_fuse_drive_path(path):
+        code = (
+            "import hashlib, sys\n"
+            "h = hashlib.sha256()\n"
+            "with open(sys.argv[1], 'rb') as rf:\n"
+            "    while True:\n"
+            "        chunk = rf.read(1048576)\n"
+            "        if not chunk:\n"
+            "            break\n"
+            "        h.update(chunk)\n"
+            "print(h.hexdigest())\n"
+        )
+        try:
+            res = subprocess.run(
+                [sys.executable, "-c", code, path],
+                capture_output=True,
+                text=True,
+                timeout=max(1.0, float(timeout_s)),
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                return res.stdout.strip().splitlines()[-1]
+            return None
+        except subprocess.TimeoutExpired:
+            print(f"[DriveSync] ⚠️ FUSE 读取超时 ({timeout_s:.1f}s)，已隔离跳过以防止主进程卡死: {path}")
+            return None
+        except Exception:
+            return None
+    sha_fn = globals().get("_file_sha256")
+    if callable(sha_fn):
+        try:
+            return sha_fn(path)
+        except Exception:
+            return None
+    return None
+
+
+def _safe_fuse_copy2_replace(src_p: str, dst_p: str, timeout_s: float = 12.0) -> bool:
+    """Copy src_p -> dst_p atomically; isolate FUSE Drive I/O in a bounded subprocess to prevent D-state freeze."""
+    if _is_fuse_drive_path(src_p) or _is_fuse_drive_path(dst_p):
+        code = (
+            "import os, shutil, sys\n"
+            "src_p, dst_p = sys.argv[1], sys.argv[2]\n"
+            "os.makedirs(os.path.dirname(dst_p), exist_ok=True)\n"
+            "tmp_dst = dst_p + f'.{os.getpid()}.tmp'\n"
+            "shutil.copy2(src_p, tmp_dst)\n"
+            "os.replace(tmp_dst, dst_p)\n"
+        )
+        try:
+            res = subprocess.run(
+                [sys.executable, "-c", code, src_p, dst_p],
+                capture_output=True,
+                text=True,
+                timeout=max(1.0, float(timeout_s)),
+                check=False,
+            )
+            return res.returncode == 0
+        except subprocess.TimeoutExpired:
+            print(f"[DriveSync] ⚠️ FUSE 写入超时 ({timeout_s:.1f}s)，已终止隔离写入子进程: {dst_p}")
+            return False
+        except Exception:
+            return False
+    os.makedirs(os.path.dirname(dst_p), exist_ok=True)
+    tmp_dst = dst_p + ".tmp"
+    shutil.copy2(src_p, tmp_dst)
+    os.replace(tmp_dst, dst_p)
+    return True
+
+
+def _sync_fuse_split_state_to_drive(comfy_root: str, persist_root: str, deadline_ts: Optional[float] = None):
+    """FUSE 挂载读写分离回写：打包 workflows_bundle 并仅增量同步新增/改动工作流与生成成片，零元老写风暴。"""
+    local_state_root = _get_local_comfy_state_root(comfy_root)
+    local_user_dir = os.path.join(local_state_root, "user")
+    local_wf_dir = os.path.join(local_user_dir, "default", "workflows")
+    persist_wf_dir = os.path.join(persist_root, "user", "default", "workflows")
+
+    safe_sha_fn = globals().get("_safe_fuse_file_sha256")
+    safe_copy_fn = globals().get("_safe_fuse_copy2_replace")
+    is_fuse_p_fn = globals().get("_is_fuse_drive_path")
+
+    def _compute_sha(fp: str, t_s: float) -> Optional[str]:
+        if callable(safe_sha_fn):
+            return safe_sha_fn(fp, timeout_s=t_s)
+        sha_fn = globals().get("_file_sha256")
+        return sha_fn(fp) if callable(sha_fn) else None
+
+    def _copy_replace(sp: str, dp: str, t_s: float) -> bool:
+        if callable(safe_copy_fn):
+            return bool(safe_copy_fn(sp, dp, timeout_s=t_s))
+        os.makedirs(os.path.dirname(dp), exist_ok=True)
+        tmp_d = dp + ".tmp"
+        shutil.copy2(sp, tmp_d)
+        os.replace(tmp_d, dp)
+        return True
+
+    def _over_budget() -> bool:
+        return deadline_ts is not None and time.time() >= deadline_ts
+
+    def _rem_timeout(cap: float = 8.0) -> float:
+        if deadline_ts is None:
+            return cap
+        return max(1.0, min(cap, deadline_ts - time.time()))
+
+    if os.path.isdir(local_wf_dir):
+        wf_sig = _compute_wf_dir_sig(local_wf_dir)
+        cache_dir = os.path.join(persist_root, ".runtime_cache")
+        pref_fn = globals().get("_preferred_archive_ext")
+        ext = pref_fn() if callable(pref_fn) else ".tar.gz"
+        bundle_path = os.path.join(cache_dir, f"workflows_bundle{ext}")
+        has_json = False
+        for root_d, dirnames, filenames in os.walk(local_wf_dir):
+            if _over_budget():
+                print("[DriveSync] ⚠️ 已达切换同步耗时上限，跳过剩余增量工作流 FUSE 同步")
+                break
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            rel_root = os.path.relpath(root_d, local_wf_dir)
+            for fn in sorted(filenames):
+                if _over_budget():
+                    break
+                if fn.endswith((".tmp", ".part")):
+                    continue
+                if not (fn.lower().endswith(".json") or fn == ".easycolab_wf_schema_v2"):
+                    continue
+                if fn.lower().endswith(".json"):
+                    has_json = True
+                src_p = os.path.join(root_d, fn)
+                rel_p = fn if rel_root == "." else os.path.join(rel_root, fn)
+                dst_p = os.path.join(persist_wf_dir, rel_p)
+                try:
+                    src_st = os.stat(src_p)
+                except OSError:
+                    continue
+                need_copy = False
+                if not os.path.exists(dst_p):
+                    need_copy = True
+                else:
+                    try:
+                        dst_st = os.stat(dst_p)
+                        if dst_st.st_size != src_st.st_size:
+                            need_copy = True
+                        else:
+                            src_sha = _compute_sha(src_p, _rem_timeout(6.0))
+                            dst_sha = _compute_sha(dst_p, _rem_timeout(6.0))
+                            if src_sha is not None and dst_sha is not None:
+                                need_copy = (src_sha != dst_sha)
+                            elif dst_sha is None and callable(is_fuse_p_fn) and is_fuse_p_fn(dst_p):
+                                # FUSE read timed out/wedged on existing file: skip rewriting wedged inode
+                                need_copy = False
+                            elif int(src_st.st_mtime) > int(dst_st.st_mtime):
+                                need_copy = True
+                    except OSError:
+                        need_copy = True
+                if need_copy:
+                    try:
+                        _copy_replace(src_p, dst_p, _rem_timeout(10.0))
+                    except Exception:
+                        pass
+
+        if has_json and not _over_budget() and (not os.path.isfile(bundle_path) or _COMFY_WF_BUNDLE_SIG_CACHE.get("sig") != wf_sig):
+            packed_cnt = _pack_workflows_bundle(local_wf_dir, bundle_path)
+            if (packed_cnt or 0) > 0 and os.path.isfile(bundle_path):
+                _COMFY_WF_BUNDLE_SIG_CACHE["sig"] = wf_sig
+                if ext == ".tar.zst":
+                    stale_gz = os.path.join(cache_dir, "workflows_bundle.tar.gz")
+                    if os.path.isfile(stale_gz):
+                        try:
+                            os.remove(stale_gz)
+                        except OSError:
+                            pass
+
+    for rel_cfg in (
+        os.path.join("default", "comfy.settings.json"),
+        os.path.join("default", "easycolab_active_preset.json"),
+    ):
+        if _over_budget():
+            break
+        src_cfg = os.path.join(local_user_dir, rel_cfg)
+        dst_cfg = os.path.join(persist_root, "user", rel_cfg)
+        if not os.path.isfile(src_cfg):
+            continue
+        try:
+            src_st = os.stat(src_cfg)
+            need_cfg = not os.path.exists(dst_cfg)
+            if not need_cfg:
+                dst_st = os.stat(dst_cfg)
+                if dst_st.st_size != src_st.st_size:
+                    need_cfg = True
+                else:
+                    src_sha = _compute_sha(src_cfg, _rem_timeout(6.0))
+                    dst_sha = _compute_sha(dst_cfg, _rem_timeout(6.0))
+                    if src_sha is not None and dst_sha is not None:
+                        need_cfg = (src_sha != dst_sha)
+                    elif dst_sha is None and callable(is_fuse_p_fn) and is_fuse_p_fn(dst_cfg):
+                        need_cfg = False
+                    else:
+                        need_cfg = int(src_st.st_mtime) > int(dst_st.st_mtime)
+            if need_cfg:
+                _copy_replace(src_cfg, dst_cfg, _rem_timeout(10.0))
+        except Exception:
+            pass
+
+    if not _over_budget():
+        local_out_dir = os.path.join(local_state_root, "output")
+        persist_out_dir = os.path.join(persist_root, "output")
+        if deadline_ts is not None:
+            try:
+                _migrate_dir_outputs_no_overwrite(local_out_dir, persist_out_dir, deadline_ts=deadline_ts)
+            except TypeError:
+                _migrate_dir_outputs_no_overwrite(local_out_dir, persist_out_dir)
+        else:
+            _migrate_dir_outputs_no_overwrite(local_out_dir, persist_out_dir)
+
+    if not _over_budget():
+        local_in_dir = os.path.join(local_state_root, "input")
+        persist_in_dir = os.path.join(persist_root, "input")
+        if deadline_ts is not None:
+            try:
+                _sync_local_input_to_drive(local_in_dir, persist_in_dir, deadline_ts=deadline_ts)
+            except TypeError:
+                _sync_local_input_to_drive(local_in_dir, persist_in_dir)
+        else:
+            _sync_local_input_to_drive(local_in_dir, persist_in_dir)
+
+
+def _sync_local_input_to_drive(
+    local_input_dir: str,
+    persist_input_dir: str,
+    deadline_ts: Optional[float] = None,
+) -> int:
+    """将本地高速盘 input/ 中新上传的常规文件增量备份至 Drive input/，跳过软链与临时文件。"""
+    if not local_input_dir or not os.path.isdir(local_input_dir):
+        return 0
+    if deadline_ts is not None and time.time() >= deadline_ts:
+        return 0
+    os.makedirs(persist_input_dir, exist_ok=True)
+    safe_copy_fn = globals().get("_safe_fuse_copy2_replace")
+    copied = 0
+    for root_d, dirnames, filenames in os.walk(local_input_dir):
+        if deadline_ts is not None and time.time() >= deadline_ts:
+            break
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if not d.startswith(".") and not os.path.islink(os.path.join(root_d, d))
+        )
+        for fn in sorted(filenames):
+            if deadline_ts is not None and time.time() >= deadline_ts:
+                break
+            if fn.startswith(".") or fn.endswith((".tmp", ".part")):
+                continue
+            src_p = os.path.join(root_d, fn)
+            if os.path.islink(src_p) or not os.path.isfile(src_p):
+                continue
+            rel_p = os.path.relpath(src_p, local_input_dir)
+            dst_p = os.path.join(persist_input_dir, rel_p)
+            try:
+                src_sz = os.stat(src_p).st_size
+                if os.path.exists(dst_p) and os.stat(dst_p).st_size == src_sz:
+                    continue
+                eff_t = 10.0 if deadline_ts is None else max(1.0, min(10.0, deadline_ts - time.time()))
+                if callable(safe_copy_fn):
+                    did_ok = bool(safe_copy_fn(src_p, dst_p, timeout_s=eff_t))
+                else:
+                    os.makedirs(os.path.dirname(dst_p), exist_ok=True)
+                    tmp_dst = dst_p + ".tmp"
+                    shutil.copy2(src_p, tmp_dst)
+                    os.replace(tmp_dst, dst_p)
+                    did_ok = True
+                if did_ok:
+                    copied += 1
+            except Exception:
+                pass
+    return copied
+
+
+def sync_comfyui_to_drive_core(
+    quiet: bool = False,
+    flush_wait_s: Optional[float] = None,
+    profile: Optional[str] = None,
+    wait_if_busy_s: float = 0.0,
+    timeout_s: Optional[float] = None,
+) -> Tuple[bool, str]:
+    import inspect
+    get_prof = globals().get("_get_active_comfy_profile")
+    norm_fn = globals().get("_normalize_comfy_profile")
+    if profile is not None:
+        cur_prof = norm_fn(profile) if callable(norm_fn) else str(profile).strip().lower()
+    else:
+        cur_prof = get_prof() if callable(get_prof) else str(COMFYUI_STATE.get("active_profile") or "sdxl")
+    if cur_prof == "simpai":
+        simpai_sync = globals().get("_sync_simpai_state_to_drive")
+        if callable(simpai_sync):
+            sp_kwargs: Dict[str, Any] = {"stop_first": False, "quiet": quiet, "flush_wait_s": flush_wait_s}
+            try:
+                sp_params = inspect.signature(simpai_sync).parameters
+                if "wait_if_busy_s" in sp_params:
+                    sp_kwargs["wait_if_busy_s"] = wait_if_busy_s
+                if "timeout_s" in sp_params and timeout_s is not None:
+                    sp_kwargs["timeout_s"] = timeout_s
+            except (TypeError, ValueError):
+                pass
+            return simpai_sync(**sp_kwargs)
+
+    sync_lock = globals().get("_DRIVE_SYNC_LOCK")
+    done_ev = globals().get("_DRIVE_SYNC_DONE_EVENT")
+    acquired = False
+    wait_deadline = time.time() + max(0.0, float(wait_if_busy_s or 0.0))
+    while True:
+        if sync_lock is not None:
+            with sync_lock:
+                if not COMFYUI_STATE.get("is_syncing_drive"):
+                    COMFYUI_STATE["is_syncing_drive"] = True
+                    if done_ev is not None:
+                        done_ev.clear()
+                    acquired = True
+                    break
+        else:
+            if not COMFYUI_STATE.get("is_syncing_drive"):
+                COMFYUI_STATE["is_syncing_drive"] = True
+                acquired = True
+                break
+        if wait_if_busy_s <= 0 or time.time() >= wait_deadline:
+            return True, "正在后台同步 ComfyUI 数据到 Google Drive..."
+        if done_ev is not None:
+            done_ev.wait(timeout=max(0.05, min(0.5, wait_deadline - time.time())))
+        else:
+            time.sleep(0.1)
+
+    try:
+        resolve_safe = globals().get("_resolve_comfyui_paths_safe")
+        if callable(resolve_safe):
+            comfy_root, persist_root, mode, label, is_drive = resolve_safe(cur_prof)
+        else:
+            comfy_root, persist_root, mode, label, is_drive = _resolve_comfyui_persistence_paths()
+        if not os.path.isdir(comfy_root) and not os.path.isdir(persist_root):
+            return False, "ComfyUI 尚未初始化"
+
+        deadline_ts = (time.time() + max(1.0, float(timeout_s))) if timeout_s is not None else None
         os.makedirs(os.path.join(persist_root, "models"), exist_ok=True)
-        os.makedirs(os.path.join(persist_root, "custom_nodes"), exist_ok=True)
+        os.makedirs(os.path.join(persist_root, "custom_nodes_archives"), exist_ok=True)
         os.makedirs(os.path.join(persist_root, "user"), exist_ok=True)
         os.makedirs(os.path.join(persist_root, "output"), exist_ok=True)
         os.makedirs(os.path.join(persist_root, "input"), exist_ok=True)
@@ -6840,18 +10364,70 @@ def sync_comfyui_to_drive_core(quiet: bool = False) -> Tuple[bool, str]:
                     persist_sub = os.path.join(persist_root, "models", entry)
                     _safe_symlink_dir(persist_sub, local_sub)
 
-        # 2. 将本地高速 NVMe 上的 custom_nodes 增量镜像同步到持久化目录，并记录 Git 源清单
+        # 1b. 若 ComfyUI-Manager 等扩展将新下载的模型写入了高速缓存目录 (is_default: true)，安全补存至持久化目录
+        #     切换工作区期间跳过跨工作区回写，避免将旧工作区共享缓存误写入新工作区目录
+        still_same_profile = (not COMFYUI_STATE.get("is_switching")) and (
+            (not callable(get_prof)) or get_prof() == cur_prof
+        )
+        resolve_fast_fn = globals().get("_resolve_comfy_fast_model_cache_root")
+        load_managed_fn = globals().get("_load_managed_fast_cache_entries")
+        if still_same_profile and callable(resolve_fast_fn) and callable(load_managed_fn):
+            fast_root = resolve_fast_fn()
+            if fast_root and os.path.isdir(fast_root):
+                managed_rel_paths = load_managed_fn(fast_root)
+                for sub in sorted(os.listdir(fast_root)):
+                    if deadline_ts is not None and time.time() >= deadline_ts:
+                        break
+                    if sub.startswith("."):
+                        continue
+                    sub_dir = os.path.join(fast_root, sub)
+                    if not os.path.isdir(sub_dir) or os.path.islink(sub_dir):
+                        continue
+                    for walk_root, dirnames, filenames in os.walk(sub_dir):
+                        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+                        for fn in sorted(filenames):
+                            if deadline_ts is not None and time.time() >= deadline_ts:
+                                break
+                            if fn.startswith(".") or fn.endswith((".part", ".tmp", ".linktmp")):
+                                continue
+                            src_fp = os.path.join(walk_root, fn)
+                            if os.path.islink(src_fp) or not os.path.isfile(src_fp):
+                                continue
+                            rel_from_fast = os.path.relpath(src_fp, fast_root).replace("\\", "/")
+                            if rel_from_fast in managed_rel_paths:
+                                continue
+                            persist_dst = os.path.join(persist_root, "models", rel_from_fast)
+                            if os.path.exists(persist_dst):
+                                continue
+                            try:
+                                rem_t = 12.0 if deadline_ts is None else max(1.0, min(12.0, deadline_ts - time.time()))
+                                safe_cp = globals().get("_safe_fuse_copy2_replace")
+                                if callable(safe_cp):
+                                    did_cp = bool(safe_cp(src_fp, persist_dst, timeout_s=rem_t))
+                                else:
+                                    os.makedirs(os.path.dirname(persist_dst), exist_ok=True)
+                                    tmp_persist = persist_dst + ".tmp"
+                                    shutil.copy2(src_fp, tmp_persist)
+                                    os.replace(tmp_persist, persist_dst)
+                                    did_cp = True
+                                if did_cp:
+                                    print(f"[ComfyUI] 💾 已将新下载模型自动同步至持久化目录: {rel_from_fast}")
+                            except Exception as sync_ex:
+                                print(f"[ComfyUI] ⚠️ 同步高速目录新模型失败 {rel_from_fast}: {sync_ex}")
+
+        # 2. 生成 custom_nodes_manifest.json (git_url + commit) 并将无公开 git 或有本地修改的节点打包为 custom_nodes_archives/<name>.tar.gz；
+        #    仅非 rclone 模式且未采用纯归档包持久化时保留逐目录镜像，避免向云盘 DriveFS 推送数千零散小文件导致卡顿或 403 限流
         cn_local = os.path.join(comfy_root, "custom_nodes")
         cn_persist = os.path.join(persist_root, "custom_nodes")
-        manifest: Dict[str, Any] = {}
-        manifest_path = os.path.join(persist_root, "custom_nodes_manifest.json")
-        if os.path.exists(manifest_path):
-            try:
-                manifest = json.load(open(manifest_path, "r", encoding="utf-8"))
-            except Exception:
-                manifest = {}
+        if deadline_ts is None or time.time() < deadline_ts:
+            _sync_custom_nodes_manifest_and_archives(cn_local, persist_root)
 
-        if os.path.isdir(cn_local):
+        has_archives_only = (
+            os.path.isdir(os.path.join(persist_root, "custom_nodes_archives"))
+            and not os.path.isdir(cn_persist)
+        )
+        if mode != "rclone_drive_sync" and not _is_rclone_fuse_mount() and not has_archives_only and os.path.isdir(cn_local):
+            os.makedirs(cn_persist, exist_ok=True)
             for entry in sorted(os.listdir(cn_local)):
                 if entry.startswith(".") or entry == "__pycache__":
                     continue
@@ -6862,6 +10438,7 @@ def sync_comfyui_to_drive_core(quiet: bool = False) -> Tuple[bool, str]:
                 if shutil.which("rsync"):
                     subprocess.run(
                         ["rsync", "-a", "--delete", "--exclude=__pycache__", f"{src_node}/", f"{dst_node}/"],
+                        timeout=30,
                         check=False,
                     )
                 else:
@@ -6871,37 +10448,34 @@ def sync_comfyui_to_drive_core(quiet: bool = False) -> Tuple[bool, str]:
                         dirs_exist_ok=True,
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
                     )
-                git_cfg = os.path.join(src_node, ".git", "config")
-                if os.path.exists(git_cfg):
-                    try:
-                        cfg_txt = open(git_cfg, "r", encoding="utf-8", errors="ignore").read()
-                        m_url = re.search(r"url\s*=\s*(\S+)", cfg_txt)
-                        if m_url:
-                            manifest[entry] = {"git_url": m_url.group(1).strip()}
-                    except Exception:
-                        pass
 
-            with open(manifest_path, "w", encoding="utf-8") as mf:
-                json.dump(manifest, mf, ensure_ascii=False, indent=2)
-
-        # 3. 若处于 rclone 云盘镜像模式，通过 Google Cloud 内网 8 并发同步至 Google Drive
-        if mode == "rclone_drive_sync" and _has_rclone_drive_remote():
+        # 3. 若处于 rclone FUSE 读写分离模式，仅回写工作流快照/增量 JSON 与新增媒体输出；
+        #    若处于 rclone copy 镜像模式，按限流保护参数同步至 Google Drive（排除 custom_nodes/**）
+        if _is_rclone_fuse_mount():
+            _sync_fuse_split_state_to_drive(comfy_root, persist_root, deadline_ts=deadline_ts)
+            flush_fn = globals().get("_flush_rclone_vfs_writeback")
+            if callable(flush_fn):
+                effective_wait = (0.0 if quiet else 15.0) if flush_wait_s is None else max(0.0, float(flush_wait_s))
+                if deadline_ts is not None:
+                    effective_wait = min(effective_wait, max(0.0, deadline_ts - time.time()))
+                flush_fn(wait_s=effective_wait)
+        elif mode == "rclone_drive_sync" and _has_rclone_drive_remote():
             if not quiet:
-                print("[ComfyUI 云盘同步] 正在通过高速通道将自定义节点、模型与工作流同步至 Google Drive...")
-            subprocess.run(
-                [
-                    "rclone", "copy",
-                    persist_root,
-                    "easycolab_gdrive:EasyColab_Drive/EasyColab_ComfyUI",
-                    "--transfers", "8",
-                    "--checkers", "16",
-                    "--drive-chunk-size", "64M",
-                    "--exclude", "**/__pycache__/**",
-                    "--exclude", "**/*.part",
-                    "--exclude", "**/*.tmp",
-                ],
-                check=False,
-            )
+                print("[ComfyUI 云盘同步] 正在同步自定义节点清单/归档包、模型与工作流至 Google Drive...")
+            remote_persist = _drive_remote_target_for_path(persist_root) or "easycolab_gdrive:EasyColab_Drive/EasyColab_ComfyUI"
+            rclone_timeout = 120 if deadline_ts is None else max(5, int(deadline_ts - time.time()))
+            try:
+                subprocess.run(
+                    _rclone_comfy_copy_cmd(
+                        persist_root,
+                        remote_persist,
+                        ["**/__pycache__/**", "**/*.part", "**/*.tmp"],
+                    ),
+                    timeout=rclone_timeout,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                print(f"[ComfyUI] ⚠️ rclone 同步超时 ({rclone_timeout}s)，已中断以防阻塞工作区切换")
 
         COMFYUI_STATE["last_sync_ts"] = time.time()
         _COMFY_STATUS_CACHE["ts"] = 0.0
@@ -6917,29 +10491,175 @@ def sync_comfyui_to_drive_core(quiet: bool = False) -> Tuple[bool, str]:
             print(f"[ComfyUI] {err}")
         return False, err
     finally:
-        COMFYUI_STATE["is_syncing_drive"] = False
+        if acquired:
+            if sync_lock is not None:
+                with sync_lock:
+                    COMFYUI_STATE["is_syncing_drive"] = False
+                    if done_ev is not None:
+                        done_ev.set()
+            else:
+                COMFYUI_STATE["is_syncing_drive"] = False
+                if done_ev is not None:
+                    done_ev.set()
 
 
 def _comfyui_periodic_drive_sync_loop():
     while True:
         time.sleep(60.0)
-        if COMFYUI_STATE.get("is_running") and not COMFYUI_STATE.get("is_starting"):
+        if os.environ.get("EASYCOLAB_DISABLE_BG_DRIVE_SYNC") == "1":
+            continue
+        if (
+            COMFYUI_STATE.get("is_running")
+            and not COMFYUI_STATE.get("is_starting")
+            and not COMFYUI_STATE.get("is_switching")
+        ):
             if COMFYUI_STATE.get("queue_running", 0) == 0:
-                sync_comfyui_to_drive_core(quiet=True)
+                get_prof = globals().get("_get_active_comfy_profile")
+                cur_p = get_prof() if callable(get_prof) else str(COMFYUI_STATE.get("active_profile") or "sdxl")
+                sync_comfyui_to_drive_core(quiet=True, profile=cur_p, timeout_s=45.0)
+
+
+def _ensure_comfyui_extra_model_paths(comfy_root: str, persist_root: str = "", profile: str = ""):
+    """确保 ComfyUI extra_model_paths.yaml 将 checkpoints 映射至 diffusion_models 与 unet，并持久化 wd14_tagger（不覆写用户已有配置）；allinone 时额外挂载三个同级工作区共享模型目录。"""
+    cfg_path = os.path.join(comfy_root, "extra_model_paths.yaml")
+    if os.path.exists(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8", errors="ignore") as rf:
+                txt = rf.read()
+        except Exception:
+            return
+        if not re.search(r"(?m)^\s*wd14_tagger\s*:", txt) and re.search(r"(?m)^comfyui\s*:\s*$", txt):
+            lines = txt.splitlines(keepends=True)
+            out_lines: List[str] = []
+            inserted = False
+            in_comfy_sec = False
+            for ln in lines:
+                stripped = ln.strip()
+                if not in_comfy_sec:
+                    if re.match(r"^comfyui\s*:\s*$", stripped):
+                        in_comfy_sec = True
+                    out_lines.append(ln)
+                else:
+                    if stripped and not stripped.startswith("#") and not ln[:1].isspace():
+                        if not inserted:
+                            out_lines.append("  wd14_tagger: models/wd14_tagger/\n")
+                            inserted = True
+                        in_comfy_sec = False
+                    out_lines.append(ln)
+            if in_comfy_sec and not inserted:
+                if out_lines and not out_lines[-1].endswith("\n"):
+                    out_lines[-1] = out_lines[-1] + "\n"
+                out_lines.append("  wd14_tagger: models/wd14_tagger/\n")
+                inserted = True
+            if inserted:
+                with open(cfg_path, "w", encoding="utf-8") as ef:
+                    ef.writelines(out_lines)
+    else:
+        os.makedirs(comfy_root, exist_ok=True)
+        with open(cfg_path, "w", encoding="utf-8") as ef:
+            ef.write(
+                "comfyui:\n"
+                "  base_path: .\n"
+                "  diffusion_models: models/checkpoints/\n"
+                "  unet: models/checkpoints/\n"
+                "  wd14_tagger: models/wd14_tagger/\n"
+            )
+
+    norm_fn = globals().get("_normalize_comfy_profile")
+    prof_norm = norm_fn(profile) if (profile and callable(norm_fn)) else str(profile or "").strip().lower()
+    is_allinone = (
+        prof_norm in ("allinone", "all_in_one", "all-in-one", "merged", "unified", "all")
+        or os.path.basename(os.path.abspath(comfy_root)) == "ComfyUI_allinone"
+        or (bool(persist_root) and os.path.basename(os.path.abspath(persist_root)) in ("EasyColab_AllInOne", "EasyColab_AllInOne_Data"))
+    )
+    if not (is_allinone and persist_root):
+        return
+
+    shared_fn = globals().get("_allinone_shared_model_roots")
+    shared_roots = shared_fn(persist_root) if callable(shared_fn) else []
+    try:
+        with open(cfg_path, "r", encoding="utf-8", errors="ignore") as rf:
+            orig_txt = rf.read()
+    except Exception:
+        return
+
+    shared_sec_names = {"easycolab_shared_qwen21", "easycolab_shared_sdxl", "easycolab_shared_h3"}
+    sec_re = re.compile(r"^([A-Za-z0-9_.-]+)\s*:\s*(?:#.*)?$")
+    kept_lines: List[str] = []
+    skip_current = False
+    for ln in orig_txt.splitlines(keepends=True):
+        stripped = ln.strip()
+        if stripped and not stripped.startswith("#") and not ln[:1].isspace():
+            m_sec = sec_re.match(stripped)
+            sec_name = m_sec.group(1) if m_sec else ""
+            skip_current = sec_name in shared_sec_names
+        if not skip_current:
+            kept_lines.append(ln)
+
+    shared_sections: List[str] = []
+    for tag, sib_models_dir in shared_roots:
+        shared_sections.append(
+            f"easycolab_shared_{tag}:\n"
+            f"  base_path: {sib_models_dir}\n"
+            "  is_default: false\n"
+            "  checkpoints: checkpoints/\n"
+            "  diffusion_models: |\n"
+            "    diffusion_models/\n"
+            "    checkpoints/\n"
+            "  unet: |\n"
+            "    unet/\n"
+            "    diffusion_models/\n"
+            "    checkpoints/\n"
+            "  text_encoders: |\n"
+            "    text_encoders/\n"
+            "    clip/\n"
+            "  clip: |\n"
+            "    clip/\n"
+            "    text_encoders/\n"
+            "  vae: vae/\n"
+            "  loras: loras/\n"
+            "  clip_vision: clip_vision/\n"
+            "  controlnet: controlnet/\n"
+            "  upscale_models: upscale_models/\n"
+            "  latent_upscale_models: latent_upscale_models/\n"
+            "  audio_encoders: audio_encoders/\n"
+            "  embeddings: embeddings/\n"
+            "  style_models: style_models/\n"
+            "  gguf: gguf/\n"
+        )
+
+    kept_text = "".join(kept_lines).rstrip()
+    if shared_sections:
+        parts = [kept_text] if kept_text else []
+        parts.extend(sec.rstrip() for sec in shared_sections)
+        new_txt = "\n\n".join(parts) + "\n"
+    else:
+        new_txt = (kept_text + "\n") if kept_text else ""
+
+    if new_txt != orig_txt:
+        tmp_cfg = cfg_path + ".tmp"
+        with open(tmp_cfg, "w", encoding="utf-8") as ef:
+            ef.write(new_txt)
+        os.replace(tmp_cfg, cfg_path)
 
 
 def _ensure_comfyui_manager_tunnel_config(comfy_root: str, persist_root: str):
     """允许通过 trycloudflare 公网隧道在 ComfyUI-Manager 内直接安装 Git 节点与模型，不受默认 normal 安全锁拦截"""
+    if _is_rclone_fuse_mount() and os.path.isdir(os.path.join(comfy_root, "user")):
+        user_mgr_cfg = os.path.join(comfy_root, "user", "__manager", "config.ini")
+    else:
+        user_mgr_cfg = os.path.join(persist_root, "user", "__manager", "config.ini")
+
     cfg_targets = [
-        os.path.join(persist_root, "user", "default", "ComfyUI-Manager", "config.ini"),
-        os.path.join(persist_root, "user", "__manager", "config.ini"),
+        user_mgr_cfg,
         os.path.join(comfy_root, "custom_nodes", "ComfyUI-Manager", "config.ini"),
     ]
     for cfg_p in cfg_targets:
         try:
             os.makedirs(os.path.dirname(cfg_p), exist_ok=True)
             if os.path.exists(cfg_p):
-                txt = open(cfg_p, "r", encoding="utf-8", errors="ignore").read()
+                with open(cfg_p, "r", encoding="utf-8", errors="ignore") as rf:
+                    txt = rf.read()
                 if "security_level" in txt:
                     new_txt = re.sub(r"security_level\s*=\s*\S+", "security_level = weak", txt)
                     if new_txt != txt:
@@ -6951,312 +10671,1500 @@ def _ensure_comfyui_manager_tunnel_config(comfy_root: str, persist_root: str):
         except Exception:
             pass
 
+    if os.path.isfile(user_mgr_cfg):
+        local_legacy_cfg = os.path.join(comfy_root, "user", "default", "ComfyUI-Manager", "config.ini")
+        if os.path.isfile(local_legacy_cfg):
+            try:
+                persist_real = os.path.realpath(persist_root)
+                legacy_real = os.path.realpath(local_legacy_cfg)
+                is_local_only = not (
+                    legacy_real == persist_real or legacy_real.startswith(persist_real + os.sep)
+                )
+                if is_local_only:
+                    os.remove(local_legacy_cfg)
+                    legacy_dir = os.path.dirname(local_legacy_cfg)
+                    if os.path.isdir(legacy_dir) and not os.listdir(legacy_dir):
+                        os.rmdir(legacy_dir)
+            except Exception:
+                pass
 
-def _install_persisted_custom_node_requirements(comfy_root: str):
-    """扫描已从 Google Drive 恢复的所有自定义节点 requirements.txt，过滤掉 torch/xformers 后批量补齐依赖"""
+
+def _patch_comfyui_custom_nodes_runtime_compat(comfy_root: str):
+    """幂等修补已知自定义节点在 ComfyUI 运行时/软链下的兼容缺陷（AST 校验保护，不覆写用户额外修改）。"""
+    import ast
+
+    cn_root = os.path.join(comfy_root, "custom_nodes")
+    if not os.path.isdir(cn_root):
+        return
+
+    # 1. ComfyUI-WD14-Tagger/pysssss.py: wait_for_async 在 ComfyUI 已运行事件循环内直接 asyncio.run() 会抛 RuntimeError
+    pysssss_p = os.path.join(cn_root, "ComfyUI-WD14-Tagger", "pysssss.py")
+    if os.path.isfile(pysssss_p):
+        try:
+            with open(pysssss_p, "r", encoding="utf-8", errors="ignore") as rf:
+                raw_py = rf.read()
+            if "# easycolab: thread-safe wait_for_async" not in raw_py and "get_running_loop" not in raw_py:
+                tree = ast.parse(raw_py, filename=pysssss_p)
+                target_fn = next(
+                    (
+                        n for n in tree.body
+                        if isinstance(n, ast.FunctionDef) and n.name == "wait_for_async"
+                    ),
+                    None,
+                )
+                if target_fn is not None and getattr(target_fn, "end_lineno", None):
+                    fn_src = ast.get_source_segment(raw_py, target_fn) or ""
+                    if "asyncio.run" in fn_src:
+                        eol = "\r\n" if "\r\n" in raw_py else "\n"
+                        lines = raw_py.splitlines(keepends=True)
+                        indent = " " * int(getattr(target_fn, "col_offset", 0))
+                        inner = indent + "    "
+                        patched_block = eol.join([
+                            f"{indent}def wait_for_async(async_fn, loop=None):",
+                            f"{inner}# easycolab: thread-safe wait_for_async",
+                            f"{inner}try:",
+                            f"{inner}    asyncio.get_running_loop()",
+                            f"{inner}except RuntimeError:",
+                            f"{inner}    return asyncio.run(async_fn())",
+                            f"{inner}import threading",
+                            f"{inner}res = []",
+                            f"{inner}err = []",
+                            f"{inner}def _runner():",
+                            f"{inner}    try:",
+                            f"{inner}        res.append(asyncio.run(async_fn()))",
+                            f"{inner}    except BaseException as exc:",
+                            f"{inner}        err.append(exc)",
+                            f"{inner}t = threading.Thread(target=_runner, daemon=True)",
+                            f"{inner}t.start()",
+                            f"{inner}t.join()",
+                            f"{inner}if err:",
+                            f"{inner}    raise err[0]",
+                            f"{inner}return res[0]",
+                        ]) + eol
+                        new_py = "".join(lines[:target_fn.lineno - 1]) + patched_block + "".join(lines[target_fn.end_lineno:])
+                        ast.parse(new_py, filename=pysssss_p)
+                        tmp_p = pysssss_p + ".tmp"
+                        with open(tmp_p, "w", encoding="utf-8", newline="") as wf:
+                            wf.write(new_py)
+                        os.replace(tmp_p, pysssss_p)
+        except Exception as ex:
+            print(f"[ComfyUI] ⚠️ 修补 ComfyUI-WD14-Tagger/pysssss.py 失败（已跳过）: {ex}")
+
+    # 2. ComfyUI-Gallery/server.py: /Gallery/move 放行 Drive 软链 + /Gallery/images 异步等待防主循环卡死
+    gallery_srv_p = os.path.join(cn_root, "ComfyUI-Gallery", "server.py")
+    if os.path.isfile(gallery_srv_p):
+        try:
+            with open(gallery_srv_p, "r", encoding="utf-8", errors="ignore", newline="") as rf:
+                raw_srv = rf.read()
+            norm_srv = raw_srv.replace("\r\n", "\n")
+            eol = "\r\n" if "\r\n" in raw_srv else "\n"
+            srv_changed = False
+            if "# easycolab: allow symlinked static_dir" not in norm_srv and "real_comfy_path" in norm_srv:
+                pat_move = re.compile(
+                    r"(?m)^([ \t]*)if\s+not\s+os\.path\.commonpath\(\[real_source_path,\s*real_static_dir\]\)\s*==\s*real_static_dir\s+or\s*\\\n"
+                    r"[ \t]*not\s+os\.path\.commonpath\(\[real_target_path,\s*real_static_dir\]\)\s*==\s*real_static_dir\s+or\s*\\\n"
+                    r"[ \t]*not\s+os\.path\.commonpath\(\[real_source_path,\s*real_comfy_path\]\)\s*==\s*real_comfy_path\s+or\s*\\\n"
+                    r"[ \t]*not\s+os\.path\.commonpath\(\[real_target_path,\s*real_comfy_path\]\)\s*==\s*real_comfy_path\s*:"
+                )
+                norm_srv, cnt = pat_move.subn(
+                    r"\1if not os.path.commonpath([real_source_path, real_static_dir]) == real_static_dir or \\\n"
+                    r"\1    not os.path.commonpath([real_target_path, real_static_dir]) == real_static_dir:  # easycolab: allow symlinked static_dir",
+                    norm_srv,
+                    count=1,
+                )
+                if cnt > 0:
+                    srv_changed = True
+            if "# easycolab: non-blocking gallery images scan" not in norm_srv:
+                pat_qget = re.compile(r"(?m)^([ \t]*)result\s*=\s*result_queue\.get\(\s*\)(?:[ \t]*#.*)?$")
+                norm_srv, cnt_qget = pat_qget.subn(
+                    r"\1result = await asyncio.get_running_loop().run_in_executor(None, result_queue.get)  # easycolab: non-blocking gallery images scan",
+                    norm_srv,
+                    count=1,
+                )
+                if cnt_qget > 0:
+                    srv_changed = True
+            if srv_changed:
+                ast.parse(norm_srv, filename=gallery_srv_p)
+                final_srv = norm_srv.replace("\n", eol) if eol != "\n" else norm_srv
+                tmp_p = gallery_srv_p + ".tmp"
+                with open(tmp_p, "w", encoding="utf-8", newline="") as wf:
+                    wf.write(final_srv)
+                os.replace(tmp_p, gallery_srv_p)
+        except Exception as ex:
+            print(f"[ComfyUI] ⚠️ 修补 ComfyUI-Gallery/server.py 失败（已跳过）: {ex}")
+
+    # 2b. ComfyUI-Gallery/folder_scanner.py: 关闭 PIL 文件句柄泄漏、缓存图像元数据并单飞合并并发 FUSE 扫描
+    gallery_scan_p = os.path.join(cn_root, "ComfyUI-Gallery", "folder_scanner.py")
+    if os.path.isfile(gallery_scan_p):
+        try:
+            with open(gallery_scan_p, "r", encoding="utf-8", errors="ignore", newline="") as rf:
+                raw_scn = rf.read()
+            if "# easycolab: gallery metadata cache and singleflight" not in raw_scn:
+                norm_scn = raw_scn.replace("\r\n", "\n")
+                eol = "\r\n" if "\r\n" in raw_scn else "\n"
+                m_scan = re.search(r"(?m)^def _scan_for_images\s*\(", norm_scn)
+                if m_scan:
+                    head_scn = norm_scn[:m_scan.start()]
+                    tail_scn = norm_scn[m_scan.start():].replace(
+                        "def _scan_for_images(", "def _easycolab_orig_scan_for_images(", 1
+                    )
+                    if tail_scn and not tail_scn.endswith("\n"):
+                        tail_scn += "\n"
+                    meta_wrap_block = (
+                        "\n# easycolab: gallery metadata cache and singleflight\n"
+                        "import copy as _ec_gal_copy\n"
+                        "import threading as _ec_gal_threading\n"
+                        "import time as _ec_gal_time\n"
+                        "from collections import OrderedDict as _ec_gal_OrderedDict\n"
+                        "\n"
+                        "_easycolab_gal_meta_lock = _ec_gal_threading.Lock()\n"
+                        "_easycolab_gal_meta_cache = _ec_gal_OrderedDict()\n"
+                        "_EASYCOLAB_GAL_META_MAX = 4096\n"
+                        "_easycolab_gal_scan_lock = _ec_gal_threading.Lock()\n"
+                        "_easycolab_gal_scan_cache = _ec_gal_OrderedDict()\n"
+                        "_EASYCOLAB_GAL_SCAN_TTL = 5.0\n"
+                        "_EASYCOLAB_GAL_SCAN_MAX = 64\n"
+                        "_easycolab_orig_buildMetadata = buildMetadata\n"
+                        "\n"
+                        "\n"
+                        "def buildMetadata(image_path):\n"
+                        "    try:\n"
+                        "        st = os.stat(image_path)\n"
+                        "        cache_key = (image_path, int(st.st_size), int(getattr(st, 'st_mtime_ns', int(st.st_mtime))))\n"
+                        "    except OSError:\n"
+                        "        cache_key = None\n"
+                        "    if cache_key is not None:\n"
+                        "        with _easycolab_gal_meta_lock:\n"
+                        "            hit = _easycolab_gal_meta_cache.get(cache_key)\n"
+                        "            if hit is not None:\n"
+                        "                _easycolab_gal_meta_cache.move_to_end(cache_key)\n"
+                        "                p_cached, m_cached = hit\n"
+                        "                return None, _ec_gal_copy.deepcopy(p_cached), _ec_gal_copy.deepcopy(m_cached)\n"
+                        "    img_obj, prompt_obj, meta_obj = _easycolab_orig_buildMetadata(image_path)\n"
+                        "    try:\n"
+                        "        prompt_out = _ec_gal_copy.deepcopy(prompt_obj) if isinstance(prompt_obj, dict) else {}\n"
+                        "        meta_out = _ec_gal_copy.deepcopy(meta_obj) if isinstance(meta_obj, dict) else {}\n"
+                        "    finally:\n"
+                        "        close_fn = getattr(img_obj, 'close', None)\n"
+                        "        if callable(close_fn):\n"
+                        "            try:\n"
+                        "                close_fn()\n"
+                        "            except Exception:\n"
+                        "                pass\n"
+                        "    if cache_key is not None:\n"
+                        "        with _easycolab_gal_meta_lock:\n"
+                        "            _easycolab_gal_meta_cache[cache_key] = (\n"
+                        "                _ec_gal_copy.deepcopy(prompt_out),\n"
+                        "                _ec_gal_copy.deepcopy(meta_out),\n"
+                        "            )\n"
+                        "            _easycolab_gal_meta_cache.move_to_end(cache_key)\n"
+                        "            while len(_easycolab_gal_meta_cache) > _EASYCOLAB_GAL_META_MAX:\n"
+                        "                _easycolab_gal_meta_cache.popitem(last=False)\n"
+                        "    return img_obj, prompt_out, meta_out\n"
+                        "\n\n"
+                    )
+                    scan_wrap_block = (
+                        "\ndef _scan_for_images(full_base_path, base_path, include_subfolders, allowed_extensions=None):\n"
+                        "    try:\n"
+                        "        real_base = os.path.realpath(full_base_path)\n"
+                        "    except OSError:\n"
+                        "        real_base = str(full_base_path or '')\n"
+                        "    scan_key = (\n"
+                        "        real_base,\n"
+                        "        base_path,\n"
+                        "        bool(include_subfolders),\n"
+                        "        tuple(allowed_extensions or ()),\n"
+                        "    )\n"
+                        "    with _easycolab_gal_scan_lock:\n"
+                        "        now = _ec_gal_time.monotonic()\n"
+                        "        cached = _easycolab_gal_scan_cache.get(scan_key)\n"
+                        "        if cached is not None:\n"
+                        "            c_ts, c_folders, c_changed = cached\n"
+                        "            if (now - c_ts) < _EASYCOLAB_GAL_SCAN_TTL:\n"
+                        "                _easycolab_gal_scan_cache.move_to_end(scan_key)\n"
+                        "                return _ec_gal_copy.deepcopy(c_folders), c_changed\n"
+                        "        folders_data, changed = _easycolab_orig_scan_for_images(\n"
+                        "            full_base_path, base_path, include_subfolders, allowed_extensions\n"
+                        "        )\n"
+                        "        _easycolab_gal_scan_cache[scan_key] = (\n"
+                        "            _ec_gal_time.monotonic(),\n"
+                        "            _ec_gal_copy.deepcopy(folders_data),\n"
+                        "            changed,\n"
+                        "        )\n"
+                        "        _easycolab_gal_scan_cache.move_to_end(scan_key)\n"
+                        "        while len(_easycolab_gal_scan_cache) > _EASYCOLAB_GAL_SCAN_MAX:\n"
+                        "            _easycolab_gal_scan_cache.popitem(last=False)\n"
+                        "        return folders_data, changed\n"
+                    )
+                    new_scn = head_scn + meta_wrap_block + tail_scn + scan_wrap_block
+                    ast.parse(new_scn, filename=gallery_scan_p)
+                    final_scn = new_scn.replace("\n", eol) if eol != "\n" else new_scn
+                    tmp_p = gallery_scan_p + ".tmp"
+                    with open(tmp_p, "w", encoding="utf-8", newline="") as wf:
+                        wf.write(final_scn)
+                    os.replace(tmp_p, gallery_scan_p)
+        except Exception as ex:
+            print(f"[ComfyUI] ⚠️ 修补 ComfyUI-Gallery/folder_scanner.py 失败（已跳过）: {ex}")
+
+    # 3. ComfyUI-Gallery/folder_monitor.py: 修复 use_polling_observer True/False 反转、监控 realpath、节流 PollingObserver 轮询与停止竞态保护
+    gallery_mon_p = os.path.join(cn_root, "ComfyUI-Gallery", "folder_monitor.py")
+    if os.path.isfile(gallery_mon_p):
+        try:
+            with open(gallery_mon_p, "r", encoding="utf-8", errors="ignore", newline="") as rf:
+                raw_mon = rf.read()
+            norm_mon = raw_mon.replace("\r\n", "\n")
+            eol = "\r\n" if "\r\n" in raw_mon else "\n"
+            mon_changed = False
+            if "# easycolab: fix inverted PollingObserver" not in norm_mon:
+                pat_obs = re.compile(
+                    r"(?m)^([ \t]*)if\s+use_polling_observer\s*:\s*\n"
+                    r"([ \t]*)self\.observer\s*=\s*Observer\(\)\s*\n"
+                    r"\1else\s*:\s*\n"
+                    r"\2self\.observer\s*=\s*PollingObserver\(\)"
+                )
+                norm_mon, cnt = pat_obs.subn(
+                    r"\1if use_polling_observer:  # easycolab: fix inverted PollingObserver\n"
+                    r"\2self.observer = PollingObserver()\n"
+                    r"\1else:\n"
+                    r"\2self.observer = Observer()",
+                    norm_mon,
+                    count=1,
+                )
+                if cnt > 0:
+                    mon_changed = True
+            if "# easycolab: watch realpath" not in norm_mon:
+                pat_watch = re.compile(
+                    r"(?m)^([ \t]*)self\.observer\.schedule\(self\.event_handler,\s*self\.base_path,\s*recursive=True\)"
+                )
+                norm_mon, cnt_watch = pat_watch.subn(
+                    r"\1self.observer.schedule(self.event_handler, os.path.realpath(self.base_path), recursive=True)  # easycolab: watch realpath",
+                    norm_mon,
+                    count=1,
+                )
+                if cnt_watch > 0:
+                    mon_changed = True
+            if "# easycolab: throttle polling observer and stop guard" not in norm_mon:
+                pat_poll_ctor = re.compile(
+                    r"(?m)^([ \t]*)self\.observer\s*=\s*PollingObserver\(\s*\)[ \t]*$"
+                )
+
+                def _replace_poll_ctor(m: "re.Match[str]") -> str:
+                    ind = m.group(1)
+                    return (
+                        f"{ind}try:  # easycolab: throttle polling observer and stop guard\n"
+                        f"{ind}    self.observer = PollingObserver(timeout=max(5.0, float(getattr(self, 'interval', 1.0) or 1.0)))\n"
+                        f"{ind}except TypeError:\n"
+                        f"{ind}    self.observer = PollingObserver()"
+                    )
+
+                norm_mon, cnt_poll = pat_poll_ctor.subn(_replace_poll_ctor, norm_mon, count=1)
+                if cnt_poll > 0:
+                    mon_changed = True
+                if "def _start_observer_thread(" in norm_mon:
+                    pat_stop_guard = re.compile(
+                        r"(?m)^([ \t]*)(self\.observer\.schedule\()"
+                    )
+                    norm_mon, cnt_guard = pat_stop_guard.subn(
+                        r"\1if self.thread is None:  # easycolab: throttle polling observer and stop guard\n"
+                        r"\1    return\n"
+                        r"\1\2",
+                        norm_mon,
+                        count=1,
+                    )
+                    if cnt_guard > 0:
+                        mon_changed = True
+            if mon_changed:
+                ast.parse(norm_mon, filename=gallery_mon_p)
+                final_mon = norm_mon.replace("\n", eol) if eol != "\n" else norm_mon
+                tmp_p = gallery_mon_p + ".tmp"
+                with open(tmp_p, "w", encoding="utf-8", newline="") as wf:
+                    wf.write(final_mon)
+                os.replace(tmp_p, gallery_mon_p)
+        except Exception as ex:
+            print(f"[ComfyUI] ⚠️ 修补 ComfyUI-Gallery/folder_monitor.py 失败（已跳过）: {ex}")
+
+    # 4. AIGODLIKE-COMFYUI-TRANSLATION/main.js: 保留 Label (rgthree) 及工作流自定义节点标题与自定义插槽标签
+    _agl_seen_paths = set()
+    for _agl_dir_name in ("AIGODLIKE-COMFYUI-TRANSLATION", "AIGODLIKE-COMFYUI-Translation"):
+        agl_main_p = os.path.join(cn_root, _agl_dir_name, "main.js")
+        if not os.path.isfile(agl_main_p):
+            continue
+        _agl_real_p = os.path.realpath(agl_main_p)
+        if _agl_real_p in _agl_seen_paths:
+            continue
+        _agl_seen_paths.add(_agl_real_p)
+        try:
+            with open(agl_main_p, "r", encoding="utf-8", errors="ignore", newline="") as rf:
+                raw_js = rf.read()
+            if "// easycolab: preserve Label (rgthree) and custom workflow node titles" in raw_js:
+                continue
+            eol = "\r\n" if "\r\n" in raw_js else "\n"
+            norm_js = raw_js.replace("\r\n", "\n")
+
+            pat_node_type = re.compile(
+                r"(?m)^([ \t]*)let\s+class_type\s*=\s*nodeType\.comfyClass\s*\?\s*nodeType\.comfyClass\s*:\s*nodeType\.type;\s*\n"
+                r"[ \t]*if\s*\(\s*nodesT\.hasOwnProperty\(\s*class_type\s*\)\s*\)\s*\{\s*\n"
+                r"[ \t]*nodeType\.title\s*=\s*nodesT\[class_type\]\[[\"']title[\"']\]\s*\|\|\s*nodeType\.title;\s*\n"
+                r"[ \t]*\}"
+            )
+            new_js, cnt_node_type = pat_node_type.subn(
+                lambda m: (
+                    f"{m.group(1)}let class_type = nodeType.comfyClass ? nodeType.comfyClass : nodeType.type;\n"
+                    f"{m.group(1)}if (!TUtils._aglOriginalTitles) TUtils._aglOriginalTitles = {{}};\n"
+                    f"{m.group(1)}if (class_type && !Object.prototype.hasOwnProperty.call(TUtils._aglOriginalTitles, class_type) && typeof nodeType.title === \"string\") {{\n"
+                    f"{m.group(1)}  TUtils._aglOriginalTitles[class_type] = nodeType.title;\n"
+                    f"{m.group(1)}}}\n"
+                    f"{m.group(1)}if (typeof nodeType._aglOriginalTitle !== \"string\" && typeof nodeType.title === \"string\") {{\n"
+                    f"{m.group(1)}  nodeType._aglOriginalTitle = nodeType.title;\n"
+                    f"{m.group(1)}}}\n"
+                    f"{m.group(1)}const _aglIsLabelNode = class_type === \"Label (rgthree)\" || (typeof class_type === \"string\" && /^Label\\b/i.test(class_type));\n"
+                    f"{m.group(1)}if (!_aglIsLabelNode && nodesT.hasOwnProperty(class_type)) {{\n"
+                    f"{m.group(1)}  nodeType.title = nodesT[class_type][\"title\"] || nodeType.title;\n"
+                    f"{m.group(1)}}}"
+                ),
+                norm_js,
+                count=1,
+            )
+
+            pat_vue_display = re.compile(
+                r"(?m)^([ \t]*)const\s+class_type\s*=\s*nodeDef\.name;\s*\n"
+                r"[ \t]*if\s*\(\s*nodesT\.hasOwnProperty\(\s*class_type\s*\)\s*\)\s*\{\s*\n"
+                r"[ \t]*nodeDef\.display_name\s*=\s*nodesT\[class_type\]\[[\"']title[\"']\]\s*\|\|\s*nodeDef\.display_name;\s*\n"
+                r"[ \t]*\}"
+            )
+            new_js, cnt_vue_display = pat_vue_display.subn(
+                lambda m: (
+                    f"{m.group(1)}const class_type = nodeDef.name;\n"
+                    f"{m.group(1)}if (!TUtils._aglOriginalDisplayNames) TUtils._aglOriginalDisplayNames = {{}};\n"
+                    f"{m.group(1)}if (class_type && !Object.prototype.hasOwnProperty.call(TUtils._aglOriginalDisplayNames, class_type) && typeof nodeDef.display_name === \"string\") {{\n"
+                    f"{m.group(1)}  TUtils._aglOriginalDisplayNames[class_type] = nodeDef.display_name;\n"
+                    f"{m.group(1)}}}\n"
+                    f"{m.group(1)}if (nodesT.hasOwnProperty(class_type)) {{\n"
+                    f"{m.group(1)}  nodeDef.display_name = nodesT[class_type][\"title\"] || nodeDef.display_name;\n"
+                    f"{m.group(1)}}}"
+                ),
+                new_js,
+                count=1,
+            )
+
+            pat_fallback_label = re.compile(
+                r"(?m)^([ \t]*)if\s*\(\s*item\?\.hasOwnProperty\(\s*[\"']name[\"']\s*\)\s*\)\s*item\.label\s*=\s*item\.name;"
+            )
+            new_js, cnt_fallback_label = pat_fallback_label.subn(
+                lambda m: f"{m.group(1)}if (item?.hasOwnProperty(\"name\") && !item.label) item.label = item.name;",
+                new_js,
+                count=1,
+            )
+
+            pat_dict_labels = re.compile(
+                r"(?m)^([ \t]*)if\s*\(\s*!node\.hasOwnProperty\(\s*key\s*\)\s*\)\s*continue;\s*\n"
+                r"[ \t]*node\[key\]\.forEach\(\s*\(\s*item\s*\)\s*=>\s*\{\s*\n"
+                r"[ \t]*if\s*\(\s*item\?\.name\s+in\s+t\[key\]\s*\)\s*\{\s*\n"
+                r"[ \t]*item\.label\s*=\s*t\[key\]\[item\.name\];\s*\n"
+                r"[ \t]*\}\s*\n"
+                r"[ \t]*\}\s*\);"
+            )
+            new_js, cnt_dict_labels = pat_dict_labels.subn(
+                lambda m: (
+                    f"{m.group(1)}if (!node.hasOwnProperty(key)) continue;\n"
+                    f"{m.group(1)}if (!Array.isArray(node[key])) continue;\n"
+                    f"{m.group(1)}node[key].forEach((item) => {{\n"
+                    f"{m.group(1)}  if (item?.name in t[key] && (!item.label || item.label === item.name)) {{\n"
+                    f"{m.group(1)}    item.label = t[key][item.name];\n"
+                    f"{m.group(1)}  }}\n"
+                    f"{m.group(1)}}});"
+                ),
+                new_js,
+                count=1,
+            )
+
+            pat_title = re.compile(
+                r"(?m)^([ \t]*)if\s*\(\s*t\.hasOwnProperty\(\s*[\"']title[\"']\s*\)\s*\)\s*\{\s*\n"
+                r"[ \t]*node\.title\s*=\s*t\[[\"']title[\"']\];\s*\n"
+                r"[ \t]*node\.constructor\.title\s*=\s*t\[[\"']title[\"']\];\s*\n"
+                r"[ \t]*\}"
+            )
+            new_js, cnt_title = pat_title.subn(
+                lambda m: (
+                    f"{m.group(1)}// easycolab: preserve Label (rgthree) and custom workflow node titles\n"
+                    f"{m.group(1)}const _aglIsLabelNode = class_type === \"Label (rgthree)\" || (typeof class_type === \"string\" && /^Label\\b/i.test(class_type));\n"
+                    f"{m.group(1)}if (!_aglIsLabelNode && t.hasOwnProperty(\"title\") && typeof t[\"title\"] === \"string\" && t[\"title\"]) {{\n"
+                    f"{m.group(1)}  const _aglCtor = node.constructor && node.constructor !== Object ? node.constructor : null;\n"
+                    f"{m.group(1)}  if (_aglCtor && typeof _aglCtor._aglOriginalTitle !== \"string\" && typeof _aglCtor.title === \"string\") {{\n"
+                    f"{m.group(1)}    _aglCtor._aglOriginalTitle = _aglCtor.title;\n"
+                    f"{m.group(1)}  }}\n"
+                    f"{m.group(1)}  if (class_type && _aglCtor && typeof _aglCtor._aglOriginalTitle === \"string\") {{\n"
+                    f"{m.group(1)}    if (!TUtils._aglOriginalTitles) TUtils._aglOriginalTitles = {{}};\n"
+                    f"{m.group(1)}    if (!Object.prototype.hasOwnProperty.call(TUtils._aglOriginalTitles, class_type)) {{\n"
+                    f"{m.group(1)}      TUtils._aglOriginalTitles[class_type] = _aglCtor._aglOriginalTitle;\n"
+                    f"{m.group(1)}    }}\n"
+                    f"{m.group(1)}  }}\n"
+                    f"{m.group(1)}  const _aglOrigTitle = (_aglCtor && typeof _aglCtor._aglOriginalTitle === \"string\" ? _aglCtor._aglOriginalTitle : \"\") || (class_type && TUtils._aglOriginalTitles?.[class_type]) || \"\";\n"
+                    f"{m.group(1)}  const _aglOrigDisplay = (class_type && TUtils._aglOriginalDisplayNames?.[class_type]) || \"\";\n"
+                    f"{m.group(1)}  const _aglTranslatedTitle = t[\"title\"];\n"
+                    f"{m.group(1)}  const _aglCurTitle = typeof node.title === \"string\" ? node.title.trim() : \"\";\n"
+                    f"{m.group(1)}  const _aglIsDefaultTitle = (\n"
+                    f"{m.group(1)}    !_aglCurTitle ||\n"
+                    f"{m.group(1)}    _aglCurTitle === class_type ||\n"
+                    f"{m.group(1)}    _aglCurTitle === node.type ||\n"
+                    f"{m.group(1)}    _aglCurTitle === node.comfyClass ||\n"
+                    f"{m.group(1)}    (_aglOrigTitle && _aglCurTitle === _aglOrigTitle.trim()) ||\n"
+                    f"{m.group(1)}    (_aglOrigDisplay && _aglCurTitle === _aglOrigDisplay.trim()) ||\n"
+                    f"{m.group(1)}    (_aglCtor && typeof _aglCtor.title === \"string\" && _aglCurTitle === _aglCtor.title.trim()) ||\n"
+                    f"{m.group(1)}    _aglCurTitle === _aglTranslatedTitle.trim()\n"
+                    f"{m.group(1)}  );\n"
+                    f"{m.group(1)}  if (_aglIsDefaultTitle) {{\n"
+                    f"{m.group(1)}    node.title = _aglTranslatedTitle;\n"
+                    f"{m.group(1)}  }}\n"
+                    f"{m.group(1)}  if (_aglCtor) {{\n"
+                    f"{m.group(1)}    _aglCtor.title = _aglTranslatedTitle;\n"
+                    f"{m.group(1)}  }}\n"
+                    f"{m.group(1)}}}"
+                ),
+                new_js,
+                count=1,
+            )
+
+            has_vue_fn = "applyVueNodeDisplayNameTranslation" in norm_js
+            if cnt_title <= 0 or cnt_node_type <= 0 or cnt_fallback_label <= 0 or cnt_dict_labels <= 0 or (has_vue_fn and cnt_vue_display <= 0):
+                raise ValueError(
+                    f"pattern mismatch (node_type={cnt_node_type}, vue_display={cnt_vue_display}, "
+                    f"fallback={cnt_fallback_label}, dict_labels={cnt_dict_labels}, title={cnt_title})"
+                )
+
+            final_js = new_js.replace("\n", eol) if eol != "\n" else new_js
+            tmp_p = agl_main_p + ".tmp"
+            with open(tmp_p, "w", encoding="utf-8", newline="") as wf:
+                wf.write(final_js)
+            os.replace(tmp_p, agl_main_p)
+        except Exception as ex:
+            print(f"[ComfyUI] ⚠️ 修补 AIGODLIKE-COMFYUI-TRANSLATION/main.js 失败（已跳过）: {ex}")
+
+    # 5. comfyui_GaussianViewer/render_gaussian.py: 兼容 GaussianViewerNode 传入可选 image= 参数调用 IS_CHANGED
+    rg_p = os.path.join(cn_root, "comfyui_GaussianViewer", "render_gaussian.py")
+    if os.path.isfile(rg_p):
+        try:
+            with open(rg_p, "r", encoding="utf-8", errors="ignore", newline="") as rf:
+                raw_rg = rf.read()
+            if "# easycolab: accept optional image kwargs in IS_CHANGED" not in raw_rg:
+                eol = "\r\n" if "\r\n" in raw_rg else "\n"
+                norm_rg = raw_rg.replace("\r\n", "\n")
+                pat_rg = re.compile(
+                    r"(?m)^([ \t]*)def IS_CHANGED\(\s*cls\s*,\s*ply_path:\s*str\s*,\s*extrinsics=None\s*,\s*intrinsics=None\s*\)\s*:"
+                )
+                new_rg, cnt_rg = pat_rg.subn(
+                    r"\1def IS_CHANGED(cls, ply_path: str, extrinsics=None, intrinsics=None, image=None, **kwargs):  # easycolab: accept optional image kwargs in IS_CHANGED",
+                    norm_rg,
+                    count=1,
+                )
+                if cnt_rg > 0:
+                    ast.parse(new_rg, filename=rg_p)
+                    final_rg = new_rg.replace("\n", eol) if eol != "\n" else new_rg
+                    tmp_p = rg_p + ".tmp"
+                    with open(tmp_p, "w", encoding="utf-8", newline="") as wf:
+                        wf.write(final_rg)
+                    os.replace(tmp_p, rg_p)
+        except Exception as ex:
+            print(f"[ComfyUI] ⚠️ 修补 comfyui_GaussianViewer/render_gaussian.py 失败（已跳过）: {ex}")
+
+
+def _ensure_runtime_pip_constraints_file(constraints_file: str = "/tmp/easycolab_pip_constraints.txt") -> str:
+    """动态探测已安装的科学计算与 PyTorch 核心版本（要求 numpy >= 2.0），原子写入 pip constraints 文件"""
+    import importlib.metadata
+    import uuid
+    constraint_lines: List[str] = []
+    for pkg_name in ("numpy", "torch", "torchvision", "torchaudio", "scipy", "numba"):
+        try:
+            ver = importlib.metadata.version(pkg_name)
+        except Exception:
+            ver = ""
+        if not ver:
+            continue
+        if pkg_name == "numpy":
+            m_maj = re.match(r"^\s*(\d+)", str(ver))
+            if not m_maj or int(m_maj.group(1)) < 2:
+                continue
+        constraint_lines.append(f"{pkg_name}=={ver}")
+    parent_dir = os.path.dirname(constraints_file)
+    if parent_dir and parent_dir != "/tmp":
+        try:
+            os.makedirs(parent_dir, exist_ok=True)
+        except FileExistsError:
+            pass
+    tmp_cf = f"{constraints_file}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
+    with open(tmp_cf, "w", encoding="utf-8") as cf:
+        cf.write("\n".join(constraint_lines) + ("\n" if constraint_lines else ""))
+    os.replace(tmp_cf, constraints_file)
+    return constraints_file
+
+
+def _parse_wheel_dist_and_version(filename: str) -> Tuple[str, str]:
+    stem = filename[:-4] if filename.lower().endswith(".whl") else filename
+    parts = stem.split("-")
+    raw_dist = parts[0] if parts else stem
+    norm_dist = re.sub(r"[-_.]+", "-", raw_dist).lower()
+    raw_ver = parts[1] if len(parts) > 1 else "0"
+    return norm_dist, raw_ver
+
+
+def _is_newer_wheel_version(cand_ver: str, cand_fn: str, prev_ver: str, prev_fn: str) -> bool:
+    try:
+        from packaging.version import Version
+        vc = Version(cand_ver)
+        vp = Version(prev_ver)
+        if vc != vp:
+            return vc > vp
+        return cand_fn > prev_fn
+    except Exception:
+        def _num_key(vs: str):
+            return tuple(int(x) if x.isdigit() else 0 for x in re.split(r"[^0-9]+", vs) if x)
+        kc = _num_key(cand_ver)
+        kp = _num_key(prev_ver)
+        if kc != kp:
+            return kc > kp
+        return cand_fn > prev_fn
+
+
+def _select_safe_deduped_wheels(
+    wheel_dir: str,
+    is_installed_fn=None,
+    protected_dists: Optional[set] = None,
+    allowed_nvidia_pkgs: Optional[set] = None,
+) -> List[Tuple[str, str]]:
+    """过滤受保护/已安装的运行时 wheel，并按归一化发行包名去重（仅保留最高版本 .whl）。
+    额外保护：存在 opencv-contrib-python 时剔除会覆盖 cv2 的 headless/标准版 OpenCV；
+    已安装 CUDA 版 llama-cpp-python (+cuXXX) 时绝不用 PyPI CPU 版覆盖。"""
+    eff_protected = _COMFY_PROTECTED_WHEEL_DISTS if protected_dists is None else set(protected_dists)
+    eff_allowed_nv = set(allowed_nvidia_pkgs) if allowed_nvidia_pkgs is not None else set()
+    best_by_dist = {}
+    for root_d, _, fnames in os.walk(wheel_dir):
+        for fn in sorted(fnames):
+            if not fn.endswith(".whl"):
+                continue
+            fp = os.path.join(root_d, fn)
+            if os.path.islink(fp) or not os.path.isfile(fp):
+                continue
+            norm_dist, raw_ver = _parse_wheel_dist_and_version(fn)
+            if not norm_dist or norm_dist in eff_protected or (norm_dist.startswith("nvidia-") and norm_dist not in eff_allowed_nv):
+                continue
+            if is_installed_fn is not None and norm_dist in _COMFY_KEEP_INSTALLED_RUNTIME_PKGS:
+                try:
+                    if is_installed_fn(norm_dist) is not None:
+                        continue
+                except Exception:
+                    pass
+            prev = best_by_dist.get(norm_dist)
+            if prev is None or _is_newer_wheel_version(raw_ver, fn, prev[0], prev[2]):
+                best_by_dist[norm_dist] = (raw_ver, fp, fn)
+
+    def _installed(name: str):
+        if is_installed_fn is None:
+            return None
+        try:
+            return is_installed_fn(name)
+        except Exception:
+            return None
+
+    contrib_present = (
+        "opencv-contrib-python" in best_by_dist
+        or "opencv-contrib-python-headless" in best_by_dist
+        or _installed("opencv-contrib-python") is not None
+        or _installed("opencv-contrib-python-headless") is not None
+    )
+    if contrib_present:
+        for clobber in ("opencv-python-headless", "opencv-python"):
+            best_by_dist.pop(clobber, None)
+    if "opencv-contrib-python" in best_by_dist or _installed("opencv-contrib-python") is not None:
+        best_by_dist.pop("opencv-contrib-python-headless", None)
+    if "onnxruntime-gpu" in best_by_dist:
+        best_by_dist.pop("onnxruntime", None)
+    llama_entry = best_by_dist.get("llama-cpp-python")
+    if llama_entry is not None:
+        inst_llama = str(_installed("llama-cpp-python") or "")
+        if "+cu" in inst_llama.lower() and "+cu" not in llama_entry[0].lower():
+            best_by_dist.pop("llama-cpp-python", None)
+    return sorted(((fp, fn) for _, fp, fn in best_by_dist.values()), key=lambda item: item[1])
+
+
+_OPENCV_DISTS = ("opencv-python", "opencv-python-headless", "opencv-contrib-python", "opencv-contrib-python-headless")
+_QWEN21_LLAMA_CPP_MIN_VERSION = "0.3.48"
+_QWEN21_LLAMA_CPP_CU130_CP313_WHEEL = (
+    "https://github.com/JamePeng/llama-cpp-python/releases/download/v0.4.7-cu130-linux-20261112/"
+    "llama_cpp_python-0.4.7%2Bcu130-cp313-cp313-linux_x86_64.whl"
+)
+
+
+def _jamepeng_llama_cpp_wheel_url() -> str:
+    """返回与当前 Colab 运行时 (Linux x86_64 + Python 3.13 + torch CUDA 13.x) 匹配的 JamePeng CUDA 版 llama-cpp-python wheel；不匹配时返回空串。"""
+    import platform
+    if not sys.platform.startswith("linux") or platform.machine().lower() not in ("x86_64", "amd64"):
+        return ""
+    if (sys.version_info.major, sys.version_info.minor) != (3, 13):
+        return ""
+    try:
+        import importlib.metadata
+        torch_ver = str(importlib.metadata.version("torch") or "")
+    except Exception:
+        torch_ver = ""
+    if "+cu13" not in torch_ver.lower():
+        return ""
+    return globals().get("_QWEN21_LLAMA_CPP_CU130_CP313_WHEEL") or ""
+
+
+def _strip_requirement_index_options(line: str) -> str:
+    """去除 requirements 行内的 -i / --index-url / --extra-index-url / --trusted-host / -f 等镜像参数（如清华 tuna 源），防止 Colab 卡在国内镜像。"""
+    return re.sub(
+        r"(?:^|\s+)(?:-i|--index-url|--extra-index-url|--trusted-host|-f|--find-links)(?:\s*=\s*|\s+)\S+",
+        "",
+        line or "",
+    ).strip()
+
+
+def _install_fresh_comfyui_core_requirements(comfy_root: str):
+    """首次克隆官方 ComfyUI 后安装核心依赖：保留运行时 PyTorch/NumPy 约束，且在已装 opencv-contrib-python 等 cv2 时绝不装入 opencv-python-headless 覆盖 site-packages/cv2。"""
+    import importlib.metadata
+
+    opencv_dists = globals().get("_OPENCV_DISTS") or (
+        "opencv-python",
+        "opencv-python-headless",
+        "opencv-contrib-python",
+        "opencv-contrib-python-headless",
+    )
+
+    def _has_pkg(name: str) -> bool:
+        try:
+            return bool(importlib.metadata.version(name))
+        except Exception:
+            return False
+
+    has_opencv = any(_has_pkg(cv) for cv in opencv_dists)
+    plain_cv_re = re.compile(r"(?i)^\s*opencv[-_]python(?:[-_]headless)?($|[<>=!~;\s\[])")
+
+    raw_reqs = open(os.path.join(comfy_root, "requirements.txt"), "r", encoding="utf-8").readlines()
+    safe_reqs: List[str] = []
+    for raw_ln in raw_reqs:
+        ln = re.sub(r"(?:^|\s+)#.*$", "", raw_ln).strip()
+        ln = _strip_requirement_index_options(ln)
+        if not ln or ln.startswith("-") or _COMFY_PROTECTED_PIP_PKGS.match(ln):
+            continue
+        if has_opencv and plain_cv_re.match(ln):
+            continue
+        if ln not in safe_reqs:
+            safe_reqs.append(ln)
+
+    constraints_file = _ensure_runtime_pip_constraints_file()
+    tmp_core_req = "/tmp/comfy_core_safe_reqs.txt"
+    with open(tmp_core_req, "w", encoding="utf-8") as wf:
+        wf.write("\n".join(safe_reqs) + ("\n" if safe_reqs else ""))
+    if safe_reqs:
+        subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-q", "--no-input", "--prefer-binary", "-c", constraints_file, "-r", tmp_core_req],
+            check=True,
+        )
+
+    extra_pkgs = ["gguf", "imageio-ffmpeg", "gitpython", "toml"]
+    if not has_opencv:
+        extra_pkgs.insert(1, "opencv-python-headless")
+    subprocess.run(
+        [sys.executable, "-m", "pip", "install", "-q", "--no-input", "--prefer-binary", "-c", constraints_file, *extra_pkgs],
+        check=False,
+    )
+
+
+def _ensure_comfyui_core_packages(comfy_root: str):
+    """在节点与离线 wheel 恢复后核验 ComfyUI 核心依赖是否齐全；若有漏包则按运行时约束按需补齐。"""
+    import importlib
+    import importlib.metadata
+    try:
+        from packaging.requirements import Requirement
+    except Exception:
+        Requirement = None
+
+    sentinel_core_pkgs = (
+        "spandrel", "torchsde", "kornia", "comfyui-frontend-package",
+        "alembic", "sqlalchemy", "pydantic-settings", "gguf",
+        "imageio-ffmpeg", "gitpython", "toml",
+        "comfy-aimdo", "comfy-kitchen", "simpleeval", "av", "blake3",
+    )
+
+    def _has_pkg(name: str) -> bool:
+        try:
+            return bool(importlib.metadata.version(name))
+        except Exception:
+            return False
+
+    if all(_has_pkg(pk) for pk in sentinel_core_pkgs):
+        return
+
+    core_specs: List[str] = []
+    req_path = os.path.join(comfy_root, "requirements.txt")
+    if os.path.isfile(req_path):
+        try:
+            with open(req_path, "r", encoding="utf-8", errors="ignore") as rf:
+                for raw_ln in rf:
+                    ln = re.sub(r"(?:^|\s+)#.*$", "", raw_ln).strip()
+                    if not ln or ln.startswith("-") or _COMFY_PROTECTED_PIP_PKGS.match(ln):
+                        continue
+                    if ln not in core_specs:
+                        core_specs.append(ln)
+        except Exception:
+            pass
+    for extra in ("gguf", "opencv-python-headless", "imageio-ffmpeg", "gitpython", "toml"):
+        if extra not in core_specs:
+            core_specs.append(extra)
+
+    missing_core: List[str] = []
+    for spec in core_specs:
+        if Requirement is not None:
+            try:
+                rq = Requirement(spec)
+                norm = re.sub(r"[-_.]+", "-", rq.name).lower()
+                if norm in _COMFY_PROTECTED_WHEEL_DISTS or norm.startswith("nvidia-"):
+                    continue
+                if norm in ("opencv-python", "opencv-python-headless") and any(
+                    _has_pkg(cv) for cv in ("opencv-python", "opencv-python-headless", "opencv-contrib-python", "opencv-contrib-python-headless")
+                ):
+                    continue
+                if norm == "opencv-contrib-python" and _has_pkg("opencv-contrib-python-headless"):
+                    continue
+                if _has_pkg(rq.name):
+                    continue
+            except Exception:
+                pass
+        missing_core.append(spec)
+
+    if not missing_core:
+        return
+    print(f"[ComfyUI] 正在按需补齐 {len(missing_core)} 项缺失的 ComfyUI 核心依赖...")
+    constraints_file = _ensure_runtime_pip_constraints_file()
+    tmp_core_req = "/tmp/comfy_core_missing_reqs.txt"
+    with open(tmp_core_req, "w", encoding="utf-8") as wf:
+        wf.write("\n".join(missing_core) + "\n")
+    rc = subprocess.run(
+        [
+            sys.executable, "-m", "pip", "install", "-q",
+            "--no-input", "--prefer-binary", "--upgrade-strategy", "only-if-needed",
+            "-c", constraints_file, "-r", tmp_core_req,
+        ],
+        timeout=90,
+        check=False,
+    ).returncode
+    if rc != 0:
+        for spec in missing_core:
+            subprocess.run(
+                [
+                    sys.executable, "-m", "pip", "install", "-q",
+                    "--no-input", "--prefer-binary", "--upgrade-strategy", "only-if-needed",
+                    "-c", constraints_file, spec,
+                ],
+                timeout=30,
+                check=False,
+            )
+    importlib.invalidate_caches()
+
+
+def _install_persisted_custom_node_requirements(
+    comfy_root: str,
+    collect_only: bool = False,
+    prepulled_wheels_dir: str = "",
+    prepulled_wheels_tar: str = "",
+):
+    """扫描已从 Google Drive 恢复的所有自定义节点 requirements.txt，优先使用离线 wheel 仓库零解析恢复，缺失项按节点/逐行容错补齐"""
     import hashlib
+    import importlib
+    import importlib.metadata
+    import importlib.util
+    import glob
+    import shutil
+    import tarfile
+    import uuid
+    try:
+        from packaging.requirements import Requirement
+        from packaging.version import Version
+    except Exception:
+        Requirement = None
+        Version = None
+
+    def _cleanup_prepulled():
+        if prepulled_wheels_tar and os.path.exists(prepulled_wheels_tar):
+            try:
+                os.remove(prepulled_wheels_tar)
+            except OSError:
+                pass
+        if prepulled_wheels_dir and os.path.isdir(prepulled_wheels_dir):
+            shutil.rmtree(prepulled_wheels_dir, ignore_errors=True)
+
+    _KEEP_INSTALLED_RUNTIME_PKGS = set(_COMFY_KEEP_INSTALLED_RUNTIME_PKGS)
+    _strip_req_index_fn = globals().get("_strip_requirement_index_options") or (lambda s: s)
+
     cn_dir = os.path.join(comfy_root, "custom_nodes")
     if not os.path.isdir(cn_dir):
+        if collect_only:
+            return [], [], "", set(_KEEP_INSTALLED_RUNTIME_PKGS)
+        _cleanup_prepulled()
         return
     collected_reqs: List[str] = []
+    node_reqs: List[Tuple[str, List[str]]] = []
     for entry in sorted(os.listdir(cn_dir)):
+        if entry.startswith(".") or entry == "__pycache__":
+            continue
         req_file = os.path.join(cn_dir, entry, "requirements.txt")
         if not os.path.isfile(req_file):
             continue
+        entry_lines: List[str] = []
         try:
-            for raw_line in open(req_file, "r", encoding="utf-8", errors="ignore"):
-                line = raw_line.split("#", 1)[0].strip()
-                if not line or line.startswith("-"):
+            with open(req_file, "r", encoding="utf-8", errors="ignore") as rf:
+                for raw_line in rf:
+                    line = re.sub(r"(?:^|\s+)#.*$", "", raw_line).strip()
+                    if not line or line.startswith("-"):
+                        continue
+                    line = _strip_req_index_fn(line)
+                    if not line:
+                        continue
+                    line = re.sub(r"(?i)^aisuite\s*\[\s*all\s*\]", "aisuite", line)
+                    if "github.com/facebookresearch/sam2" in line.lower() and ("git+" in line.lower() or "://" in line):
+                        if not collect_only:
+                            print(f"[ComfyUI] ⚠️ 跳过已知超时/不兼容 VCS 依赖 ({entry}): {line}")
+                        continue
+                    if _COMFY_PROTECTED_PIP_PKGS.match(line):
+                        continue
+                    if line not in entry_lines:
+                        entry_lines.append(line)
+                    if line not in collected_reqs:
+                        collected_reqs.append(line)
+        except Exception:
+            pass
+        if entry_lines:
+            node_reqs.append((entry, entry_lines))
+
+    digest = hashlib.sha256("\n".join(collected_reqs).encode("utf-8")).hexdigest() if collected_reqs else ""
+    if collect_only:
+        return collected_reqs, node_reqs, digest, set(_KEEP_INSTALLED_RUNTIME_PKGS)
+
+    get_prof = globals().get("_get_active_comfy_profile")
+    cur_profile = get_prof() if callable(get_prof) else "sdxl"
+    root_base = os.path.basename(os.path.abspath(comfy_root))
+    if root_base.endswith("_allinone"):
+        cur_profile = "allinone"
+    elif root_base.endswith("_h3"):
+        cur_profile = "h3"
+    elif root_base.endswith("_qwen21"):
+        cur_profile = "qwen21"
+    elif root_base.startswith("ComfyUI_") and len(root_base) > len("ComfyUI_"):
+        cur_profile = root_base[len("ComfyUI_"):]
+    stamp_file = (
+        "/tmp/.easycolab_comfy_node_reqs.sha256"
+        if cur_profile == "sdxl"
+        else f"/tmp/.easycolab_comfy_node_reqs_{cur_profile}.sha256"
+    )
+
+    def _pkg_installed(name: str):
+        try:
+            ver = importlib.metadata.version(name)
+            return ver if ver else None
+        except importlib.metadata.PackageNotFoundError:
+            return None
+        except Exception:
+            return None
+
+    uv_bin = "/usr/local/bin/uv" if (sys.platform.startswith("linux") and os.path.isdir("/content") and os.path.isfile("/usr/local/bin/uv") and os.access("/usr/local/bin/uv", os.X_OK)) else None
+    wheelhouse_applied = False
+
+    try:
+        if not collected_reqs:
+            return
+        if os.path.exists(stamp_file):
+            try:
+                with open(stamp_file, "r", encoding="utf-8") as sf:
+                    if sf.read().strip() == digest:
+                        return
+            except Exception:
+                pass
+
+        cache_dir = ""
+        resolver = globals().get("_resolve_comfyui_persistence_paths")
+        if callable(resolver):
+            try:
+                _, persist_root, _, _, _ = resolver()
+                if persist_root:
+                    cache_dir = os.path.join(persist_root, ".runtime_cache")
+            except Exception:
+                cache_dir = ""
+
+        def _has_regular_wheels(d: str) -> bool:
+            if not d or not os.path.isdir(d):
+                return False
+            try:
+                for fn in os.listdir(d):
+                    fp = os.path.join(d, fn)
+                    if fn.lower().endswith(".whl") and not os.path.islink(fp) and os.path.isfile(fp):
+                        return True
+            except OSError:
+                return False
+            return False
+
+        run_uid = uuid.uuid4().hex[:8]
+        has_preunpacked = _has_regular_wheels(prepulled_wheels_dir)
+        wheelhouse_dir = (
+            prepulled_wheels_dir
+            if has_preunpacked
+            else f"/tmp/easycolab_wheelhouse_{cur_profile}_{run_uid}"
+        )
+
+        def _make_offline_whl_cmd(targets):
+            if uv_bin:
+                return [
+                    uv_bin, "pip", "install", "--system", "-q",
+                    "--no-index", "--find-links", wheelhouse_dir,
+                    "--no-deps", *targets,
+                ]
+            return [
+                sys.executable, "-m", "pip", "install", "-q",
+                "--no-index", "--find-links", wheelhouse_dir,
+                "--no-deps", *targets,
+            ]
+
+        wheel_tar = ""
+        if cache_dir:
+            py_tag = f"py{sys.version_info.major}{sys.version_info.minor}"
+            resolve_arc_fn = globals().get("_resolve_archive_path")
+            wheel_tar = (
+                resolve_arc_fn(cache_dir, f"comfy_wheels_{py_tag}_v1")
+                if callable(resolve_arc_fn)
+                else os.path.join(cache_dir, f"comfy_wheels_{py_tag}_v1.tar.gz")
+            )
+        has_prepulled_tar = bool(prepulled_wheels_tar) and os.path.isfile(prepulled_wheels_tar)
+        if has_preunpacked or has_prepulled_tar or (wheel_tar and os.path.isfile(wheel_tar)):
+            tmp_wheel_pull = f"/tmp/easycolab_pull_{cur_profile}_{run_uid}_{os.path.basename(wheel_tar) if wheel_tar else 'comfy_wheels.tar.gz'}"
+            pull_fn = globals().get("_pull_runtime_cache_tar_to_tmp")
+            src_wheel_tar = prepulled_wheels_tar if has_prepulled_tar else wheel_tar
+            if not has_preunpacked:
+                shutil.rmtree(wheelhouse_dir, ignore_errors=True)
+                os.makedirs(wheelhouse_dir, exist_ok=True)
+            try:
+                if not has_preunpacked:
+                    if not has_prepulled_tar and callable(pull_fn):
+                        src_wheel_tar = pull_fn(wheel_tar, tmp_wheel_pull)
+                    is_zst_src = False
+                    try:
+                        with open(src_wheel_tar, "rb") as _hf:
+                            is_zst_src = _hf.read(4) == b"\x28\xb5\x2f\xfd"
+                    except OSError:
+                        pass
+                    is_zst_fn = globals().get("_is_zst_path")
+                    is_zst_src = bool(is_zst_src or (is_zst_fn(src_wheel_tar) if callable(is_zst_fn) else str(src_wheel_tar).lower().endswith((".tar.zst", ".tzst", ".zst"))))
+                    fast_ext_fn = globals().get("_fast_extract_archive")
+                    safe_ext_fn = globals().get("_safe_extract_tar_to_dir")
+                    extracted_ok = False
+                    if is_zst_src and callable(fast_ext_fn):
+                        try:
+                            if int(fast_ext_fn(src_wheel_tar, wheelhouse_dir) or 0) == 0:
+                                extracted_ok = True
+                        except Exception:
+                            extracted_ok = False
+                    if not extracted_ok:
+                        if callable(safe_ext_fn):
+                            safe_ext_fn(src_wheel_tar, wheelhouse_dir)
+                        else:
+                            with tarfile.open(src_wheel_tar, "r:gz") as wtf:
+                                use_df = hasattr(tarfile, "data_filter")
+                                for m in wtf.getmembers():
+                                    raw_name = m.name
+                                    if os.path.isabs(raw_name):
+                                        continue
+                                    clean = os.path.normpath(raw_name)
+                                    if clean == ".." or clean.startswith("../") or "/../" in clean or m.issym() or m.islnk():
+                                        continue
+                                    if use_df:
+                                        wtf.extract(m, path=wheelhouse_dir, filter="data")
+                                    else:
+                                        wtf.extract(m, path=wheelhouse_dir)
+                tar_whl_count = sum(
+                    1
+                    for root_d, _, fnames in os.walk(wheelhouse_dir)
+                    for fn in fnames
+                    if fn.lower().endswith(".whl")
+                    and not os.path.islink(os.path.join(root_d, fn))
+                    and os.path.isfile(os.path.join(root_d, fn))
+                )
+                whl_files = [fp for fp, _ in _select_safe_deduped_wheels(wheelhouse_dir, is_installed_fn=_pkg_installed)]
+                if whl_files:
+                    installer_tag = "uv 极速安装器" if uv_bin else "离线 wheel 仓库"
+                    print(f"[ComfyUI] 检测到离线 wheel 仓库 ({len(whl_files)} 个 .whl)，正在通过 {installer_tag} 零解析极速安装...")
+                    batch_ok = False
+                    try:
+                        w_res = subprocess.run(
+                            _make_offline_whl_cmd(whl_files),
+                            timeout=90,
+                            check=False,
+                        )
+                        batch_ok = (w_res.returncode == 0)
+                    except subprocess.TimeoutExpired:
+                        batch_ok = False
+                    if not batch_ok:
+                        print("[ComfyUI] ⚠️ 离线 wheel 仓库批量安装未完全通过，切换为二分分批容错安装...")
+
+                        def _install_chunk_resilient(chunk):
+                            if len(chunk) <= 4:
+                                for whl_p in chunk:
+                                    try:
+                                        subprocess.run(
+                                            _make_offline_whl_cmd([whl_p]),
+                                            timeout=25,
+                                            check=False,
+                                        )
+                                    except subprocess.TimeoutExpired:
+                                        pass
+                                return
+                            mid = len(chunk) // 2
+                            for half in (chunk[:mid], chunk[mid:]):
+                                if not half:
+                                    continue
+                                ok_half = False
+                                try:
+                                    hr = subprocess.run(
+                                        _make_offline_whl_cmd(half),
+                                        timeout=45,
+                                        check=False,
+                                    )
+                                    ok_half = (hr.returncode == 0)
+                                except subprocess.TimeoutExpired:
+                                    ok_half = False
+                                if not ok_half:
+                                    _install_chunk_resilient(half)
+
+                        _install_chunk_resilient(whl_files)
+                    importlib.invalidate_caches()
+                wheelhouse_applied = (tar_whl_count > 0)
+            except Exception as ex:
+                print(f"[ComfyUI] ⚠️ 离线 wheel 仓库解压异常（回退按需补齐）: {ex}")
+            finally:
+                shutil.rmtree(wheelhouse_dir, ignore_errors=True)
+                if src_wheel_tar and src_wheel_tar != wheel_tar and os.path.exists(src_wheel_tar):
+                    try:
+                        os.remove(src_wheel_tar)
+                    except OSError:
+                        pass
+    finally:
+        _cleanup_prepulled()
+
+    def _needs_pip_install(line: str) -> Tuple[bool, bool]:
+        if "git+" in line or "://" in line:
+            egg_m = re.search(r"#egg=([^&#\s]+)", line)
+            cand = egg_m.group(1) if egg_m else re.sub(r"\.git$", "", line.rstrip("/").split("/")[-1].split("@")[0].split("#")[0])
+            cand = cand.strip()
+            if cand and (_pkg_installed(cand) is not None or importlib.util.find_spec(cand.replace("-", "_")) is not None):
+                return False, True
+            return True, True
+        if Requirement is None:
+            return True, False
+        try:
+            req = Requirement(line)
+        except Exception:
+            return True, False
+        norm = re.sub(r"[-_.]+", "-", req.name).lower()
+        installed_ver = _pkg_installed(req.name)
+        if norm in ("opencv-python", "opencv-python-headless"):
+            # 任何已装 cv2 发行版都可满足，绝不让 headless/标准版覆盖 contrib 版 cv2 (LayerStyle / mediapipe 依赖 contrib)
+            if any(_pkg_installed(cv) is not None for cv in ("opencv-python", "opencv-python-headless", "opencv-contrib-python", "opencv-contrib-python-headless")):
+                return False, False
+        if norm == "opencv-contrib-python" and installed_ver is None and _pkg_installed("opencv-contrib-python-headless") is not None:
+            return False, False
+        if norm == "llama-cpp-python" and installed_ver is not None:
+            # 保留已安装的 CUDA 版 (JamePeng +cu130)，仅当低于 Goohaitools 要求的最低 0.3.48 时才补装
+            if Version is not None:
+                try:
+                    base_v = Version(str(installed_ver).split("+", 1)[0])
+                    min_v = Version(str(globals().get("_QWEN21_LLAMA_CPP_MIN_VERSION") or "0.3.48"))
+                    if base_v < min_v:
+                        return True, False
+                    for sp in req.specifier:
+                        if sp.operator in (">=", "~=", ">") and base_v < Version(sp.version):
+                            return True, False
+                except Exception:
+                    pass
+            return False, False
+        if installed_ver is None:
+            return True, False
+        if norm in _KEEP_INSTALLED_RUNTIME_PKGS:
+            return False, False
+        if wheelhouse_applied:
+            # 保留预装高版本包避免在线降级（如 transformers / <1.0），仅在明确低于最低下界 (>= / > / ~=) 时触发补齐
+            if req.specifier and Version is not None:
+                try:
+                    inst_v = Version(installed_ver)
+                    for sp in req.specifier:
+                        if sp.operator in (">=", "~="):
+                            if inst_v < Version(sp.version):
+                                return True, False
+                        elif sp.operator == ">":
+                            if inst_v <= Version(sp.version):
+                                return True, False
+                except Exception:
+                    pass
+            return False, False
+        if not req.specifier or req.specifier.contains(installed_ver, prereleases=True):
+            return False, False
+        return True, False
+
+    missing_std_reqs: List[str] = []
+    missing_vcs_reqs: List[str] = []
+    missing_node_reqs: List[Tuple[str, List[str]]] = []
+    jp_url_fn = globals().get("_jamepeng_llama_cpp_wheel_url")
+    for node_name, lines in node_reqs:
+        node_std: List[str] = []
+        for line in lines:
+            need, is_vcs = _needs_pip_install(line)
+            if not need:
+                continue
+            if not is_vcs and re.match(r"(?i)^\s*llama[-_.]cpp[-_.]python($|[<>=!~;\s\[])", line):
+                # PyPI 仅有需现场编译的 sdist/CPU 版：Colab 上改用 JamePeng CUDA 预编译 wheel
+                jp_url = jp_url_fn() if callable(jp_url_fn) else ""
+                if jp_url:
+                    if jp_url not in missing_vcs_reqs:
+                        missing_vcs_reqs.append(jp_url)
+                    if _pkg_installed("diskcache") is None and not any(
+                        re.match(r"(?i)^\s*diskcache($|[<>=!~;\s\[])", x) for x in (*lines, *missing_std_reqs)
+                    ):
+                        node_std.append("diskcache")
+                        missing_std_reqs.append("diskcache")
                     continue
-                if _COMFY_PROTECTED_PIP_PKGS.match(line):
-                    continue
-                if line not in collected_reqs:
-                    collected_reqs.append(line)
+            if is_vcs:
+                if line not in missing_vcs_reqs:
+                    missing_vcs_reqs.append(line)
+            else:
+                if line not in node_std:
+                    node_std.append(line)
+                if line not in missing_std_reqs:
+                    missing_std_reqs.append(line)
+        if node_std:
+            missing_node_reqs.append((node_name, node_std))
+
+    if any(re.match(r"(?i)^\s*opencv[-_]contrib[-_]python", x) for x in missing_std_reqs):
+        _plain_cv_re = re.compile(r"(?i)^\s*opencv[-_]python(?:[-_]headless)?($|[<>=!~;\s\[])")
+        missing_std_reqs = [x for x in missing_std_reqs if not _plain_cv_re.match(x)]
+        missing_node_reqs = [
+            (nn, filtered)
+            for nn, ls in missing_node_reqs
+            for filtered in ([x for x in ls if not _plain_cv_re.match(x)],)
+            if filtered
+        ]
+
+    def _contrib_last(items: List[str]) -> List[str]:
+        # opencv-contrib-python 最后安装，确保最终 cv2 为 contrib 完整版
+        cv_re = re.compile(r"(?i)^\s*opencv[-_]contrib[-_]python")
+        return [x for x in items if not cv_re.match(x)] + [x for x in items if cv_re.match(x)]
+
+    missing_std_reqs = _contrib_last(missing_std_reqs)
+    missing_node_reqs = [(nn, _contrib_last(ls)) for nn, ls in missing_node_reqs]
+    missing_node_reqs.sort(key=lambda item: any(re.match(r"(?i)^\s*opencv[-_]contrib[-_]python", x) for x in item[1]))
+
+    def _invalidate_sibling_req_stamps(keep_stamp: str) -> None:
+        try:
+            for cand in glob.glob("/tmp/.easycolab_comfy_node_reqs*.sha256"):
+                if os.path.abspath(cand) != os.path.abspath(keep_stamp):
+                    try:
+                        os.remove(cand)
+                    except OSError:
+                        pass
         except Exception:
             pass
 
-    if not collected_reqs:
-        return
-    digest = hashlib.sha256("\n".join(collected_reqs).encode("utf-8")).hexdigest()
-    stamp_file = "/tmp/.easycolab_comfy_node_reqs.sha256"
-    if os.path.exists(stamp_file):
-        try:
-            if open(stamp_file, "r").read().strip() == digest:
-                return
-        except Exception:
-            pass
-
-    print(f"[ComfyUI] 正在为已持久化的自定义节点自动恢复 {len(collected_reqs)} 项 Python 依赖...")
-    tmp_req = "/tmp/easycolab_comfy_merged_reqs.txt"
-    with open(tmp_req, "w", encoding="utf-8") as wf:
-        wf.write("\n".join(collected_reqs) + "\n")
-    rc = subprocess.call([sys.executable, "-m", "pip", "install", "-q", "-r", tmp_req])
-    if rc == 0:
-        with open(stamp_file, "w") as sf:
+    if not missing_std_reqs and not missing_vcs_reqs:
+        print(f"[ComfyUI] ✅ {len(collected_reqs)} 项节点依赖已由云端环境直接满足，跳过 pip 安装")
+        if wheelhouse_applied:
+            _invalidate_sibling_req_stamps(stamp_file)
+        with open(stamp_file, "w", encoding="utf-8") as sf:
             sf.write(digest)
+        return
+
+    constraints_file = _ensure_runtime_pip_constraints_file()
+
+    def _run_pip(pip_args: List[str], timeout_s: int) -> int:
+        if uv_bin:
+            uv_args: List[str] = []
+            skip_next = False
+            for idx_a, arg in enumerate(pip_args):
+                if skip_next:
+                    skip_next = False
+                    continue
+                if arg in ("--no-input", "--prefer-binary"):
+                    continue
+                if arg == "--upgrade-strategy":
+                    skip_next = True
+                    continue
+                uv_args.append(arg)
+            uv_cmd = [uv_bin, "pip", "install", "--system", "-q", "-c", constraints_file, *uv_args]
+            try:
+                ur = subprocess.run(uv_cmd, timeout=timeout_s, check=False).returncode
+                if ur == 0:
+                    return 0
+            except subprocess.TimeoutExpired:
+                pass
+        cmd = [
+            sys.executable, "-m", "pip", "install", "-q",
+            "-c", constraints_file,
+            "--prefer-binary",
+            *pip_args,
+        ]
+        try:
+            return subprocess.run(cmd, timeout=timeout_s, check=False).returncode
+        except subprocess.TimeoutExpired:
+            return 124
+
+    failed_items: List[Tuple[str, str]] = []
+    tmp_req_dir = f"/tmp/easycolab_reqs_{cur_profile}_{run_uid}"
+    os.makedirs(tmp_req_dir, exist_ok=True)
+    tmp_req = os.path.join(tmp_req_dir, "easycolab_comfy_merged_reqs.txt")
+    node_tmp_req = os.path.join(tmp_req_dir, "easycolab_comfy_single_node_reqs.txt")
+    try:
+        if missing_std_reqs:
+            print(f"[ComfyUI] 正在为已持久化的自定义节点按需补齐 {len(missing_std_reqs)}/{len(collected_reqs)} 项缺失依赖...")
+            with open(tmp_req, "w", encoding="utf-8") as wf:
+                wf.write("\n".join(missing_std_reqs) + "\n")
+            rc = _run_pip(["--no-input", "--upgrade-strategy", "only-if-needed", "-r", tmp_req], timeout_s=60)
+            if rc != 0:
+                print(f"[ComfyUI] ⚠️ 合并安装缺失依赖未成功 (rc={rc})，切换为按节点逐个/逐行容错安装...")
+                onnx_gpu_re = re.compile(r"^\s*onnxruntime-gpu($|[<>=!~;\s\[])", re.IGNORECASE)
+                for node_name, lines in missing_node_reqs:
+                    with open(node_tmp_req, "w", encoding="utf-8") as wf:
+                        wf.write("\n".join(lines) + "\n")
+                    node_rc = _run_pip(["--no-input", "--upgrade-strategy", "only-if-needed", "-r", node_tmp_req], timeout_s=45)
+                    if node_rc == 0:
+                        continue
+                    print(f"[ComfyUI] ⚠️ 节点 {node_name} 批量依赖安装失败 (rc={node_rc})，改为逐行容错安装...")
+                    for line in lines:
+                        line_rc = _run_pip(["--no-input", "--upgrade-strategy", "only-if-needed", line], timeout_s=25)
+                        if line_rc == 0:
+                            continue
+                        if onnx_gpu_re.match(line):
+                            fb_spec = re.sub(r"onnxruntime-gpu", "onnxruntime", line, count=1, flags=re.IGNORECASE)
+                            print(f"[ComfyUI] ⚠️ {node_name}: {line} 安装失败，尝试回退 {fb_spec}...")
+                            fb_rc = _run_pip(["--no-input", "--upgrade-strategy", "only-if-needed", fb_spec], timeout_s=25)
+                            if fb_rc != 0 and fb_spec.lower() != "onnxruntime":
+                                print(f"[ComfyUI] ⚠️ {node_name}: {fb_spec} 安装失败，尝试回退 onnxruntime...")
+                                fb_rc = _run_pip(["--no-input", "--upgrade-strategy", "only-if-needed", "onnxruntime"], timeout_s=25)
+                            if fb_rc == 0:
+                                continue
+                        print(f"[ComfyUI] ⚠️ 节点 {node_name} 依赖安装失败（已跳过继续）: {line}")
+                        failed_items.append((node_name, line))
+
+        for vcs_line in missing_vcs_reqs:
+            vcs_timeout = 240 if "llama_cpp_python" in vcs_line or "llama-cpp-python" in vcs_line else 25
+            vcs_rc = _run_pip(["--no-input", "--no-deps", vcs_line], timeout_s=vcs_timeout)
+            if vcs_rc != 0:
+                print(f"[ComfyUI] ⚠️ VCS/URL 依赖安装失败（已跳过继续，rc={vcs_rc}）: {vcs_line}")
+                failed_items.append(("vcs", vcs_line))
+    finally:
+        shutil.rmtree(tmp_req_dir, ignore_errors=True)
+
+    # Shared system Python packages were updated: invalidate other ComfyUI profiles' req stamps
+    _invalidate_sibling_req_stamps(stamp_file)
+    with open(stamp_file, "w", encoding="utf-8") as sf:
+        sf.write(digest)
+    if failed_items:
+        print(f"[ComfyUI] ⚠️ 容错依赖恢复完成，共有 {len(failed_items)} 项未能安装（不影响其余节点加载）")
+
+
+def _ensure_qwen21_prompt_optimizer_runtime(comfy_root: str) -> str:
+    """Qwen 2.1 工作区：若已安装 Goohaitools (QwenImagePromptOptimizer)，确保 llama-cpp-python>=0.3.48 (JamePeng CUDA 版) 与 diskcache 就绪。
+    已有满足版本时零开销跳过；绝不用 PyPI CPU 版覆盖已有 CUDA 版；失败不影响 ComfyUI 启动（提示词优化开关默认关闭）。"""
+    import importlib
+    import importlib.metadata
+    cn_dir = os.path.join(comfy_root, "custom_nodes")
+    try:
+        has_goohai = os.path.isdir(cn_dir) and any(
+            "goohai" in d.lower() for d in os.listdir(cn_dir) if os.path.isdir(os.path.join(cn_dir, d))
+        )
+    except OSError:
+        has_goohai = False
+    if not has_goohai:
+        return "skipped_no_goohai"
+
+    def _ver(name: str) -> str:
+        try:
+            return str(importlib.metadata.version(name) or "")
+        except Exception:
+            return ""
+
+    def _ok_llama(v: str) -> bool:
+        if not v:
+            return False
+        try:
+            from packaging.version import Version
+            return Version(v.split("+", 1)[0]) >= Version(str(globals().get("_QWEN21_LLAMA_CPP_MIN_VERSION") or "0.3.48"))
+        except Exception:
+            return True
+
+    llama_v = _ver("llama-cpp-python") or _ver("llama_cpp_python")
+    need_llama = not _ok_llama(llama_v)
+    need_diskcache = not _ver("diskcache")
+    if not need_llama and not need_diskcache:
+        return "ready"
+    attempt_flag = "/tmp/.easycolab_qwen21_llama_cpp_attempted"
+    if os.path.exists(attempt_flag):
+        return "previously_attempted"
+    try:
+        with open(attempt_flag, "w", encoding="utf-8") as af:
+            af.write("1")
+    except OSError:
+        pass
+    status = "ready"
+    if need_diskcache:
+        rc_dc = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-q", "--no-input", "--prefer-binary", "diskcache==5.6.3"],
+            timeout=60,
+            check=False,
+        ).returncode
+        if rc_dc != 0:
+            status = "diskcache_failed"
+    if need_llama:
+        url_fn = globals().get("_jamepeng_llama_cpp_wheel_url")
+        url = url_fn() if callable(url_fn) else ""
+        if not url:
+            print("[ComfyUI Qwen2.1] ⚠️ 当前运行时非 Linux+Py3.13+CUDA13，跳过 llama-cpp-python CUDA 预编译包（仅影响可选的提示词优化节点）")
+            return "llama_cpp_unsupported_runtime"
+        print("[ComfyUI Qwen2.1] 正在安装 JamePeng CUDA 版 llama-cpp-python (提示词优化节点依赖)...")
+        try:
+            rc_l = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-q", "--no-input", "--no-deps", url],
+                timeout=240,
+                check=False,
+            ).returncode
+        except subprocess.TimeoutExpired:
+            rc_l = 124
+        if rc_l != 0:
+            print(f"[ComfyUI Qwen2.1] ⚠️ llama-cpp-python 安装失败 (rc={rc_l})，提示词优化节点不可用，其余功能不受影响")
+            status = "llama_cpp_failed"
+    importlib.invalidate_caches()
+    return status
 
 
 def _ensure_cloudflared_binary() -> str:
-    cf_bin = shutil.which("cloudflared") or "/usr/local/bin/cloudflared"
-    if os.path.isfile(cf_bin) and os.access(cf_bin, os.X_OK):
-        return cf_bin
-    dl_url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
-    os.makedirs(os.path.dirname(cf_bin), exist_ok=True)
-    urllib.request.urlretrieve(dl_url, cf_bin)
-    os.chmod(cf_bin, 0o755)
-    return cf_bin
+    """确保 /usr/local/bin/cloudflared 可执行二进制就绪：优先复用本机或 Drive .runtime_cache，缺失或损坏时原子下载并回存缓存。"""
+    min_valid_bytes = 5 * 1024 * 1024
+    which_cf = shutil.which("cloudflared")
+    target_cf = which_cf or "/usr/local/bin/cloudflared"
 
-
-def stop_comfyui_core(sync_before_stop: bool = True) -> Tuple[bool, str]:
-    with COMFYUI_LOCK:
-        if sync_before_stop and (COMFYUI_STATE.get("is_running") or os.path.isdir("/content/ComfyUI")):
-            sync_comfyui_to_drive_core(quiet=True)
-        for key in ("tunnel_proc", "comfy_proc"):
-            proc = COMFYUI_STATE.get(key)
-            if proc is not None:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=5.0)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-                COMFYUI_STATE[key] = None
-        subprocess.run(["pkill", "-f", "ComfyUI/main.py"], check=False)
-        subprocess.run(["pkill", "-f", "cloudflared.*8188"], check=False)
-        if os.path.exists(_COMFY_STATE_FILE):
-            try:
-                os.remove(_COMFY_STATE_FILE)
-            except Exception:
-                pass
-        _reclaim_transient_gpu_memory()
-        COMFYUI_STATE["is_running"] = False
-        COMFYUI_STATE["is_starting"] = False
-        COMFYUI_STATE["public_url"] = ""
-        COMFYUI_STATE["queue_running"] = 0
-        COMFYUI_STATE["queue_pending"] = 0
-        COMFYUI_STATE["progress"] = 0.0
-        COMFYUI_STATE["status_message"] = "ComfyUI 已停止（节点、模型与工作流已持久化保存至 Google Drive）"
-        print("[ComfyUI] 服务与公网隧道已停止，GPU 显存已回收。")
-        return True, COMFYUI_STATE["status_message"]
-
-
-def start_comfyui_core(unload_existing: bool = False, force_restart: bool = False) -> Tuple[bool, str]:
-    global _COMFY_BG_SYNC_STARTED
-    touch_activity()
-    _try_adopt_running_comfyui()
-    if COMFYUI_STATE["is_starting"]:
-        return True, "ComfyUI 正在部署启动中，请稍候..."
-    if COMFYUI_STATE["is_running"] and COMFYUI_STATE.get("public_url") and not force_restart:
-        return True, f"ComfyUI 已在运行: {COMFYUI_STATE['public_url']}"
-
-    if force_restart and COMFYUI_STATE["is_running"]:
-        stop_comfyui_core(sync_before_stop=True)
-
-    COMFYUI_STATE["is_starting"] = True
-    COMFYUI_STATE["progress"] = 0.06
-    COMFYUI_STATE["status_message"] = "正在初始化 ComfyUI 环境与 Google Drive 持久化目录..."
-
+    drive_cache_cands: List[str] = []
     try:
-        if unload_existing:
-            COMFYUI_STATE["status_message"] = "正在释放现有常驻模型显存，为 ComfyUI 腾出完整 96GB 空间..."
-            unload_model_from_vram_core("all")
+        resolve_safe = globals().get("_resolve_comfyui_paths_safe")
+        if callable(resolve_safe):
+            _, simpai_persist, _, _, _ = resolve_safe("simpai")
+            if simpai_persist:
+                drive_cache_cands.append(os.path.join(simpai_persist, ".runtime_cache", "cloudflared"))
+                drive_parent = os.path.dirname(os.path.abspath(simpai_persist))
+                if drive_parent:
+                    drive_cache_cands.append(os.path.join(drive_parent, "EasyColab_Runtime", "cloudflared"))
+    except Exception:
+        pass
+    for fixed_d in (
+        "/content/drive/MyDrive/EasyColab_Drive/EasyColab_SimpAI/.runtime_cache/cloudflared",
+        "/content/drive/MyDrive/EasyColab_Drive/EasyColab_Runtime/cloudflared",
+        "/content/drive/MyDrive/EasyColab_SimpAI/.runtime_cache/cloudflared",
+        "/content/drive/MyDrive/EasyColab_Runtime/cloudflared",
+    ):
+        drive_cache_cands.append(fixed_d)
 
-        comfy_root, persist_root, mode, label, is_drive = _resolve_comfyui_persistence_paths()
+    def _atomic_install_cf(src_path: str, dst_path: str) -> None:
+        dst_dir = os.path.dirname(os.path.abspath(dst_path))
+        if dst_dir:
+            os.makedirs(dst_dir, exist_ok=True)
+        tmp_dst = dst_path + ".tmp"
+        shutil.copy2(src_path, tmp_dst)
+        os.chmod(tmp_dst, 0o755)
+        os.replace(tmp_dst, dst_path)
 
-        # 1. 若为 rclone 云盘同步模式且本实例首次拉起，先从 Google Drive 高速拉取已持久化的节点、模型与工作流
-        pull_flag = "/tmp/.easycolab_comfy_drive_pulled"
-        if mode == "rclone_drive_sync" and _has_rclone_drive_remote() and not os.path.exists(pull_flag):
-            COMFYUI_STATE["progress"] = 0.14
-            COMFYUI_STATE["status_message"] = "正在从 Google Drive 恢复历史持久化的 ComfyUI 节点、模型与工作流..."
-            print("[ComfyUI] 正在从 Google Drive 同步已保存的节点、模型与工作流...")
-            os.makedirs(persist_root, exist_ok=True)
-            subprocess.run(
-                [
-                    "rclone", "copy",
-                    "easycolab_gdrive:EasyColab_Drive/EasyColab_ComfyUI",
-                    persist_root,
-                    "--transfers", "8",
-                    "--checkers", "16",
-                    "--drive-chunk-size", "64M",
-                ],
-                check=False,
-            )
-            with open(pull_flag, "w") as pf:
-                pf.write("1")
-
-        # 2. 克隆或检查 ComfyUI 主程序 (置于本地高速 NVMe，保证秒级导入)
-        if not os.path.exists(os.path.join(comfy_root, "main.py")):
-            COMFYUI_STATE["progress"] = 0.24
-            COMFYUI_STATE["status_message"] = "正在克隆官方最新 ComfyUI 核心引擎..."
-            print("[ComfyUI] 正在克隆官方最新 ComfyUI 仓库...")
-            subprocess.run(
-                ["git", "clone", "--depth", "1", "https://github.com/comfyanonymous/ComfyUI.git", comfy_root],
-                check=True,
-            )
-            COMFYUI_STATE["progress"] = 0.36
-            COMFYUI_STATE["status_message"] = "正在安装 ComfyUI 核心依赖（保留当前 G4 Blackwell CUDA PyTorch）..."
-            raw_reqs = open(os.path.join(comfy_root, "requirements.txt"), "r", encoding="utf-8").readlines()
-            safe_reqs = [
-                ln.strip() for ln in raw_reqs
-                if ln.strip() and not ln.strip().startswith("#") and not _COMFY_PROTECTED_PIP_PKGS.match(ln)
-            ]
-            tmp_core_req = "/tmp/comfy_core_safe_reqs.txt"
-            with open(tmp_core_req, "w", encoding="utf-8") as wf:
-                wf.write("\n".join(safe_reqs) + "\n")
-            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", tmp_core_req], check=True)
-            subprocess.run(
-                [sys.executable, "-m", "pip", "install", "-q", "gguf", "opencv-python-headless", "imageio-ffmpeg", "gitpython", "toml"],
-                check=False,
-            )
-
-        # 3. 建立 Google Drive 软链体系：models/* 各子目录、user 工作流配置、output 成片输出全部自动软链至持久化根目录
-        COMFYUI_STATE["progress"] = 0.48
-        COMFYUI_STATE["status_message"] = f"正在建立 {label} 目录软链 (models / workflows / output)..."
-        os.makedirs(os.path.join(persist_root, "models"), exist_ok=True)
-        all_model_subdirs = set(COMFY_STANDARD_MODEL_SUBDIRS)
-        for existing_sub in os.listdir(os.path.join(persist_root, "models")):
-            if not existing_sub.startswith(".") and os.path.isdir(os.path.join(persist_root, "models", existing_sub)):
-                all_model_subdirs.add(existing_sub)
-        for sub in sorted(all_model_subdirs):
-            _safe_symlink_dir(
-                os.path.join(persist_root, "models", sub),
-                os.path.join(comfy_root, "models", sub),
-            )
-        _safe_symlink_dir(os.path.join(persist_root, "user"), os.path.join(comfy_root, "user"))
-        _safe_symlink_dir(os.path.join(persist_root, "output"), os.path.join(comfy_root, "output"))
-        _ensure_comfyui_beginner_assets(comfy_root, persist_root)
-
-        # 若云盘中已有任何预置包的全部权重，但缺少中文工作流文件或工作流版本尚未升级至 v2 (修复 widgets_values_named 兼容)，自动重新生成
-        wf_dir_chk = os.path.join(persist_root, "user", "default", "workflows")
-        schema_v2_ok = os.path.isfile(os.path.join(wf_dir_chk, ".easycolab_wf_schema_v2"))
-        for pk in COMFY_PRESET_WORKFLOW_PACKS:
-            if all(
-                os.path.isfile(os.path.join(persist_root, "models", sub, fn))
-                for sub, fn, _, _, _ in pk["models"]
-            ):
-                if (not schema_v2_ok) or (not all(os.path.isfile(os.path.join(wf_dir_chk, w)) for w in pk["workflows"])):
-                    _build_and_install_comfy_preset_workflows(persist_root, [pk["id"]])
-
-        # 4. 恢复已持久化的自定义节点至本地高速 NVMe，并预装 ComfyUI-Manager 与 VideoHelperSuite 视频核心节点
-        COMFYUI_STATE["progress"] = 0.58
-        COMFYUI_STATE["status_message"] = "正在恢复已持久化的自定义节点并配置 ComfyUI-Manager..."
-        cn_local = os.path.join(comfy_root, "custom_nodes")
-        cn_persist = os.path.join(persist_root, "custom_nodes")
-        os.makedirs(cn_local, exist_ok=True)
-        os.makedirs(cn_persist, exist_ok=True)
-
-        for entry in sorted(os.listdir(cn_persist)):
-            if entry.startswith(".") or entry in ("__pycache__", "easycolab_preset_helper"):
-                continue
-            src_p = os.path.join(cn_persist, entry)
-            dst_p = os.path.join(cn_local, entry)
-            if os.path.isdir(src_p) and not os.path.exists(dst_p):
-                if shutil.which("rsync"):
-                    subprocess.run(["rsync", "-a", f"{src_p}/", f"{dst_p}/"], check=False)
-                else:
-                    shutil.copytree(src_p, dst_p, dirs_exist_ok=True)
-
-        # 若 manifest 中记录了节点但目录缺失，自动按 Git URL 补齐
-        manifest_path = os.path.join(persist_root, "custom_nodes_manifest.json")
-        if os.path.exists(manifest_path):
-            try:
-                manifest = json.load(open(manifest_path, "r", encoding="utf-8"))
-                for node_name, meta in manifest.items():
-                    git_url = (meta or {}).get("git_url", "")
-                    dst_p = os.path.join(cn_local, node_name)
-                    if git_url and not os.path.exists(dst_p):
-                        subprocess.run(["git", "clone", "--depth", "1", git_url, dst_p], check=False)
-            except Exception:
-                pass
-
-        default_nodes = [
-            ("ComfyUI-Manager", "https://github.com/ltdrdata/ComfyUI-Manager.git"),
-            ("ComfyUI-VideoHelperSuite", "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git"),
-        ]
-        for node_dir_name, repo_url in default_nodes:
-            target_node_dir = os.path.join(cn_local, node_dir_name)
-            if not os.path.exists(target_node_dir):
-                print(f"[ComfyUI] 正在预装核心插件 {node_dir_name}...")
-                subprocess.run(["git", "clone", "--depth", "1", repo_url, target_node_dir], check=False)
-
-        _ensure_easycolab_comfy_preset_helper(comfy_root, persist_root)
-        _ensure_comfyui_manager_tunnel_config(comfy_root, persist_root)
-
-        COMFYUI_STATE["progress"] = 0.70
-        COMFYUI_STATE["status_message"] = "正在检查并安装已保存自定义节点的 Python 依赖包..."
-        _install_persisted_custom_node_requirements(comfy_root)
-        sync_comfyui_to_drive_core(quiet=True)
-
-        # 5. 启动 ComfyUI 服务进程 (loopback) 并实时镜像输出至 EasyColab 日志面板
-        COMFYUI_STATE["progress"] = 0.80
-        COMFYUI_STATE["status_message"] = "正在拉起 ComfyUI 节点推理引擎 (本地后端)..."
-        subprocess.run(["pkill", "-f", "ComfyUI/main.py"], check=False)
-        subprocess.run(["pkill", "-f", "cloudflared.*8188"], check=False)
-        time.sleep(0.6)
-
-        port = int(COMFYUI_STATE.get("local_port") or COMFY_BACKEND)
-        comfy_cmd = [
-            sys.executable, "-u", os.path.join(comfy_root, "main.py"),
-            "--listen", "127.0.0.1",
-            "--port", str(port),
-            "--preview-method", "auto",
-        ]
-        comfy_proc = subprocess.Popen(
-            comfy_cmd,
-            cwd=comfy_root,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-        )
-        COMFYUI_STATE["comfy_proc"] = comfy_proc
-
-        def _forward_comfy_logs(proc: subprocess.Popen):
-            try:
-                if proc.stdout is None:
+    def _mirror_cf_to_drive(src_cf: str) -> None:
+        for cache_cf in dict.fromkeys(drive_cache_cands):
+            cache_dir_p = os.path.dirname(os.path.abspath(cache_cf))
+            cache_parent = os.path.dirname(cache_dir_p)
+            if cache_parent and os.path.isdir(cache_parent):
+                try:
+                    if os.path.isfile(cache_cf) and os.path.getsize(cache_cf) > min_valid_bytes:
+                        return
+                    _atomic_install_cf(src_cf, cache_cf)
                     return
-                for raw_ln in proc.stdout:
-                    ln = raw_ln.rstrip()
-                    if ln:
-                        print(f"[ComfyUI] {ln}")
-            except Exception:
-                pass
+                except OSError:
+                    pass
 
-        threading.Thread(target=_forward_comfy_logs, args=(comfy_proc,), daemon=True).start()
-
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        ready = False
-        for _ in range(90):
-            if comfy_proc.poll() is not None:
-                raise RuntimeError(f"ComfyUI 启动失败提前退出 (code={comfy_proc.returncode})，请查看右侧运行日志。")
-            try:
-                with opener.open(f"http://127.0.0.1:{port}/system_stats", timeout=1.5) as resp:
-                    if resp.status == 200:
-                        ready = True
+    for cand in dict.fromkeys(p for p in (which_cf, "/usr/local/bin/cloudflared") if p):
+        try:
+            if os.path.isfile(cand) and os.access(cand, os.X_OK) and os.path.getsize(cand) > min_valid_bytes:
+                needs_bg_mirror = False
+                for cache_cf in dict.fromkeys(drive_cache_cands):
+                    cache_parent = os.path.dirname(os.path.dirname(os.path.abspath(cache_cf)))
+                    if cache_parent and os.path.isdir(cache_parent):
+                        if not (os.path.isfile(cache_cf) and os.path.getsize(cache_cf) > min_valid_bytes):
+                            needs_bg_mirror = True
                         break
-            except Exception:
+                if needs_bg_mirror:
+                    threading.Thread(target=_mirror_cf_to_drive, args=(cand,), daemon=True).start()
+                return cand
+        except OSError:
+            pass
+
+    for cache_cf in dict.fromkeys(drive_cache_cands):
+        try:
+            if os.path.isfile(cache_cf) and os.path.getsize(cache_cf) > min_valid_bytes:
+                _atomic_install_cf(cache_cf, target_cf)
+                return target_cf
+        except OSError:
+            pass
+
+    dl_url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
+    dst_dir = os.path.dirname(os.path.abspath(target_cf))
+    if dst_dir:
+        os.makedirs(dst_dir, exist_ok=True)
+    tmp_dl = target_cf + ".tmp"
+    try:
+        with urllib.request.urlopen(dl_url, timeout=30) as resp, open(tmp_dl, "wb") as wf:
+            shutil.copyfileobj(resp, wf, length=262144)
+        if not os.path.isfile(tmp_dl) or os.path.getsize(tmp_dl) <= min_valid_bytes:
+            raise RuntimeError("downloaded cloudflared binary is incomplete or corrupt")
+        os.chmod(tmp_dl, 0o755)
+        os.replace(tmp_dl, target_cf)
+    except Exception:
+        if os.path.exists(tmp_dl):
+            try:
+                os.remove(tmp_dl)
+            except OSError:
                 pass
-            time.sleep(1.0)
+        raise
 
-        if not ready:
-            raise RuntimeError("等待 ComfyUI 本地后端端口 就绪超时，请查看右侧运行日志。")
+    for cache_cf in dict.fromkeys(drive_cache_cands):
+        cache_root = os.path.dirname(os.path.dirname(os.path.abspath(cache_cf)))
+        if cache_root and os.path.isdir(cache_root):
+            try:
+                _atomic_install_cf(target_cf, cache_cf)
+                break
+            except OSError:
+                pass
+    return target_cf
 
-        # 6. 启动 Cloudflare WebSocket 高速公网隧道
-        COMFYUI_STATE["progress"] = 0.92
-        COMFYUI_STATE["status_message"] = "ComfyUI 内核已就绪，正在建立 Cloudflare 高速全屏画布隧道..."
+
+def _start_comfy_public_tunnel(local_port: int = COMFY_INGRESS) -> Tuple[str, Any, Any]:
+    """默认优先使用 Cloudflare http2 边缘隧道以提升大图上传下载速率；失败时自动回退至 Gradio FRP 隧道。"""
+    import secrets
+    from pathlib import Path
+    import httpx
+    from gradio import networking as gr_net
+    from gradio import tunneling as gr_tun
+
+    def _start_cloudflared_tunnel() -> Tuple[str, Any, Any]:
         cf_bin = _ensure_cloudflared_binary()
         tunnel_proc = subprocess.Popen(
-            [cf_bin, "tunnel", "--url", f"http://127.0.0.1:{COMFY_INGRESS}", "--no-autoupdate"],
+            [cf_bin, "tunnel", "--protocol", "http2", "--url", f"http://127.0.0.1:{int(local_port)}", "--no-autoupdate"],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             bufsize=1,
         )
-        COMFYUI_STATE["tunnel_proc"] = tunnel_proc
-
         cf_url_box: List[str] = [""]
+        recent_logs: List[str] = []
+        url_event = threading.Event()
+        reg_event = threading.Event()
+        eof_event = threading.Event()
         cf_re = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
 
         def _watch_cf_logs(proc: subprocess.Popen):
@@ -7264,49 +12172,9951 @@ def start_comfyui_core(unload_existing: bool = False, force_restart: bool = Fals
                 if proc.stdout is None:
                     return
                 for raw_ln in proc.stdout:
-                    m = cf_re.search(raw_ln)
+                    ln_str = str(raw_ln or "").strip()
+                    if ln_str:
+                        recent_logs.append(ln_str)
+                        if len(recent_logs) > 12:
+                            del recent_logs[0]
+                        if "registered tunnel connection" in ln_str.lower():
+                            reg_event.set()
+                    m = cf_re.search(ln_str)
                     if m and not cf_url_box[0]:
                         cf_url_box[0] = m.group(0)
+                        url_event.set()
+            except Exception:
+                pass
+            finally:
+                eof_event.set()
+
+        threading.Thread(target=_watch_cf_logs, args=(tunnel_proc,), daemon=True).start()
+        for _ in range(120):
+            if url_event.is_set() or eof_event.is_set():
+                break
+            poll_fn = getattr(tunnel_proc, "poll", None)
+            if callable(poll_fn) and poll_fn() is not None:
+                break
+            time.sleep(0.25)
+
+        if not cf_url_box[0]:
+            try:
+                tunnel_proc.terminate()
+            except Exception:
+                pass
+            tail_hint = f" ({'; '.join(recent_logs[-3:])})" if recent_logs else ""
+            raise RuntimeError(f"Cloudflare 隧道启动未返回有效地址{tail_hint}")
+
+        # 等待 edge 连接完成注册（mock stdout 立即 EOF 时毫秒级放行，真实进程最多等 10s）
+        for _ in range(50):
+            if reg_event.is_set() or eof_event.is_set():
+                break
+            poll_fn = getattr(tunnel_proc, "poll", None)
+            if callable(poll_fn) and poll_fn() is not None:
+                break
+            time.sleep(0.2)
+
+        is_real_proc = isinstance(subprocess.Popen, type) and isinstance(tunnel_proc, subprocess.Popen)
+        force_probe = os.environ.get("EASYCOLAB_FORCE_TUNNEL_EDGE_PROBE") == "1"
+        skip_probe = os.environ.get("EASYCOLAB_SKIP_TUNNEL_EDGE_PROBE") == "1"
+        if (is_real_proc or force_probe) and not skip_probe:
+            if is_real_proc:
+                poll_fn = getattr(tunnel_proc, "poll", None)
+                if callable(poll_fn) and poll_fn() is not None:
+                    raise RuntimeError("Cloudflare 隧道进程在边缘探活期间提前退出")
+                # 等待 quick-tunnel 权威 DNS 记录传播，避免 Colab 容器在 t=0s 首探触发 NXDOMAIN 负缓存
+                time.sleep(2.5)
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            probe_url = cf_url_box[0].rstrip("/") + "/"
+            edge_ok = False
+            for attempt in range(12):
+                poll_fn = getattr(tunnel_proc, "poll", None)
+                if callable(poll_fn) and poll_fn() is not None:
+                    raise RuntimeError("Cloudflare 隧道进程在边缘探活期间提前退出")
+                try:
+                    with opener.open(urllib.request.Request(probe_url, method="GET"), timeout=4.0) as pr:
+                        if getattr(pr, "status", 0) in (200, 302, 307, 401, 403):
+                            edge_ok = True
+                            break
+                except urllib.error.HTTPError as he:
+                    if getattr(he, "code", 0) in (200, 302, 307, 401, 403):
+                        edge_ok = True
+                        break
+                    if getattr(he, "code", 0) not in (502, 503, 521, 522, 530):
+                        edge_ok = True
+                        break
+                except (urllib.error.URLError, OSError):
+                    pass
+                if attempt < 11:
+                    time.sleep(1.5)
+            if not edge_ok:
+                print("[Tunnel] ⚠️ Cloudflare 边缘探活未在 12 次内就绪，仍返回地址（客户端代理将自动 DoH/重试兜底）")
+        return cf_url_box[0], None, tunnel_proc
+
+    def _start_gradio_frp_tunnel() -> Tuple[str, Any, Any]:
+        tunnel_obj = None
+        try:
+            share_addr = getattr(gr_net, "GRADIO_SHARE_SERVER_ADDRESS", None)
+            cert_path = None
+            if share_addr is None:
+                resp = httpx.get(gr_net.GRADIO_API_SERVER, timeout=20.0)
+                resp.raise_for_status()
+                payload = resp.json()[0]
+                remote_host = str(payload["host"])
+                remote_port = int(payload["port"])
+                cert_target = Path(gr_net.CERTIFICATE_PATH)
+                cert_target.parent.mkdir(parents=True, exist_ok=True)
+                cert_target.write_text(str(payload["root_ca"]), encoding="utf-8")
+                cert_path = str(cert_target)
+            else:
+                host_s, port_s = str(share_addr).split(":", 1)
+                remote_host, remote_port = host_s, int(port_s)
+
+            tunnel_obj = gr_tun.Tunnel(
+                remote_host,
+                remote_port,
+                "127.0.0.1",
+                int(local_port),
+                secrets.token_urlsafe(24),
+                cert_path,
+            )
+            raw_url = str(tunnel_obj.start_tunnel() or "").strip()
+            if raw_url:
+                https_url = urllib.parse.urlsplit(raw_url)._replace(scheme="https").geturl()
+                if https_url.startswith("https://"):
+                    return https_url, tunnel_obj, getattr(tunnel_obj, "proc", None)
+            raise RuntimeError("Gradio FRP 未返回有效 HTTPS 隧道地址")
+        except Exception:
+            if tunnel_obj is not None:
+                try:
+                    tunnel_obj.kill()
+                except Exception:
+                    pass
+            raise
+
+    pref = os.environ.get("EASYCOLAB_TUNNEL_PROVIDER", "cloudflare").strip().lower()
+    if pref == "gradio":
+        try:
+            return _start_gradio_frp_tunnel()
+        except Exception as exc:
+            print(f"[ComfyUI] Gradio FRP 隧道建立未成功 ({exc})，自动回退 Cloudflare http2 隧道...")
+            try:
+                return _start_cloudflared_tunnel()
+            except Exception:
+                raise RuntimeError("未能获取公网画布隧道地址，请重试。")
+
+    try:
+        return _start_cloudflared_tunnel()
+    except Exception as cf_exc:
+        print(f"[ComfyUI] Cloudflare http2 隧道建立未成功 ({cf_exc})，自动回退 Gradio FRP 隧道...")
+        try:
+            return _start_gradio_frp_tunnel()
+        except Exception:
+            raise RuntimeError("未能获取公网画布隧道地址，请重试。")
+
+
+def _is_loopback_port_open(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def _is_loopback_port_actively_open(port: int) -> bool:
+    """Return True iff loopback port accepts TCP AND is not held solely by unkillable D-state ghost threads."""
+    p = int(port)
+    open_fn = globals().get("_is_loopback_port_open")
+    if not callable(open_fn) or not open_fn(p):
+        return False
+    classify_fn = globals().get("_classify_port_holders")
+    if callable(classify_fn):
+        try:
+            info = classify_fn((p,)).get(p) or {}
+            if info.get("d_state_pids") and not info.get("killable_pids"):
+                return False
+        except Exception:
+            pass
+    return True
+
+
+def _kill_orphaned_frpc_for_ports(ingress_ports: Any) -> None:
+    """Best-effort cleanup of orphaned Gradio frpc tunnels targeting ComfyUI/SimpAI/Forge ingress ports (never 7860)."""
+    gradio_ing = int(globals().get("GRADIO_INGRESS") or 7860)
+    target_ports = [int(p) for p in ingress_ports if int(p) and int(p) != gradio_ing]
+    for p in target_ports:
+        subprocess.run(["pkill", "-f", f"frpc.*{p}"], check=False)
+
+
+def _ensure_comfyui_port_released(port: int, wait_s: float = 8.0) -> bool:
+    import signal
+    comfy_def = int(globals().get("COMFY_BACKEND") or 28188)
+    ports_to_check = tuple(sorted({int(port), comfy_def}))
+    patterns = (
+        "ComfyUI/main.py",
+        "ComfyUI_h3/main.py",
+        "ComfyUI_qwen21/main.py",
+        "ComfyUI_allinone/main.py",
+        r"ComfyUI_[A-Za-z0-9_-]+/main\.py",
+        "cloudflared.*8188",
+    )
+    for pat in patterns:
+        subprocess.run(["pkill", "-f", pat], check=False)
+    kill_frpc_fn = globals().get("_kill_orphaned_frpc_for_ports")
+    if callable(kill_frpc_fn):
+        kill_frpc_fn((int(globals().get("COMFY_INGRESS") or 8188),))
+
+    find_pids_fn = globals().get("_find_pids_holding_tcp_ports")
+    bindable_fn = globals().get("_is_port_bindable")
+
+    def _kill_holders(sig: int) -> None:
+        if not callable(find_pids_fn):
+            return
+        try:
+            holders = find_pids_fn(ports_to_check)
+        except Exception:
+            return
+        signaled = set()
+        for p in ports_to_check:
+            for pid_val in holders.get(p, []):
+                if pid_val in signaled:
+                    continue
+                signaled.add(pid_val)
+                try:
+                    os.kill(pid_val, sig)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+
+    def _all_clear() -> bool:
+        for p in ports_to_check:
+            if _is_loopback_port_open(p):
+                return False
+            if callable(bindable_fn) and not bindable_fn(p):
+                return False
+        return True
+
+    def _kernel_wait_ports() -> List[int]:
+        if any(_is_loopback_port_open(p) for p in ports_to_check):
+            return []
+        holders: Dict[int, List[int]] = {}
+        if callable(find_pids_fn):
+            try:
+                holders = find_pids_fn(ports_to_check) or {}
+            except Exception:
+                holders = {}
+        cls_fn = globals().get("_classify_port_holders")
+        cls_map: Dict[int, Dict[str, Any]] = {}
+        if callable(cls_fn):
+            try:
+                cls_map = cls_fn(ports_to_check) or {}
+            except Exception:
+                cls_map = {}
+        blocked: List[int] = []
+        for p in ports_to_check:
+            info = cls_map.get(p, {})
+            if holders.get(p) or info.get("pids") or info.get("d_state_pids"):
+                return []
+            if callable(bindable_fn) and not bindable_fn(p):
+                blocked.append(p)
+        return blocked
+
+    def _short_circuit_kernel_wait(blocked: List[int]) -> Optional[bool]:
+        if not blocked:
+            return None
+        time.sleep(0.25)
+        if _all_clear():
+            return True
+        blocked2 = _kernel_wait_ports()
+        if not blocked2:
+            return None
+        ports_txt = ",".join(str(p) for p in blocked2)
+        print(f"[ComfyUI] 端口 {ports_txt} 监听与进程已退出（仅内核 TIME_WAIT/FIN_WAIT2 残留），跳过无效阻塞等待")
+        return False
+
+    if _all_clear():
+        return True
+    kw_res = _short_circuit_kernel_wait(_kernel_wait_ports())
+    if kw_res is not None:
+        return kw_res
+
+    _kill_holders(signal.SIGTERM)
+    deadline = time.time() + float(wait_s)
+    while time.time() < deadline:
+        if _all_clear():
+            return True
+        kw_res = _short_circuit_kernel_wait(_kernel_wait_ports())
+        if kw_res is not None:
+            return kw_res
+        time.sleep(0.4)
+
+    for pat in patterns:
+        subprocess.run(["pkill", "-9", "-f", pat], check=False)
+    _kill_holders(signal.SIGKILL)
+    if sys.platform.startswith("linux") and shutil.which("fuser"):
+        for p in ports_to_check:
+            if _is_loopback_port_open(p) or (callable(bindable_fn) and not bindable_fn(p)):
+                subprocess.run(["fuser", "-k", f"{int(p)}/tcp"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    recheck_deadline = time.time() + 2.0
+    while time.time() < recheck_deadline:
+        if _all_clear():
+            return True
+        kw_res = _short_circuit_kernel_wait(_kernel_wait_ports())
+        if kw_res is not None:
+            return kw_res
+        time.sleep(0.25)
+    return _all_clear()
+
+
+def stop_comfyui_core(
+    sync_before_stop: bool = True,
+    _clear_starting: bool = True,
+    *,
+    sync_timeout_s: Optional[float] = None,
+    flush_wait_s: Optional[float] = None,
+    _bump_seq: bool = True,
+    _sync_profile: Optional[str] = None,
+) -> Tuple[bool, str]:
+    import inspect
+    with COMFYUI_LOCK:
+        if _bump_seq:
+            bump_fn = globals().get("_bump_workspace_switch_seq")
+            if callable(bump_fn):
+                bump_fn(switching=True)
+
+        stop_tailers_fn = globals().get("_stop_all_log_tailers")
+        if callable(stop_tailers_fn):
+            stop_tailers_fn()
+
+        # Cancel any in-flight model prewarm so it won't race teardown/switch
+        pw_lock = globals().get("_PREWARM_LOCK")
+        if pw_lock is not None:
+            with pw_lock:
+                globals()["_PREWARM_TOKEN"] = int(globals().get("_PREWARM_TOKEN") or 0) + 1
+                globals()["_PREWARM_ACTIVE_PROFILE"] = ""
+                globals()["_PREWARM_ACTIVE_PERSIST_ROOT"] = ""
+                globals()["_PREWARM_ACTIVE_GROUPS"] = None
+        elif "_PREWARM_TOKEN" in globals():
+            globals()["_PREWARM_TOKEN"] = int(globals().get("_PREWARM_TOKEN") or 0) + 1
+
+        get_prof = globals().get("_get_active_comfy_profile")
+        norm_fn = globals().get("_normalize_comfy_profile")
+        if _sync_profile is not None:
+            cur_prof = norm_fn(_sync_profile) if callable(norm_fn) else str(_sync_profile).strip().lower()
+        else:
+            cur_prof = get_prof() if callable(get_prof) else str(COMFYUI_STATE.get("active_profile") or "sdxl")
+
+        resolve_safe = globals().get("_resolve_comfyui_paths_safe")
+        if callable(resolve_safe):
+            comfy_root_cur, _, _, _, _ = resolve_safe(cur_prof)
+        else:
+            comfy_root_cur, _, _, _, _ = _resolve_comfyui_persistence_paths()
+
+        def _port_active_non_ghost(p: int) -> bool:
+            act_fn = globals().get("_is_loopback_port_actively_open")
+            if callable(act_fn):
+                return bool(act_fn(p))
+            if not _is_loopback_port_open(p):
+                return False
+            cls_fn = globals().get("_classify_port_holders")
+            if callable(cls_fn):
+                try:
+                    info = cls_fn((int(p),)).get(int(p)) or {}
+                    if info.get("d_state_pids") and not info.get("killable_pids"):
+                        return False
+                except Exception:
+                    pass
+            return True
+
+        simpai_check_ports = {
+            int(globals().get("SIMPAI_BACKEND") or 28186),
+            int(COMFYUI_STATE.get("actual_simpai_main_port") or globals().get("SIMPAI_BACKEND") or 28186),
+            int(COMFYUI_STATE.get("actual_simpai_comfy_port") or globals().get("SIMPAI_COMFY_BACKEND") or 8187),
+            int(globals().get("SIMPAI_COMFY_BACKEND") or 8187),
+            int(COMFYUI_STATE.get("actual_forge_port") or globals().get("FORGE_BACKEND") or 27861),
+            int(globals().get("FORGE_BACKEND") or 27861),
+        }
+        if cur_prof == "simpai" and COMFYUI_STATE.get("local_port"):
+            simpai_check_ports.add(int(COMFYUI_STATE["local_port"]))
+        simpai_ports_open = any(_port_active_non_ghost(p) for p in sorted(simpai_check_ports))
+        simpai_st = globals().get("SIMPAI_STATE")
+        is_simpai_active = (
+            cur_prof == "simpai"
+            or os.path.basename(os.path.abspath(comfy_root_cur)) == "SimpAI_Studio"
+            or simpai_ports_open
+            or (isinstance(simpai_st, dict) and (
+                bool(simpai_st.get("forge_neo_running"))
+                or bool(simpai_st.get("comfy_public_url"))
+                or simpai_st.get("forge_proc") is not None
+            ))
+        )
+
+        eff_sync_t = float(sync_timeout_s) if sync_timeout_s is not None else 15.0
+        eff_flush = float(flush_wait_s) if flush_wait_s is not None else min(8.0, eff_sync_t * 0.5)
+        eff_wait_busy = min(6.0, eff_sync_t * 0.4)
+
+        # 1. For ComfyUI profiles, run bounded Drive sync BEFORE tearing down if requested
+        if sync_before_stop and cur_prof != "simpai" and (
+            COMFYUI_STATE.get("is_running")
+            or os.path.isdir(comfy_root_cur)
+            or os.path.isdir("/content/ComfyUI")
+            or os.path.isdir("/content/ComfyUI_h3")
+            or os.path.isdir("/content/ComfyUI_qwen21")
+            or os.path.isdir("/content/ComfyUI_allinone")
+        ):
+            sync_fn = globals().get("sync_comfyui_to_drive_core")
+            if callable(sync_fn):
+                s_kwargs: Dict[str, Any] = {"quiet": True}
+                try:
+                    sp = inspect.signature(sync_fn).parameters
+                    if "flush_wait_s" in sp:
+                        s_kwargs["flush_wait_s"] = eff_flush
+                    if "profile" in sp:
+                        s_kwargs["profile"] = cur_prof
+                    if "wait_if_busy_s" in sp:
+                        s_kwargs["wait_if_busy_s"] = eff_wait_busy
+                    if "timeout_s" in sp:
+                        s_kwargs["timeout_s"] = eff_sync_t
+                except (TypeError, ValueError):
+                    pass
+                sync_fn(**s_kwargs)
+
+        # 2. ALWAYS clean up BOTH SimpAI (main + comfyd + Forge Neo + tunnels) AND ComfyUI (proc + tunnels + ports)
+        stop_forge_fn = globals().get("stop_forge_neo_core")
+        if callable(stop_forge_fn):
+            try:
+                stop_forge_fn()
             except Exception:
                 pass
 
-        threading.Thread(target=_watch_cf_logs, args=(tunnel_proc,), daemon=True).start()
-        for _ in range(45):
-            if cf_url_box[0]:
+        tunnel_obj = COMFYUI_STATE.get("tunnel_obj")
+        if tunnel_obj is not None:
+            try:
+                tunnel_obj.kill()
+            except Exception:
+                pass
+            COMFYUI_STATE["tunnel_obj"] = None
+
+        term_pg_fn = globals().get("_terminate_proc_group")
+        for key in ("tunnel_proc", "comfy_proc"):
+            proc = COMFYUI_STATE.get(key)
+            if proc is not None:
+                if callable(term_pg_fn):
+                    term_pg_fn(proc, wait_s=4.0)
+                else:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=4.0)
+                    except Exception:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=2.0)
+                        except Exception:
+                            pass
+                COMFYUI_STATE[key] = None
+
+        stop_sp_fn = globals().get("_stop_simpai_processes_and_ports")
+        if callable(stop_sp_fn):
+            try:
+                stop_sp_fn()
+            except Exception:
+                pass
+
+        comfy_port = int(COMFYUI_STATE.get("local_port") or COMFY_BACKEND)
+        if comfy_port == int(globals().get("SIMPAI_BACKEND") or 28186):
+            comfy_port = int(COMFY_BACKEND)
+        _ensure_comfyui_port_released(comfy_port, wait_s=6.0)
+
+        # 3. For SimpAI, sync SQLite WAL state cleanly AFTER stopping SimpAI processes
+        if sync_before_stop and is_simpai_active:
+            simpai_sync = globals().get("_sync_simpai_state_to_drive")
+            if callable(simpai_sync):
+                sp_sync_kw: Dict[str, Any] = {
+                    "stop_first": False,
+                    "quiet": True,
+                    "flush_wait_s": float(flush_wait_s) if flush_wait_s is not None else min(10.0, eff_sync_t),
+                }
+                try:
+                    sp_p = inspect.signature(simpai_sync).parameters
+                    if "wait_if_busy_s" in sp_p:
+                        sp_sync_kw["wait_if_busy_s"] = eff_wait_busy
+                    if "timeout_s" in sp_p:
+                        sp_sync_kw["timeout_s"] = eff_sync_t
+                except (TypeError, ValueError):
+                    pass
+                simpai_sync(**sp_sync_kw)
+
+        if os.path.exists(_COMFY_STATE_FILE):
+            try:
+                os.remove(_COMFY_STATE_FILE)
+            except Exception:
+                pass
+        _reclaim_transient_gpu_memory()
+
+        clear_fn = globals().get("_clear_stale_workspace_runtime_state")
+        if callable(clear_fn):
+            clear_fn(clear_starting=_clear_starting, reset_local_port=True)
+        else:
+            COMFYUI_STATE["is_running"] = False
+            if _clear_starting:
+                COMFYUI_STATE["is_starting"] = False
+            COMFYUI_STATE["prewarm_state"] = "idle"
+            COMFYUI_STATE["prewarm_message"] = ""
+            COMFYUI_STATE["public_url"] = ""
+            COMFYUI_STATE["local_port"] = int(globals().get("COMFY_BACKEND") or 28188)
+            COMFYUI_STATE["simpai_comfy_ready"] = False
+            COMFYUI_STATE["queue_running"] = 0
+            COMFYUI_STATE["queue_pending"] = 0
+            COMFYUI_STATE["progress"] = 0.0
+            COMFYUI_STATE["last_history_count"] = 0
+            if isinstance(simpai_st, dict):
+                simpai_st["comfy_public_url"] = ""
+
+        if _bump_seq:
+            COMFYUI_STATE["is_switching"] = False
+        bump_st = globals().get("_bump_workspace_status_seq")
+        if callable(bump_st):
+            bump_st()
+
+        if is_simpai_active:
+            COMFYUI_STATE["status_message"] = "SimpAI 全能工作台已停止（用户状态、SQLite 与输出已安全同步至 Google Drive）"
+            print("[SimpAI] 服务、内置 ComfyD、Forge Neo 与公网隧道已停止并完成云盘同步。")
+        else:
+            COMFYUI_STATE["status_message"] = "ComfyUI 已停止（节点、模型与工作流已持久化保存至 Google Drive）"
+            print("[ComfyUI] 服务与公网隧道已停止，GPU 显存已回收。")
+        return True, COMFYUI_STATE["status_message"]
+
+
+_PREWARM_LOCK = threading.Lock()
+_PREWARM_TOKEN = 0
+_PREWARM_ACTIVE_PROFILE = ""
+_PREWARM_ACTIVE_PERSIST_ROOT = ""
+_PREWARM_ACTIVE_GROUPS: Optional[List[str]] = None
+_PREWARM_ACTIVE_THREAD: Optional[threading.Thread] = None
+
+ALLINONE_PREWARM_GROUP_ORDER: Tuple[str, ...] = ("qwen21", "sdxl", "h3_image", "h3_video")
+ALLINONE_PREWARM_GROUP_LABELS_ZH: Dict[str, str] = {
+    "qwen21": "Qwen 2.1",
+    "sdxl": "SDXL",
+    "h3_image": "H3 图像",
+    "h3_video": "H3 视频",
+}
+_ALLINONE_PREWARM_GROUP_ALIASES: Dict[str, str] = {
+    "qwen": "qwen21",
+    "qwen2.1": "qwen21",
+    "qwen21": "qwen21",
+    "qwen2_1": "qwen21",
+    "qwen_21": "qwen21",
+    "qwen-21": "qwen21",
+    "qwen_2.1": "qwen21",
+    "qwen-2.1": "qwen21",
+    "sdxl": "sdxl",
+    "wai": "sdxl",
+    "h3": "h3_image",
+    "h3_image": "h3_image",
+    "h3-image": "h3_image",
+    "h3image": "h3_image",
+    "h3_video": "h3_video",
+    "h3-video": "h3_video",
+    "h3video": "h3_video",
+}
+
+
+def _normalize_allinone_prewarm_groups(raw: Any) -> Optional[List[str]]:
+    """规范化 All-in-One 手动预热模型组；None 表示未指定，'none'/空串/[] 表示明确不预热，其余按标准顺序去重。"""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped or stripped.lower() in ("none", "null"):
+            return []
+        tokens = [tok.strip().lower() for tok in stripped.split(",")]
+    elif isinstance(raw, (list, tuple, set)):
+        tokens = [str(item or "").strip().lower() for item in raw]
+    else:
+        tok = str(raw or "").strip().lower()
+        if not tok or tok in ("none", "null"):
+            return []
+        tokens = [tok]
+
+    alias_map = globals().get("_ALLINONE_PREWARM_GROUP_ALIASES") or {
+        "qwen": "qwen21", "qwen2.1": "qwen21", "qwen21": "qwen21",
+        "sdxl": "sdxl", "wai": "sdxl",
+        "h3": "h3_image", "h3_image": "h3_image", "h3-image": "h3_image", "h3image": "h3_image",
+        "h3_video": "h3_video", "h3-video": "h3_video", "h3video": "h3_video",
+    }
+    order = globals().get("ALLINONE_PREWARM_GROUP_ORDER") or ("qwen21", "sdxl", "h3_image", "h3_video")
+    picked = set()
+    for tok in tokens:
+        if not tok or tok in ("none", "null"):
+            continue
+        mapped = alias_map.get(tok)
+        if mapped:
+            picked.add(mapped)
+    return [g for g in order if g in picked]
+
+
+COMFY_FAST_MODEL_CACHE_ROOT = "/content/easycolab_fast_models"
+COMFY_FAST_MODEL_SHM_ROOT = "/dev/shm/easycolab_fast_models"
+COMFY_FAST_MODEL_SUBDIRS = (
+    "checkpoints",
+    "diffusion_models",
+    "unet",
+    "text_encoders",
+    "vae",
+    "loras",
+    "controlnet",
+    "clip",
+    "upscale_models",
+    "LLM",
+)
+
+
+def _detect_gpu_vram_gb() -> float:
+    """探测当前 GPU 总显存 (GiB)；优先 PyTorch CUDA，回退 nvidia-smi，不可用时返回 0.0。"""
+    try:
+        import torch
+        if torch.cuda.is_available():
+            props = torch.cuda.get_device_properties(0)
+            total_mem = float(getattr(props, "total_memory", 0) or 0)
+            if total_mem > 0:
+                return total_mem / (1024 ** 3)
+    except Exception:
+        pass
+    try:
+        res = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout:
+            for line in res.stdout.splitlines():
+                tok = line.strip().split(",")[0].strip()
+                if not tok:
+                    continue
+                try:
+                    mib = float(tok.split()[0])
+                except (TypeError, ValueError):
+                    continue
+                if mib > 0:
+                    return mib / 1024.0
+    except Exception:
+        pass
+    return 0.0
+
+
+def _detect_host_ram_gb() -> float:
+    """读取 /proc/meminfo MemTotal (KiB -> GiB)；不可用时返回 0.0。"""
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        kb = float(parts[1])
+                        if kb > 0:
+                            return kb / (1024 ** 2)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _select_h3_gpu_tier(vram_gb: Optional[float] = None) -> str:
+    """根据 GPU 显存选择 H3 默认模型与工作流档位 (>=70 GiB 用 ultra_vram_bf16，>=36 GiB 用 high_vram_int8，其余用 vram_24g_q4)。"""
+    if vram_gb is None:
+        det_fn = globals().get("_detect_gpu_vram_gb")
+        vram = float(det_fn() or 0.0) if callable(det_fn) else 0.0
+    else:
+        vram = float(vram_gb)
+    if vram >= 70.0:
+        return "ultra_vram_bf16"
+    if vram >= 36.0:
+        return "high_vram_int8"
+    return "vram_24g_q4"
+
+
+COMFY_BUILTIN_H3_HF_MIRRORS: Dict[str, Dict[str, Any]] = {
+    "vae/minimax_h3_image_vae_fp16.safetensors": {
+        "hf_repo": "Comfy-Org/MiniMax-H3-Image",
+        "hf_filename": "vae/minimax_h3_image_vae_fp16.safetensors",
+        "is_public": True,
+        "expected_size": 1168505312,
+        "expected_sha256": "d80e9c2e5cfc9844869961ff5a58c9a9e52182df6bfb30b26018dd7f348721af",
+    },
+    "diffusion_models/MiniMax-H3-Image-Pruned-Q4_K_M.gguf": {
+        "hf_repo": "Abiray/MiniMax-H3-Image-GGUF",
+        "hf_filename": "MiniMax-H3-Image-Pruned-Q4_K_M.gguf",
+        "is_public": True,
+        "expected_size": 11573106304,
+        "expected_sha256": "e545379320e533f9d60e2d831a9489d94889158e88cd681ea7940da47882015f",
+    },
+    "diffusion_models/MiniMax-H3-Image-Pruned-Q5_K_M.gguf": {
+        "hf_repo": "Abiray/MiniMax-H3-Image-GGUF",
+        "hf_filename": "MiniMax-H3-Image-Pruned-Q5_K_M.gguf",
+        "is_public": True,
+        "expected_size": 14077892224,
+        "expected_sha256": "f4e139d7aa5cd67727b6645a5b1c17d1c931f7289d46a3b1ea183d7a9b8ce44b",
+    },
+    "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors": {
+        "hf_repo": "Comfy-Org/MiniMax-H3-Image",
+        "hf_filename": "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors",
+        "is_public": True,
+        "expected_size": 20979314802,
+        "expected_sha256": "83eb140f1ff95c068f8a6886e6d3f3d0d4ab2e07bb2fe6d2ef992a51146ee622",
+    },
+    "diffusion_models/minimax_h3_image_pruned_bf16.safetensors": {
+        "hf_repo": "Comfy-Org/MiniMax-H3-Image",
+        "hf_filename": "diffusion_models/minimax_h3_image_pruned_bf16.safetensors",
+        "is_public": True,
+        "expected_size": 40234657162,
+        "expected_sha256": "a767f5325db019588b3491a93d80288d336c826a7aeb87bec67675e554367222",
+    },
+    "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors": {
+        "hf_repo": "Comfy-Org/MiniMax-H3-Image",
+        "hf_filename": "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "is_public": True,
+        "expected_size": 27141342152,
+        "expected_sha256": "bc2ced0fbea64757fa9acddccfc0b3f4819d1dcf1da6c124d690d368be283923",
+    },
+    "text_encoders/qwen3vl_32b_heretic_minimax_h3_nvfp4.safetensors": {
+        "hf_repo": "Momoking/Qwen3-VL-32B-Heretic-MiniMax-H3-NVFP4",
+        "hf_filename": "qwen3vl_32b_heretic_minimax_h3_nvfp4.safetensors",
+        "is_public": True,
+        "expected_size": 15683129587,
+        "expected_sha256": "a166c7bbbe66a22065159e478335fee4a633c4a3e3bb34c8e8ac4cc91bf4996f",
+    },
+    "text_encoders/qwen3vl_32b_minimax_h3_ultra_uncensored_heretic_int8_convrot.safetensors": {
+        "hf_repo": "OTMFLY/Qwen3-VL-32B-Ultra-Heretic-MiniMax-H3-ComfyUI-INT8-ConvRot",
+        "hf_filename": "qwen3vl_32b_minimax_h3_ultra_uncensored_heretic_int8_convrot.safetensors",
+        "is_public": True,
+        "expected_size": 26363476151,
+        "expected_sha256": "d84547412144b7c50a6ec77437a889b869d3ace88da77ef1775d3d2a4901c192",
+    },
+    "diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors": {
+        "hf_repo": "Comfy-Org/MiniMax-H3",
+        "hf_filename": "diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors",
+        "is_public": True,
+        "expected_size": 40225724176,
+        "expected_sha256": "a32572fb90b5508b201ec7c2eddcc184b13ddfd3c6f6d2cf06a0b46535d541b4",
+    },
+    "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors": {
+        "hf_repo": "Comfy-Org/MiniMax-H3",
+        "hf_filename": "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "is_public": True,
+        "expected_size": 20970379616,
+        "expected_sha256": "e889202c41dafb67b10d67b97f0d8541508036a6090af23425a5c2615d03c47a",
+    },
+    "diffusion_models/minimax_h3_fl2va_pruned_w6a8.safetensors": {
+        "hf_repo": "Comfy-Org/MiniMax-H3",
+        "hf_filename": "diffusion_models/minimax_h3_fl2va_pruned_w6a8.safetensors",
+        "is_public": True,
+        "expected_size": 15983746636,
+        "expected_sha256": "ecb48c93ae9eb333080d2ff4429d366d40c8d5b0fdfd5058aaf4c192e461617a",
+    },
+    "vae/minimax_h3_video_vae_fp16.safetensors": {
+        "hf_repo": "Comfy-Org/MiniMax-H3",
+        "hf_filename": "vae/minimax_h3_video_vae_fp16.safetensors",
+        "is_public": True,
+        "expected_size": 5207808496,
+        "expected_sha256": "7c1f131492e7eddacaac9069a61b81bdd39de5cc96561e677c5eab1cdce5e522",
+    },
+    "vae/minimax_h3_video_vae_int8_convrot.safetensors": {
+        "hf_repo": "Comfy-Org/MiniMax-H3",
+        "hf_filename": "vae/minimax_h3_video_vae_int8_convrot.safetensors",
+        "is_public": True,
+        "expected_size": 2811065184,
+        "expected_sha256": "702c89b26d42d714a57c498351f74db638b609fd059b5e590b7ce599e50d81c7",
+    },
+    "vae/minimax_h3_audio_vae_fp32.safetensors": {
+        "hf_repo": "Comfy-Org/MiniMax-H3",
+        "hf_filename": "vae/minimax_h3_audio_vae_fp32.safetensors",
+        "is_public": True,
+        "expected_size": 605254808,
+        "expected_sha256": "d132ce0297fda95139762b689c22de3507581b897c03f766964a9edfee8c8d3c",
+    },
+    "loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors": {
+        "hf_repo": "lightx2v/Minimax-h3-Turbo",
+        "hf_filename": "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
+        "is_public": True,
+        "expected_size": 1956193000,
+        "expected_sha256": "8eba292f83532580787d3c8dd2a4f7635ee51dffc3ebf484ef848fda6e322518",
+    },
+}
+COMFY_BUILTIN_SDXL_HF_MIRRORS: Dict[str, List[Dict[str, Any]]] = {
+    "checkpoints/waiNSFWIllustrious_v150.safetensors": [
+        {
+            "hf_repo": "SiE69/Illoustrious_Checkpoint_Collection",
+            "hf_filename": "waiNSFWIllustrious_v150.safetensors",
+            "is_public": True,
+            "expected_size": 6938040682,
+            "expected_sha256": "befc694a296f75e996488ebf9f9db8a1493bd059b6e704b975829e87d5aeb4fa",
+        },
+        {
+            "hf_repo": "seraphimzz/checkpoints",
+            "hf_filename": "waiNSFWIllustrious_v150.safetensors",
+            "is_public": True,
+            "expected_size": 6938040682,
+            "expected_sha256": "befc694a296f75e996488ebf9f9db8a1493bd059b6e704b975829e87d5aeb4fa",
+        },
+    ],
+}
+
+
+def _select_qwen21_gpu_tier(vram_gb: Optional[float] = None) -> str:
+    """Qwen 2.1 分精度：GPU 显存 >=36 GiB (A100 40G/80G / G4 96G / H100 80G) 用 ultra_vram_bf16 原版精度，其余 (L4 24G / T4) 用 vram_24g_int8 (int8_convrot)。"""
+    if vram_gb is None:
+        det_fn = globals().get("_detect_gpu_vram_gb")
+        vram = float(det_fn() or 0.0) if callable(det_fn) else 0.0
+    else:
+        vram = float(vram_gb)
+    if vram >= 36.0:
+        return "ultra_vram_bf16"
+    return "vram_24g_int8"
+
+
+_QWEN21_HF_BASE_REPO = "Comfy-Org/Qwen-Image-2.1"
+_QWEN21_LORA_REPO = "GooHAI/Qwen-image-2.1_loras"
+_QWEN21_BFS_REPO = "Alissonerdx/BFS-Best-Face-Swap"
+COMFY_BUILTIN_QWEN21_HF_MIRRORS: Dict[str, Dict[str, Any]] = {
+    "diffusion_models/Qwen/qwen_image_2.1_turbo_int8_convrot.safetensors": {
+        "hf_repo": "Comfy-Org/Qwen-Image-2.1",
+        "hf_filename": "diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors",
+        "is_public": True,
+        "expected_size": 7256787829,
+        "expected_sha256": "8144a0182964aa8403ad6dbc011db837304167d235161b9aabaa8532e967314c",
+    },
+    "diffusion_models/qwen_image_2.1_turbo_bf16.safetensors": {
+        "hf_repo": "Comfy-Org/Qwen-Image-2.1",
+        "hf_filename": "diffusion_models/qwen_image_2.1_turbo_bf16.safetensors",
+        "is_public": True,
+        "expected_size": 14230280616,
+        "expected_sha256": "8b74237a7f505773e2c66726fa696444b4c704585c93a347cff9044937f7914a",
+    },
+    "diffusion_models/Qwen/qwen_image_2.1_turbo_bf16.safetensors": {
+        "hf_repo": "Comfy-Org/Qwen-Image-2.1",
+        "hf_filename": "diffusion_models/qwen_image_2.1_turbo_bf16.safetensors",
+        "is_public": True,
+        "expected_size": 14230280616,
+        "expected_sha256": "8b74237a7f505773e2c66726fa696444b4c704585c93a347cff9044937f7914a",
+    },
+    "diffusion_models/qwen_image_2.1_int8_convrot.safetensors": {
+        "hf_repo": "Comfy-Org/Qwen-Image-2.1",
+        "hf_filename": "diffusion_models/qwen_image_2.1_int8_convrot.safetensors",
+        "is_public": True,
+        "expected_size": 7256783064,
+        "expected_sha256": "cb74113cb03faecd79611b01fd7fd642f0aa60d6f0b95086abee214d75eaa57d",
+    },
+    "diffusion_models/qwen_image_2.1_bf16.safetensors": {
+        "hf_repo": "Comfy-Org/Qwen-Image-2.1",
+        "hf_filename": "diffusion_models/qwen_image_2.1_bf16.safetensors",
+        "is_public": True,
+        "expected_size": 14230280616,
+        "expected_sha256": "89f4158d066cc33906a199fca85634f766892dd78f49b6698dabf187ac86c4bc",
+    },
+    "text_encoders/qwen3vl_8b_int8_convrot.safetensors": {
+        "hf_repo": "Comfy-Org/Qwen-Image-2.1",
+        "hf_filename": "text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+        "is_public": True,
+        "expected_size": 9350798360,
+        "expected_sha256": "8bfd0f6e12abf2d2d697ecc888e5e90b0d6741d6708f05799f53afa560452e8f",
+    },
+    "text_encoders/qwen3vl_8b_bf16.safetensors": {
+        "hf_repo": "Comfy-Org/Qwen-Image-2.1",
+        "hf_filename": "text_encoders/qwen3vl_8b_bf16.safetensors",
+        "is_public": True,
+        "expected_size": 17534334616,
+        "expected_sha256": "68bdc82bc1b66851162ae656225e7e2068166b603db19bd5d5a3b90eb12669a9",
+    },
+    "text_encoders/qwen3.5_9b_qwen_image_2.1_pe_i2i.int8_convrot.safetensors": {
+        "hf_repo": "Comfy-Org/Qwen-Image-2.1",
+        "hf_filename": "text_encoders/qwen3.5_9b_qwen_image_2.1_pe_i2i.int8_convrot.safetensors",
+        "is_public": True,
+        "expected_size": 9471072252,
+        "expected_sha256": "32707d01b427e488af252b95c551989aad59f9fec611a694f5db6bde7f0f1f6c",
+    },
+    "text_encoders/qwen3.5_9b_qwen_image_2.1_pe_t2i.int8_convrot.safetensors": {
+        "hf_repo": "Comfy-Org/Qwen-Image-2.1",
+        "hf_filename": "text_encoders/qwen3.5_9b_qwen_image_2.1_pe_t2i.int8_convrot.safetensors",
+        "is_public": True,
+        "expected_size": 9471072252,
+        "expected_sha256": "9182abae56fe05459840a86d22abd21f972061c92fce032630af680c8c5178d3",
+    },
+    "vae/qwen_image_2.1_vae_bf16.safetensors": {
+        "hf_repo": "Comfy-Org/Qwen-Image-2.1",
+        "hf_filename": "vae/qwen_image_2.1_vae_bf16.safetensors",
+        "is_public": True,
+        "expected_size": 675509688,
+        "expected_sha256": "bb21f7473051e1ac368515dd3f2e15cd44d7a11748ee8823e1ddca3e4876b7c9",
+    },
+    "loras/Qwen-功能2.1/Qwen2.1_万物移除Remove_GH.safetensors": {
+        "hf_repo": "GooHAI/Qwen-image-2.1_loras",
+        "hf_filename": "Qwen2.1_万物移除Remove_GH.safetensors",
+        "is_public": True,
+        "expected_size": 159436392,
+        "expected_sha256": "232291942500dd1f2277918797af2185f6d90f46e9fc5cb43041e7fa8f763c6f",
+    },
+    "loras/Qwen-功能2.1/Qwen2.1_扩图_GH_3750.safetensors": {
+        "hf_repo": "GooHAI/Qwen-image-2.1_loras",
+        "hf_filename": "Qwen2.1_扩图_GH_3750.safetensors",
+        "is_public": True,
+        "expected_size": 159436392,
+        "expected_sha256": "7eeef3266793bc0265311cec472b86483879fef83f3a8b481c4525d539bfd0c6",
+    },
+    "loras/Qwen-功能2.1/Qwen2.1 一致性无偏移_GH_V1.0.safetensors": {
+        "hf_repo": "GooHAI/Qwen-image-2.1_loras",
+        "hf_filename": "Qwen2.1 一致性无偏移_GH_V1.0.safetensors",
+        "is_public": True,
+        "expected_size": 159436400,
+        "expected_sha256": "cb7835fe76a0c5daee5c1bffbb178af7281f7afeacab8e58a73f461aacc5a78c",
+    },
+    "loras/Qwen-功能2.1/Qwen21-换头bfs_head_v1.1_qwen_2.1.safetensors": {
+        "hf_repo": "Alissonerdx/BFS-Best-Face-Swap",
+        "hf_filename": "bfs_head_v1.1_qwen_2.1.safetensors",
+        "is_public": True,
+        "expected_size": 260096144,
+        "expected_sha256": "d1d748d5601077f3b6d05766f6823510e901970d916afa404a97e85dc92fa88e",
+    },
+    "loras/Qwen-功能2.1/Qwen21-换身bfs_body_swap_v1.0_qwen_2.1.safetensors": {
+        "hf_repo": "Alissonerdx/BFS-Best-Face-Swap",
+        "hf_filename": "bfs_body_swap_v1.0_qwen_2.1.safetensors",
+        "is_public": True,
+        "expected_size": 209753576,
+        "expected_sha256": "7dc0a53aba4dbc70c204f498936a619d226559da11011f748c389189af46b664",
+    },
+    "LLM/Qwen-Image-2.1-PE-T2I.Q5_K_S.gguf": {
+        "hf_repo": "prithivMLmods/Qwen-Image-2.1-PE-T2I-GGUF",
+        "hf_filename": "Qwen-Image-2.1-PE-T2I.Q5_K_S.gguf",
+        "is_public": True,
+        "expected_size": 6305309312,
+        "expected_sha256": "5bb8e5d42f0b9bd2075ddc57b14967adf41d57eeacdd83438af720327b1c55fa",
+    },
+    "LLM/Qwen-Image-2.1-PE-I2I.Q5_K_S.gguf": {
+        "hf_repo": "prithivMLmods/Qwen-Image-2.1-PE-I2I-GGUF",
+        "hf_filename": "Qwen-Image-2.1-PE-I2I.Q5_K_S.gguf",
+        "is_public": True,
+        "expected_size": 6305309312,
+        "expected_sha256": "92a5c857fce4873495e36962998b5be04d634a9dee5620f73f76332b5ff56f18",
+    },
+    "LLM/Qwen-Image-2.1-PE-I2I.mmproj-bf16.gguf": {
+        "hf_repo": "prithivMLmods/Qwen-Image-2.1-PE-I2I-GGUF",
+        "hf_filename": "Qwen-Image-2.1-PE-I2I.mmproj-bf16.gguf",
+        "is_public": True,
+        "expected_size": 921704608,
+        "expected_sha256": "8dedb71dbc3092dc47de9108ad373d68a12854e2527d59bd9399601738f3bce1",
+    },
+}
+# 分精度默认预热目标（主目标阻塞 "就绪" 状态；次要目标后台静默写 NVMe）。
+# LLM/*.gguf 由 Goohaitools 直接扫描 ComfyUI/models/LLM，不经 extra_model_paths，故不放入高速缓存预热。
+_PREWARM_DISCOVERABLE_SUBDIRS: Tuple[str, ...] = (
+    "checkpoints",
+    "diffusion_models",
+    "unet",
+    "text_encoders",
+    "clip",
+    "vae",
+    "loras",
+    "controlnet",
+    "upscale_models",
+)
+_PREWARM_WEIGHT_EXTS: Tuple[str, ...] = (
+    ".safetensors",
+    ".ckpt",
+    ".pt",
+    ".pth",
+    ".gguf",
+    ".bin",
+)
+_PREWARM_24G_SKIP_BF16_SUBDIRS: Tuple[str, ...] = (
+    "checkpoints",
+    "diffusion_models",
+    "unet",
+    "text_encoders",
+    "clip",
+)
+
+QWEN21_TIER_PREWARM_RELS: Dict[str, Dict[str, Tuple[str, ...]]] = {
+    "vram_24g_int8": {
+        "primary": (
+            "vae/qwen_image_2.1_vae_bf16.safetensors",
+            "diffusion_models/Qwen/qwen_image_2.1_turbo_int8_convrot.safetensors",
+            "text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+        ),
+        "secondary": (
+            "diffusion_models/qwen_image_2.1_int8_convrot.safetensors",
+            "text_encoders/qwen3.5_9b_qwen_image_2.1_pe_i2i.int8_convrot.safetensors",
+            "text_encoders/qwen3.5_9b_qwen_image_2.1_pe_t2i.int8_convrot.safetensors",
+            "text_encoders/qwen3.5_9b_qwen_image_2.1_pe_i2i_heretic.int8_convrot.safetensors",
+            "text_encoders/qwen3.5_9b_qwen_image_2.1_pe_t2i_heretic.int8_convrot.safetensors",
+            "loras/Qwen-功能2.1/Qwen2.1_万物移除Remove_GH.safetensors",
+            "loras/Qwen-功能2.1/Qwen2.1_扩图_GH_3750.safetensors",
+            "loras/Qwen-功能2.1/Qwen2.1 一致性无偏移_GH_V1.0.safetensors",
+            "loras/Qwen-功能2.1/Qwen21-换头bfs_head_v1.1_qwen_2.1.safetensors",
+            "loras/Qwen-功能2.1/Qwen21-换身bfs_body_swap_v1.0_qwen_2.1.safetensors",
+            "loras/VNCCS_QI2_PoseStudioV1.1.safetensors",
+            "loras/QI2.1_AnyAngle.safetensors",
+            "loras/Qwen-NSFW/ReVulva_v1_1_R32_Q21.safetensors",
+            "loras/Qwen-NSFW/NSFW_Qwen_by_TheseAlpacas_V2.safetensors",
+        ),
+    },
+    "ultra_vram_bf16": {
+        "primary": (
+            "vae/qwen_image_2.1_vae_bf16.safetensors",
+            "diffusion_models/qwen_image_2.1_bf16.safetensors",
+            "text_encoders/qwen3vl_8b_bf16.safetensors",
+        ),
+        "secondary": (
+            "diffusion_models/qwen_image_2.1_turbo_bf16.safetensors",
+            "diffusion_models/Qwen/qwen_image_2.1_turbo_int8_convrot.safetensors",
+            "diffusion_models/qwen_image_2.1_int8_convrot.safetensors",
+            "text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+            "text_encoders/qwen3.5_9b_qwen_image_2.1_pe_i2i.int8_convrot.safetensors",
+            "text_encoders/qwen3.5_9b_qwen_image_2.1_pe_t2i.int8_convrot.safetensors",
+            "text_encoders/qwen3.5_9b_qwen_image_2.1_pe_i2i_heretic.int8_convrot.safetensors",
+            "text_encoders/qwen3.5_9b_qwen_image_2.1_pe_t2i_heretic.int8_convrot.safetensors",
+            "loras/Qwen-功能2.1/Qwen2.1_万物移除Remove_GH.safetensors",
+            "loras/Qwen-功能2.1/Qwen2.1_扩图_GH_3750.safetensors",
+            "loras/Qwen-功能2.1/Qwen2.1 一致性无偏移_GH_V1.0.safetensors",
+            "loras/Qwen-功能2.1/Qwen21-换头bfs_head_v1.1_qwen_2.1.safetensors",
+            "loras/Qwen-功能2.1/Qwen21-换身bfs_body_swap_v1.0_qwen_2.1.safetensors",
+            "loras/VNCCS_QI2_PoseStudioV1.1.safetensors",
+            "loras/QI2.1_AnyAngle.safetensors",
+            "loras/Qwen-NSFW/ReVulva_v1_1_R32_Q21.safetensors",
+            "loras/Qwen-NSFW/NSFW_Qwen_by_TheseAlpacas_V2.safetensors",
+        ),
+    },
+}
+
+SIMPAI_PE_PREWARM_RELS: Tuple[str, ...] = (
+    "text_encoders/qwen3.5_9b_qwen_image_2.1_pe_i2i.int8_convrot.safetensors",
+    "text_encoders/qwen3.5_9b_qwen_image_2.1_pe_t2i.int8_convrot.safetensors",
+    "text_encoders/qwen3.5_9b_qwen_image_2.1_pe_i2i_heretic.int8_convrot.safetensors",
+    "text_encoders/qwen3.5_9b_qwen_image_2.1_pe_t2i_heretic.int8_convrot.safetensors",
+)
+
+
+def _discover_drive_extra_prewarm_rels(
+    model_roots: Any,
+    subdirs: Any,
+    *,
+    skip_bf16_large: bool = False,
+) -> List[str]:
+    """扫描已存在的 Drive models 目录指定子文件夹中的有效模型文件，按 (file_size, rel_path) 升序返回。"""
+    if isinstance(model_roots, str):
+        raw_roots = [model_roots]
+    elif model_roots:
+        raw_roots = list(model_roots)
+    else:
+        raw_roots = []
+
+    if isinstance(subdirs, str):
+        raw_subdirs = [subdirs]
+    elif subdirs:
+        raw_subdirs = list(subdirs)
+    else:
+        raw_subdirs = []
+
+    allowed_subdirs = set(
+        globals().get("_PREWARM_DISCOVERABLE_SUBDIRS")
+        or (
+            "checkpoints",
+            "diffusion_models",
+            "unet",
+            "text_encoders",
+            "clip",
+            "vae",
+            "loras",
+            "controlnet",
+            "upscale_models",
+        )
+    )
+    weight_exts = globals().get("_PREWARM_WEIGHT_EXTS") or (
+        ".safetensors",
+        ".ckpt",
+        ".pt",
+        ".pth",
+        ".gguf",
+        ".bin",
+    )
+    skip_bf16_subdirs = set(
+        globals().get("_PREWARM_24G_SKIP_BF16_SUBDIRS")
+        or ("checkpoints", "diffusion_models", "unet", "text_encoders", "clip")
+    )
+
+    clean_subdirs: List[str] = []
+    seen_subs = set()
+    for raw_sub in raw_subdirs:
+        sub = str(raw_sub or "").replace("\\", "/").strip().strip("/")
+        if sub and sub in allowed_subdirs and sub not in seen_subs:
+            seen_subs.add(sub)
+            clean_subdirs.append(sub)
+    if not clean_subdirs:
+        return []
+
+    found_sizes: Dict[str, int] = {}
+    seen_roots = set()
+    for raw_root in raw_roots:
+        root_str = str(raw_root or "").strip()
+        if not root_str or not os.path.isdir(root_str):
+            continue
+        norm_root = os.path.abspath(root_str)
+        if norm_root in seen_roots:
+            continue
+        seen_roots.add(norm_root)
+
+        for sub in clean_subdirs:
+            sub_dir = os.path.join(root_str, sub)
+            if not os.path.isdir(sub_dir):
+                continue
+            visited_dirs = set()
+            for cur_dir, dirnames, filenames in os.walk(sub_dir, followlinks=True):
+                try:
+                    real_cur = os.path.realpath(cur_dir)
+                except OSError:
+                    dirnames[:] = []
+                    continue
+                if real_cur in visited_dirs:
+                    dirnames[:] = []
+                    continue
+                visited_dirs.add(real_cur)
+                dirnames[:] = [d for d in sorted(dirnames) if d and not d.startswith(".")]
+                for fn in sorted(filenames):
+                    if not fn or fn.startswith("."):
+                        continue
+                    fn_low = fn.lower()
+                    if fn_low.endswith((".part", ".tmp")) or not fn_low.endswith(weight_exts):
+                        continue
+                    full_path = os.path.join(cur_dir, fn)
+                    if not os.path.isfile(full_path):
+                        continue
+                    if "noctqa" in fn_low:
+                        continue
+                    if any(
+                        tok in fn_low
+                        for tok in (
+                            "qwen3-vl-8b-heretic",
+                            "qwen3vl_8b_heretic",
+                            "qwen3vl_8b_fp8_heretic",
+                            "qwen3vl_8b_bf16_heretic",
+                        )
+                    ) or (
+                        "_pe_" not in fn_low
+                        and ("qwen3vl" in fn_low or "qwen3-vl" in fn_low or "qwen3_vl" in fn_low)
+                        and "8b" in fn_low
+                        and "heretic" in fn_low
+                    ):
+                        continue
+                    if skip_bf16_large and sub in skip_bf16_subdirs and "bf16" in fn_low:
+                        continue
+                    rel_path = os.path.relpath(full_path, root_str).replace("\\", "/").lstrip("/")
+                    if not rel_path or rel_path in found_sizes:
+                        continue
+                    try:
+                        fsize = int(os.path.getsize(full_path))
+                    except OSError:
+                        continue
+                    found_sizes[rel_path] = fsize
+
+    return [rel for rel, _ in sorted(found_sizes.items(), key=lambda kv: (kv[1], kv[0]))]
+
+
+def _builtin_hf_mirror_list(target_profile: str, rel_path: str) -> List[Dict[str, Any]]:
+    """按工作区返回内置的公开 HF 镜像源列表（H3 / Qwen2.1 单源字典，SDXL 多源列表；allinone / simpai 依次查 Qwen2.1 / H3 / SDXL）。"""
+    h3_map = globals().get("COMFY_BUILTIN_H3_HF_MIRRORS") or {}
+    q_map = globals().get("COMFY_BUILTIN_QWEN21_HF_MIRRORS") or {}
+    sdxl_map = globals().get("COMFY_BUILTIN_SDXL_HF_MIRRORS") or {}
+    if target_profile == "h3":
+        return [h3_map[rel_path]] if rel_path in h3_map else []
+    if target_profile == "qwen21":
+        return [q_map[rel_path]] if rel_path in q_map else []
+    if target_profile == "sdxl":
+        return list(sdxl_map.get(rel_path, []))
+    if target_profile in ("allinone", "simpai"):
+        if rel_path in q_map:
+            return [q_map[rel_path]]
+        if rel_path in h3_map:
+            return [h3_map[rel_path]]
+        if rel_path in sdxl_map:
+            return list(sdxl_map.get(rel_path, []))
+        return []
+    return []
+
+
+def _resolve_comfy_fast_model_cache_root() -> str:
+    import tempfile
+    if os.path.isdir("/content"):
+        return COMFY_FAST_MODEL_CACHE_ROOT
+    return os.path.join(tempfile.gettempdir(), "easycolab_fast_models")
+
+
+def _ensure_comfy_fast_model_dirs(fast_root: str = "") -> str:
+    root = fast_root or _resolve_comfy_fast_model_cache_root()
+    os.makedirs(root, exist_ok=True)
+    for sub in COMFY_FAST_MODEL_SUBDIRS:
+        os.makedirs(os.path.join(root, sub), exist_ok=True)
+    os.makedirs(os.path.join(root, "diffusion_models", "Qwen"), exist_ok=True)
+    return root
+
+
+def _ensure_comfyui_fast_cache_extra_paths(fast_root: str = "") -> str:
+    root = _ensure_comfy_fast_model_dirs(fast_root)
+    cfg_path = os.path.join(root, "extra_model_paths.yaml")
+    lines = [
+        "easycolab_fast_cache:",
+        f"  base_path: {root}",
+        "  is_default: true",
+    ]
+    for sub in COMFY_FAST_MODEL_SUBDIRS:
+        lines.append(f"  {sub}: {sub}/")
+    content = "\n".join(lines) + "\n"
+    tmp_cfg = cfg_path + ".tmp"
+    with open(tmp_cfg, "w", encoding="utf-8") as cf:
+        cf.write(content)
+    os.replace(tmp_cfg, cfg_path)
+    return cfg_path
+
+
+def _load_managed_fast_cache_entries(fast_root: str) -> set:
+    if not fast_root:
+        return set()
+    meta_path = os.path.join(fast_root, ".managed_cache.json")
+    if not os.path.isfile(meta_path):
+        return set()
+    try:
+        with open(meta_path, "r", encoding="utf-8") as mf:
+            raw = json.load(mf)
+        if isinstance(raw, list):
+            return {str(x).replace("\\", "/").lstrip("/") for x in raw if x}
+    except Exception:
+        pass
+    return set()
+
+
+def _record_managed_fast_cache_entry(fast_root: str, rel_path: str):
+    if not fast_root or not rel_path:
+        return
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None
+    norm_rel = rel_path.replace("\\", "/").lstrip("/")
+    os.makedirs(fast_root, exist_ok=True)
+    meta_path = os.path.join(fast_root, ".managed_cache.json")
+    lock_path = os.path.join(fast_root, ".cache_meta.lock")
+    with _PREWARM_LOCK:
+        lock_fh = None
+        try:
+            if fcntl is not None:
+                lock_fh = open(lock_path, "a+", encoding="utf-8")
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            entries = _load_managed_fast_cache_entries(fast_root)
+            if norm_rel in entries:
+                return
+            entries.add(norm_rel)
+            tmp_path = f"{meta_path}.{os.getpid()}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as mf:
+                json.dump(sorted(entries), mf, ensure_ascii=False, indent=2)
+            os.replace(tmp_path, meta_path)
+        finally:
+            if lock_fh is not None:
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    lock_fh.close()
+                except OSError:
+                    pass
+
+
+def _cleanup_fast_cache_shm_on_profile_switch() -> int:
+    """在跨模型系切换 ComfyUI 工作区时清理 /dev/shm 旧权重缓存、对应悬空软链与失效元数据以释放内存；同属 Qwen 系的 qwen21 / allinone / simpai 互切时保留 /dev/shm 缓存免重拉。"""
+    removed = 0
+    shm_root = globals().get("COMFY_FAST_MODEL_SHM_ROOT") or "/dev/shm/easycolab_fast_models"
+    if shm_root and os.path.lexists(shm_root):
+        try:
+            if os.path.isdir(shm_root) and not os.path.islink(shm_root):
+                shutil.rmtree(shm_root, ignore_errors=True)
+            else:
+                os.unlink(shm_root)
+            removed += 1
+        except Exception:
+            pass
+
+    resolve_fast_fn = globals().get("_resolve_comfy_fast_model_cache_root")
+    fast_root = resolve_fast_fn() if callable(resolve_fast_fn) else ""
+    if not fast_root or not os.path.isdir(fast_root):
+        return removed
+
+    shm_prefix = os.path.abspath(shm_root).rstrip(os.sep) + os.sep
+    real_shm_prefix = os.path.realpath(shm_root).rstrip(os.sep) + os.sep
+    for walk_root, dirnames, filenames in os.walk(fast_root):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        for fn in filenames:
+            fp = os.path.join(walk_root, fn)
+            if not os.path.islink(fp):
+                continue
+            try:
+                link_target = os.readlink(fp)
+            except OSError:
+                continue
+            raw_target = link_target if os.path.isabs(link_target) else os.path.join(walk_root, link_target)
+            abs_target = os.path.abspath(raw_target)
+            real_target = os.path.realpath(raw_target)
+            points_to_shm = abs_target.startswith(shm_prefix) or real_target.startswith(real_shm_prefix)
+            if points_to_shm and not os.path.exists(fp):
+                try:
+                    os.unlink(fp)
+                    removed += 1
+                except OSError:
+                    pass
+
+    meta_path = os.path.join(fast_root, ".managed_cache.json")
+    if os.path.isfile(meta_path):
+        try:
+            import fcntl
+        except ImportError:
+            fcntl = None
+        lock_path = os.path.join(fast_root, ".cache_meta.lock")
+
+        def _prune_meta():
+            lock_fh = None
+            try:
+                if fcntl is not None:
+                    lock_fh = open(lock_path, "a+", encoding="utf-8")
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+                load_fn = globals().get("_load_managed_fast_cache_entries")
+                entries = load_fn(fast_root) if callable(load_fn) else set()
+                if not entries:
+                    return
+                kept = sorted(rel for rel in entries if os.path.exists(os.path.join(fast_root, rel)))
+                if len(kept) != len(entries):
+                    tmp_path = f"{meta_path}.{os.getpid()}.tmp"
+                    with open(tmp_path, "w", encoding="utf-8") as mf:
+                        json.dump(kept, mf, ensure_ascii=False, indent=2)
+                    os.replace(tmp_path, meta_path)
+            except Exception:
+                pass
+            finally:
+                if lock_fh is not None:
+                    try:
+                        if fcntl is not None:
+                            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                    try:
+                        lock_fh.close()
+                    except OSError:
+                        pass
+
+        lock = globals().get("_PREWARM_LOCK")
+        if lock is not None:
+            with lock:
+                _prune_meta()
+        else:
+            _prune_meta()
+    return removed
+
+
+def _cleanup_non_qwen_fast_cache_shm() -> int:
+    """When switching allinone -> simpai/qwen21, keep Qwen 2.1 weights in /dev/shm but evict non-Qwen weights (H3/SDXL/Wan/LTX/etc.) to free RAM."""
+    removed = 0
+    shm_root = globals().get("COMFY_FAST_MODEL_SHM_ROOT") or "/dev/shm/easycolab_fast_models"
+    if not shm_root or not os.path.isdir(shm_root):
+        return 0
+
+    def _is_qwen_weight_name(fname: str) -> bool:
+        low = fname.lower()
+        if "minimax" in low or "_h3_" in low or "h3_" in low:
+            return False
+        return (
+            "qwen_image" in low
+            or "qwen-image" in low
+            or "qwen2.1" in low
+            or "qwen21" in low
+            or ("qwen" in low and "vl" in low and "32b" not in low)
+        )
+
+    for walk_root, dirnames, filenames in os.walk(shm_root):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        for fn in filenames:
+            if fn.startswith(".") or fn.endswith((".part", ".tmp")):
+                continue
+            if _is_qwen_weight_name(fn):
+                continue
+            fp = os.path.join(walk_root, fn)
+            try:
+                os.unlink(fp)
+                removed += 1
+            except OSError:
+                pass
+
+    resolve_fast_fn = globals().get("_resolve_comfy_fast_model_cache_root")
+    fast_root = resolve_fast_fn() if callable(resolve_fast_fn) else ""
+    if removed > 0 and fast_root and os.path.isdir(fast_root):
+        shm_prefix = os.path.abspath(shm_root).rstrip(os.sep) + os.sep
+        real_shm_prefix = os.path.realpath(shm_root).rstrip(os.sep) + os.sep
+        for walk_root, dirnames, filenames in os.walk(fast_root):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            for fn in filenames:
+                fp = os.path.join(walk_root, fn)
+                if not os.path.islink(fp):
+                    continue
+                try:
+                    link_target = os.readlink(fp)
+                except OSError:
+                    continue
+                raw_target = link_target if os.path.isabs(link_target) else os.path.join(walk_root, link_target)
+                if (
+                    os.path.abspath(raw_target).startswith(shm_prefix)
+                    or os.path.realpath(raw_target).startswith(real_shm_prefix)
+                ) and not os.path.exists(fp):
+                    try:
+                        os.unlink(fp)
+                    except OSError:
+                        pass
+        meta_path = os.path.join(fast_root, ".managed_cache.json")
+        if os.path.isfile(meta_path):
+            try:
+                load_fn = globals().get("_load_managed_fast_cache_entries")
+                entries = load_fn(fast_root) if callable(load_fn) else set()
+                kept = sorted(rel for rel in entries if os.path.exists(os.path.join(fast_root, rel)))
+                if len(kept) != len(entries):
+                    tmp_path = f"{meta_path}.{os.getpid()}.tmp"
+                    with open(tmp_path, "w", encoding="utf-8") as mf:
+                        json.dump(kept, mf, ensure_ascii=False, indent=2)
+                    os.replace(tmp_path, meta_path)
+            except Exception:
+                pass
+    return removed
+
+
+def _pick_fast_cache_dest(
+    rel_path: str,
+    expected_bytes: int,
+    fast_root: str,
+    force_nvme: bool = False,
+) -> Tuple[str, str, str]:
+    norm_rel = rel_path.replace("\\", "/").lstrip("/")
+    link_path = os.path.join(fast_root, norm_rel)
+    exp_sz = int(expected_bytes or 0)
+    if force_nvme or exp_sz <= 0:
+        return link_path, link_path, "本地高速盘"
+    ram_fn = globals().get("_detect_host_ram_gb")
+    if callable(ram_fn):
+        try:
+            host_ram = float(ram_fn() or 0.0)
+        except Exception:
+            host_ram = 0.0
+        if 0.0 < host_ram < 80.0 and exp_sz > 4 * (1024 ** 3):
+            return link_path, link_path, "本地高速盘"
+    use_shm = False
+    try:
+        if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK):
+            shm_free = int(shutil.disk_usage("/dev/shm").free)
+            safe_shm_fn = globals().get("_safe_shm_available_bytes")
+            if callable(safe_shm_fn):
+                avail_mem = max(0, int(safe_shm_fn()))
+                shm_free = min(shm_free, avail_mem)
+            required = max(exp_sz, 1024 ** 3) + 6 * (1024 ** 3)
+            if shm_free >= required:
+                use_shm = True
+    except Exception:
+        use_shm = False
+    if use_shm:
+        real_dst = os.path.join(COMFY_FAST_MODEL_SHM_ROOT, norm_rel)
+        return link_path, real_dst, "内存盘 RAMDisk"
+    return link_path, link_path, "本地高速盘"
+
+
+def _commit_fast_cache_file(part_path: str, real_dst: str, link_path: str, fast_root: str, rel_path: str):
+    import errno
+    os.makedirs(os.path.dirname(real_dst), exist_ok=True)
+    os.makedirs(os.path.dirname(link_path), exist_ok=True)
+    try:
+        os.replace(part_path, real_dst)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        tmp_dst = real_dst + ".tmp"
+        shutil.copy2(part_path, tmp_dst)
+        os.replace(tmp_dst, real_dst)
+        try:
+            os.remove(part_path)
+        except OSError:
+            pass
+    if os.path.abspath(real_dst) != os.path.abspath(link_path):
+        tmp_link = link_path + ".linktmp"
+        if os.path.lexists(tmp_link):
+            try:
+                os.unlink(tmp_link)
+            except OSError:
+                pass
+        os.symlink(real_dst, tmp_link)
+        os.replace(tmp_link, link_path)
+    _record_managed_fast_cache_entry(fast_root, rel_path)
+
+
+def _load_fast_model_mirror_manifest(profile: str, persist_root: str) -> Dict[str, Any]:
+    manifest: Dict[str, Any] = {}
+    if persist_root:
+        manifest_path = os.path.join(persist_root, ".runtime_cache", "fast_model_mirrors.json")
+        if os.path.isfile(manifest_path):
+            try:
+                with open(manifest_path, "r", encoding="utf-8") as mf:
+                    loaded = json.load(mf)
+                if isinstance(loaded, dict):
+                    manifest = loaded
+            except Exception:
+                manifest = {}
+    env_repo = (os.environ.get("EASYCOLAB_HF_MODEL_REPO") or "").strip()
+    if env_repo:
+        manifest["hf_repo"] = env_repo
+    elif manifest.get("hf_repo"):
+        manifest["hf_repo"] = str(manifest.get("hf_repo") or "").strip()
+    return manifest
+
+
+def _build_hf_sources_for_target(
+    rel_path: str,
+    explicit_sources: List[Dict[str, Any]],
+    private_repo: str,
+    builtin_public_list: List[Dict[str, Any]],
+    prefer_private: bool = False,
+) -> List[Dict[str, Any]]:
+    norm_rel = str(rel_path or "").replace("\\", "/").lstrip("/")
+
+    def _norm_entry(raw: Dict[str, Any], default_public: bool) -> Optional[Dict[str, Any]]:
+        if not isinstance(raw, dict):
+            return None
+        repo = str(raw.get("hf_repo") or "").strip()
+        fname = str(raw.get("hf_filename") or "").strip() or norm_rel
+        if not repo or not fname:
+            return None
+        try:
+            exp_sz = int(raw.get("expected_size") or raw.get("size_bytes") or 0)
+        except (TypeError, ValueError):
+            exp_sz = 0
+        return {
+            "hf_repo": repo,
+            "hf_filename": fname,
+            "is_public": bool(raw.get("is_public", default_public)),
+            "expected_size": exp_sz,
+            "expected_sha256": str(raw.get("expected_sha256") or raw.get("sha256") or "").strip().lower(),
+        }
+
+    exp_public: List[Dict[str, Any]] = []
+    exp_private: List[Dict[str, Any]] = []
+    for item in (explicit_sources or []):
+        entry = _norm_entry(item, default_public=False)
+        if entry is None:
+            continue
+        if entry["is_public"]:
+            exp_public.append(entry)
+        else:
+            exp_private.append(entry)
+
+    builtins: List[Dict[str, Any]] = []
+    for item in (builtin_public_list or []):
+        entry = _norm_entry(item, default_public=True)
+        if entry is not None:
+            builtins.append(entry)
+
+    priv_default: List[Dict[str, Any]] = []
+    clean_priv = str(private_repo or "").strip()
+    if clean_priv and norm_rel:
+        priv_default.append({
+            "hf_repo": clean_priv,
+            "hf_filename": norm_rel,
+            "is_public": False,
+            "expected_size": 0,
+            "expected_sha256": "",
+        })
+
+    ordered_groups = (
+        [exp_private, priv_default, exp_public, builtins]
+        if prefer_private
+        else [exp_public, builtins, exp_private, priv_default]
+    )
+    out: List[Dict[str, Any]] = []
+    seen_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for grp in ordered_groups:
+        for entry in grp:
+            key = (entry["hf_repo"], entry["hf_filename"])
+            existing = seen_by_key.get(key)
+            if existing is not None:
+                if int(existing.get("expected_size") or 0) <= 0 and int(entry.get("expected_size") or 0) > 0:
+                    existing["expected_size"] = int(entry["expected_size"])
+                if not existing.get("expected_sha256") and entry.get("expected_sha256"):
+                    existing["expected_sha256"] = entry["expected_sha256"]
+                continue
+            seen_by_key[key] = entry
+            out.append(entry)
+    return out
+
+
+def _parse_manifest_target_list(
+    raw_list: Any,
+    target_profile: str,
+    models_root: str,
+    top_hf_repo: str,
+    prefer_private: bool,
+    default_prefer_nvme: bool = False,
+) -> List[Dict[str, Any]]:
+    if not isinstance(raw_list, list) or not raw_list:
+        return []
+    targets: List[Dict[str, Any]] = []
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        rel_path = str(item.get("rel_path") or "").replace("\\", "/").lstrip("/")
+        if not rel_path:
+            continue
+        drive_path = os.path.join(models_root, rel_path)
+        expected_size = 0
+        try:
+            expected_size = int(item.get("expected_size") or item.get("size_bytes") or 0)
+        except (TypeError, ValueError):
+            expected_size = 0
+        if expected_size <= 0 and os.path.isfile(drive_path):
+            try:
+                expected_size = os.path.getsize(drive_path)
+            except OSError:
+                expected_size = 0
+
+        builtin_fn = globals().get("_builtin_hf_mirror_list")
+        if callable(builtin_fn):
+            builtin_public_list = builtin_fn(target_profile, rel_path)
+        else:
+            builtin_public_list = (
+                [COMFY_BUILTIN_H3_HF_MIRRORS[rel_path]]
+                if target_profile == "h3" and rel_path in COMFY_BUILTIN_H3_HF_MIRRORS
+                else list(COMFY_BUILTIN_SDXL_HF_MIRRORS.get(rel_path, []))
+            )
+        item_sha = str(item.get("expected_sha256") or item.get("sha256") or "").strip().lower()
+        explicit_sources: List[Dict[str, Any]] = []
+        if isinstance(item.get("hf_sources"), list):
+            for raw_src in (item.get("hf_sources") or []):
+                if not isinstance(raw_src, dict):
+                    continue
+                merged = dict(raw_src)
+                if expected_size > 0 and not (merged.get("expected_size") or merged.get("size_bytes")):
+                    merged["expected_size"] = expected_size
+                if item_sha and not (merged.get("expected_sha256") or merged.get("sha256")):
+                    merged["expected_sha256"] = item_sha
+                explicit_sources.append(merged)
+        else:
+            item_repo = str(item.get("hf_repo") or "").strip()
+            item_fn = str(item.get("hf_filename") or "").strip() or rel_path
+            if item_repo:
+                is_builtin_pub = any(b.get("hf_repo") == item_repo for b in builtin_public_list)
+                explicit_sources = [{
+                    "hf_repo": item_repo,
+                    "hf_filename": item_fn,
+                    "is_public": bool(item.get("is_public", is_builtin_pub and item_repo != top_hf_repo)),
+                    "expected_size": expected_size,
+                    "expected_sha256": item_sha,
+                }]
+
+        hf_sources = _build_hf_sources_for_target(
+            rel_path,
+            explicit_sources,
+            top_hf_repo,
+            builtin_public_list,
+            prefer_private=prefer_private,
+        )
+        if expected_size <= 0:
+            src_sizes = [int(s.get("expected_size") or 0) for s in hf_sources if int(s.get("expected_size") or 0) > 0]
+            if src_sizes:
+                expected_size = src_sizes[0]
+        targets.append({
+            "rel_path": rel_path,
+            "drive_path": drive_path,
+            "hf_sources": hf_sources,
+            "hf_repo": hf_sources[0]["hf_repo"] if hf_sources else "",
+            "hf_filename": hf_sources[0]["hf_filename"] if hf_sources else rel_path,
+            "expected_size": expected_size,
+            "prefer_nvme": bool(item.get("prefer_nvme", default_prefer_nvme)),
+        })
+    return targets
+
+
+def _collect_prewarm_target_tiers(
+    profile: str,
+    persist_root: str,
+    prewarm_groups: Any = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    target_profile = _normalize_comfy_profile(profile)
+    manifest = _load_fast_model_mirror_manifest(target_profile, persist_root)
+    top_hf_repo = str(manifest.get("hf_repo") or "").strip()
+    prefer_private = bool(manifest.get("prefer_private", False))
+    models_root = os.path.join(persist_root, "models")
+    shared_roots: List[Tuple[str, str]] = []
+    if target_profile in ("allinone", "simpai") and persist_root:
+        shared_fn = globals().get("_allinone_shared_model_roots")
+        if callable(shared_fn):
+            shared_roots = shared_fn(persist_root)
+
+    def _resolve_allinone_drive_paths(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        if not shared_roots:
+            return items
+        for tgt in items:
+            dp = str(tgt.get("drive_path") or "")
+            if dp and os.path.isfile(dp):
+                continue
+            rel_p = str(tgt.get("rel_path") or "").replace("\\", "/").lstrip("/")
+            if not rel_p:
+                continue
+            for _, sib_models in shared_roots:
+                cand = os.path.join(sib_models, rel_p)
+                if os.path.isfile(cand):
+                    tgt["drive_path"] = cand
+                    if int(tgt.get("expected_size") or 0) <= 0:
+                        try:
+                            tgt["expected_size"] = os.path.getsize(cand)
+                        except OSError:
+                            pass
+                    break
+        return items
+
+    discover_fn = globals().get("_discover_drive_extra_prewarm_rels")
+    builtin_fn = globals().get("_builtin_hf_mirror_list")
+
+    def _collect_simpai_pe_rels() -> List[str]:
+        if target_profile != "simpai":
+            return []
+        rels: List[str] = []
+        for pe_rel in (globals().get("SIMPAI_PE_PREWARM_RELS") or ()):
+            has_mirror = bool(builtin_fn(target_profile, pe_rel)) if callable(builtin_fn) else False
+            if not has_mirror:
+                has_on_drive = (
+                    (bool(models_root) and os.path.isfile(os.path.join(models_root, pe_rel)))
+                    or any(
+                        os.path.isfile(os.path.join(sib_m, pe_rel))
+                        for _, sib_m in shared_roots
+                    )
+                )
+                if not has_on_drive:
+                    continue
+            rels.append(pe_rel)
+        return rels
+
+    def _discover_extra_for_profile(q_skip_bf16: bool) -> List[str]:
+        if not callable(discover_fn):
+            return []
+        if target_profile in ("qwen21", "allinone", "simpai"):
+            q_roots = ([models_root] if models_root else []) + [
+                sib_m for tag, sib_m in shared_roots if tag == "qwen21"
+            ]
+            return discover_fn(q_roots, ("loras",), skip_bf16_large=q_skip_bf16)
+        if target_profile == "sdxl" and models_root:
+            return discover_fn(
+                [models_root],
+                ("checkpoints", "vae", "upscale_models", "loras", "controlnet"),
+                skip_bf16_large=False,
+            )
+        return []
+
+    def _append_unique_secondary(
+        prim_items: List[Dict[str, Any]],
+        sec_items: List[Dict[str, Any]],
+        candidate_rels: List[str],
+    ) -> List[Dict[str, Any]]:
+        if not candidate_rels:
+            return sec_items
+        existing_rels = {
+            str(t.get("rel_path") or "").replace("\\", "/").lstrip("/")
+            for t in (prim_items + sec_items)
+            if isinstance(t, dict) and t.get("rel_path")
+        }
+        new_rels: List[str] = []
+        for rel_p in candidate_rels:
+            norm_rel = str(rel_p or "").replace("\\", "/").lstrip("/")
+            if norm_rel and norm_rel not in existing_rels:
+                existing_rels.add(norm_rel)
+                new_rels.append(norm_rel)
+        if not new_rels:
+            return sec_items
+        return sec_items + _parse_manifest_target_list(
+            [{"rel_path": rel_p} for rel_p in new_rels],
+            target_profile,
+            models_root,
+            top_hf_repo,
+            prefer_private,
+            default_prefer_nvme=True,
+        )
+
+    if target_profile == "allinone" and prewarm_groups is not None:
+        norm_grp_fn = globals().get("_normalize_allinone_prewarm_groups")
+        selected_groups = norm_grp_fn(prewarm_groups) if callable(norm_grp_fn) else list(prewarm_groups)
+        if not selected_groups:
+            return [], []
+
+        def _has_model_in_root(tag_filter: str, rel_p: str) -> bool:
+            if persist_root and os.path.isfile(os.path.join(models_root, rel_p)):
+                return True
+            return any(
+                os.path.isfile(os.path.join(sib_m, rel_p))
+                for tag, sib_m in shared_roots
+                if tag == tag_filter
+            )
+
+        grp_prim_rels: List[str] = []
+        grp_sec_rels: List[str] = []
+        seen_prim = set()
+        seen_sec = set()
+
+        def _add_prim(rel_p: str):
+            if rel_p and rel_p not in seen_prim:
+                seen_prim.add(rel_p)
+                grp_prim_rels.append(rel_p)
+
+        def _add_sec(rel_p: str):
+            if rel_p and rel_p not in seen_sec:
+                seen_sec.add(rel_p)
+                grp_sec_rels.append(rel_p)
+
+        select_q_fn = globals().get("_select_qwen21_gpu_tier")
+        select_h3_fn = globals().get("_select_h3_gpu_tier")
+        q_tier = select_q_fn() if callable(select_q_fn) else "vram_24g_int8"
+        h3_tier = select_h3_fn() if callable(select_h3_fn) else "vram_24g_q4"
+
+        for grp in selected_groups:
+            if grp == "qwen21":
+                tier_map = globals().get("QWEN21_TIER_PREWARM_RELS") or {}
+                q_rels = tier_map.get(q_tier) or tier_map.get("vram_24g_int8") or {}
+                for rel_p in q_rels.get("primary", ()):
+                    _add_prim(rel_p)
+                for rel_p in q_rels.get("secondary", ()):
+                    _add_sec(rel_p)
+                if callable(discover_fn):
+                    q_roots = ([models_root] if persist_root else []) + [
+                        sib_m for tag, sib_m in shared_roots if tag == "qwen21"
+                    ]
+                    for rel_p in discover_fn(q_roots, ("loras",), skip_bf16_large=(q_tier == "vram_24g_int8")):
+                        _add_sec(rel_p)
+            elif grp == "sdxl":
+                _add_prim("checkpoints/waiNSFWIllustrious_v150.safetensors")
+                if _has_model_in_root("sdxl", "vae/sdxl_vae.safetensors"):
+                    _add_prim("vae/sdxl_vae.safetensors")
+                if _has_model_in_root("sdxl", "upscale_models/RealESRGAN_x4plus_anime_6B.pth"):
+                    _add_sec("upscale_models/RealESRGAN_x4plus_anime_6B.pth")
+                if callable(discover_fn):
+                    sdxl_roots = [sib_m for tag, sib_m in shared_roots if tag == "sdxl"]
+                    for rel_p in discover_fn(
+                        sdxl_roots,
+                        ("checkpoints", "vae", "upscale_models", "loras", "controlnet"),
+                        skip_bf16_large=False,
+                    ):
+                        _add_sec(rel_p)
+            elif grp == "h3_image":
+                if h3_tier == "ultra_vram_bf16":
+                    h3_img_prim = (
+                        "vae/minimax_h3_image_vae_fp16.safetensors",
+                        "diffusion_models/minimax_h3_image_pruned_bf16.safetensors",
+                        "text_encoders/qwen3vl_32b_minimax_h3_ultra_uncensored_heretic_int8_convrot.safetensors",
+                    )
+                elif h3_tier == "high_vram_int8":
+                    h3_img_prim = (
+                        "vae/minimax_h3_image_vae_fp16.safetensors",
+                        "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors",
+                        "text_encoders/qwen3vl_32b_heretic_minimax_h3_nvfp4.safetensors",
+                    )
+                else:
+                    h3_img_prim = (
+                        "vae/minimax_h3_image_vae_fp16.safetensors",
+                        "diffusion_models/MiniMax-H3-Image-Pruned-Q4_K_M.gguf",
+                        "text_encoders/qwen3vl_32b_heretic_minimax_h3_nvfp4.safetensors",
+                    )
+                for rel_p in h3_img_prim:
+                    _add_prim(rel_p)
+                if _has_model_in_root("h3", "diffusion_models/MiniMax-H3-Image-Pruned-Q5_K_M.gguf"):
+                    _add_sec("diffusion_models/MiniMax-H3-Image-Pruned-Q5_K_M.gguf")
+                if callable(discover_fn):
+                    h3_roots = [sib_m for tag, sib_m in shared_roots if tag == "h3"]
+                    for rel_p in discover_fn(h3_roots, ("loras",), skip_bf16_large=False):
+                        _add_sec(rel_p)
+            elif grp == "h3_video":
+                if h3_tier == "ultra_vram_bf16":
+                    h3_vid_prim = (
+                        "vae/minimax_h3_video_vae_fp16.safetensors",
+                        "vae/minimax_h3_audio_vae_fp32.safetensors",
+                        "diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors",
+                        "text_encoders/qwen3vl_32b_minimax_h3_ultra_uncensored_heretic_int8_convrot.safetensors",
+                    )
+                elif h3_tier == "high_vram_int8":
+                    h3_vid_prim = (
+                        "vae/minimax_h3_video_vae_int8_convrot.safetensors",
+                        "vae/minimax_h3_audio_vae_fp32.safetensors",
+                        "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+                        "text_encoders/qwen3vl_32b_heretic_minimax_h3_nvfp4.safetensors",
+                    )
+                else:
+                    h3_vid_prim = (
+                        "vae/minimax_h3_video_vae_int8_convrot.safetensors",
+                        "vae/minimax_h3_audio_vae_fp32.safetensors",
+                        "diffusion_models/minimax_h3_fl2va_pruned_w6a8.safetensors",
+                        "text_encoders/qwen3vl_32b_heretic_minimax_h3_nvfp4.safetensors",
+                    )
+                for rel_p in h3_vid_prim:
+                    _add_prim(rel_p)
+                _add_sec("loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors")
+                if callable(discover_fn):
+                    h3_roots = [sib_m for tag, sib_m in shared_roots if tag == "h3"]
+                    for rel_p in discover_fn(h3_roots, ("loras",), skip_bf16_large=False):
+                        _add_sec(rel_p)
+
+        grp_sec_rels = [r for r in grp_sec_rels if r not in seen_prim]
+        primary = _parse_manifest_target_list(
+            [{"rel_path": rel_p} for rel_p in grp_prim_rels],
+            target_profile,
+            models_root,
+            top_hf_repo,
+            prefer_private,
+            default_prefer_nvme=False,
+        )
+        secondary = _parse_manifest_target_list(
+            [{"rel_path": rel_p} for rel_p in grp_sec_rels],
+            target_profile,
+            models_root,
+            top_hf_repo,
+            prefer_private,
+            default_prefer_nvme=True,
+        )
+        return _resolve_allinone_drive_paths(primary), _resolve_allinone_drive_paths(secondary)
+
+    raw_primary: Any = None
+    raw_secondary: Any = manifest.get("secondary_targets")
+    tier_profiles = manifest.get("tier_profiles")
+    q_tier_key = ""
+    if target_profile in ("h3", "qwen21", "allinone", "simpai") and isinstance(tier_profiles, dict) and tier_profiles:
+        if target_profile in ("qwen21", "allinone", "simpai"):
+            select_fn = globals().get("_select_qwen21_gpu_tier")
+            default_tier = "vram_24g_int8"
+        else:
+            select_fn = globals().get("_select_h3_gpu_tier")
+            default_tier = "vram_24g_q4"
+        tier_key = select_fn() if callable(select_fn) else default_tier
+        if target_profile in ("qwen21", "allinone", "simpai"):
+            q_tier_key = tier_key
+        tier_cfg = tier_profiles.get(tier_key)
+        if tier_cfg is None:
+            tier_cfg = tier_profiles.get(default_tier)
+        if isinstance(tier_cfg, dict):
+            raw_primary = tier_cfg.get("prewarm_targets")
+            if "secondary_targets" in tier_cfg and tier_cfg.get("secondary_targets") is not None:
+                raw_secondary = tier_cfg.get("secondary_targets")
+        elif isinstance(tier_cfg, list):
+            raw_primary = tier_cfg
+
+    if not q_tier_key and target_profile in ("qwen21", "allinone", "simpai"):
+        select_q_fn = globals().get("_select_qwen21_gpu_tier")
+        q_tier_key = select_q_fn() if callable(select_q_fn) else "vram_24g_int8"
+
+    if not (isinstance(raw_primary, list) and raw_primary):
+        raw_primary = manifest.get("prewarm_targets")
+
+    secondary = _parse_manifest_target_list(
+        raw_secondary,
+        target_profile,
+        models_root,
+        top_hf_repo,
+        prefer_private,
+        default_prefer_nvme=True,
+    )
+
+    if isinstance(raw_primary, list) and raw_primary:
+        primary = _parse_manifest_target_list(
+            raw_primary,
+            target_profile,
+            models_root,
+            top_hf_repo,
+            prefer_private,
+            default_prefer_nvme=False,
+        )
+        extra_rels = _collect_simpai_pe_rels() + _discover_extra_for_profile(q_tier_key == "vram_24g_int8")
+        secondary = _append_unique_secondary(primary, secondary, extra_rels)
+        return _resolve_allinone_drive_paths(primary), _resolve_allinone_drive_paths(secondary)
+
+    if target_profile == "h3":
+        select_fn = globals().get("_select_h3_gpu_tier")
+        tier_key = select_fn() if callable(select_fn) else "vram_24g_q4"
+        h3_sec_rels: Tuple[str, ...] = ()
+        if tier_key == "ultra_vram_bf16":
+            h3_rels = (
+                "vae/minimax_h3_image_vae_fp16.safetensors",
+                "diffusion_models/minimax_h3_image_pruned_bf16.safetensors",
+                "text_encoders/qwen3vl_32b_minimax_h3_ultra_uncensored_heretic_int8_convrot.safetensors",
+            )
+            h3_sec_rels = (
+                "vae/minimax_h3_video_vae_fp16.safetensors",
+                "diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors",
+            )
+        elif tier_key == "high_vram_int8":
+            h3_rels = (
+                "vae/minimax_h3_image_vae_fp16.safetensors",
+                "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors",
+                "text_encoders/qwen3vl_32b_heretic_minimax_h3_nvfp4.safetensors",
+            )
+            h3_sec_rels = (
+                "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+            )
+        else:
+            h3_rels = (
+                "vae/minimax_h3_image_vae_fp16.safetensors",
+                "diffusion_models/MiniMax-H3-Image-Pruned-Q4_K_M.gguf",
+                "text_encoders/qwen3vl_32b_heretic_minimax_h3_nvfp4.safetensors",
+            )
+        primary = _parse_manifest_target_list(
+            [{"rel_path": rel_p} for rel_p in h3_rels],
+            target_profile,
+            models_root,
+            top_hf_repo,
+            prefer_private,
+            default_prefer_nvme=False,
+        )
+        if not secondary and h3_sec_rels:
+            secondary = _parse_manifest_target_list(
+                [{"rel_path": rel_p} for rel_p in h3_sec_rels],
+                target_profile,
+                models_root,
+                top_hf_repo,
+                prefer_private,
+                default_prefer_nvme=True,
+            )
+        return primary, secondary
+
+    if target_profile in ("qwen21", "allinone", "simpai"):
+        tier_key = q_tier_key or "vram_24g_int8"
+        tier_map = globals().get("QWEN21_TIER_PREWARM_RELS") or {}
+        tier_rels = tier_map.get(tier_key) or tier_map.get("vram_24g_int8") or {}
+        primary = _parse_manifest_target_list(
+            [{"rel_path": rel_p} for rel_p in tier_rels.get("primary", ())],
+            target_profile,
+            models_root,
+            top_hf_repo,
+            prefer_private,
+            default_prefer_nvme=False,
+        )
+        if not secondary:
+            sec_rels = list(tier_rels.get("secondary", ()))
+            if target_profile == "allinone":
+                wai_rel = "checkpoints/waiNSFWIllustrious_v150.safetensors"
+                has_wai = any(
+                    os.path.isfile(os.path.join(sib_m, wai_rel))
+                    for tag, sib_m in shared_roots
+                    if tag == "sdxl"
+                )
+                if has_wai and wai_rel not in sec_rels:
+                    sec_rels.append(wai_rel)
+            secondary = _parse_manifest_target_list(
+                [{"rel_path": rel_p} for rel_p in sec_rels],
+                target_profile,
+                models_root,
+                top_hf_repo,
+                prefer_private,
+                default_prefer_nvme=True,
+            )
+        extra_rels = _collect_simpai_pe_rels() + _discover_extra_for_profile(tier_key == "vram_24g_int8")
+        secondary = _append_unique_secondary(primary, secondary, extra_rels)
+        return _resolve_allinone_drive_paths(primary), _resolve_allinone_drive_paths(secondary)
+
+    if target_profile != "sdxl":
+        return [], secondary
+
+    ckpt_dir = os.path.join(models_root, "checkpoints")
+    wai_rel = "checkpoints/waiNSFWIllustrious_v150.safetensors"
+    wai_fp = os.path.join(models_root, wai_rel)
+    chosen_rel = ""
+    chosen_drive = ""
+    chosen_size = 0
+    if os.path.isfile(wai_fp):
+        chosen_rel = wai_rel
+        chosen_drive = wai_fp
+        try:
+            chosen_size = os.path.getsize(wai_fp)
+        except OSError:
+            chosen_size = 0
+    elif os.path.isdir(ckpt_dir):
+        for fn in sorted(os.listdir(ckpt_dir)):
+            if not fn.lower().endswith((".safetensors", ".ckpt")):
+                continue
+            fp = os.path.join(ckpt_dir, fn)
+            try:
+                if os.path.isfile(fp) and os.path.getsize(fp) <= 8 * (1024 ** 3):
+                    chosen_rel = f"checkpoints/{fn}"
+                    chosen_drive = fp
+                    chosen_size = os.path.getsize(fp)
+                    break
+            except OSError:
+                pass
+    elif top_hf_repo:
+        chosen_rel = wai_rel
+        chosen_drive = wai_fp
+
+    targets: List[Dict[str, Any]] = []
+    if chosen_rel:
+        builtin_list = list(COMFY_BUILTIN_SDXL_HF_MIRRORS.get(chosen_rel, []))
+        hf_sources = _build_hf_sources_for_target(
+            chosen_rel,
+            [],
+            top_hf_repo,
+            builtin_list,
+            prefer_private=prefer_private,
+        )
+        if chosen_size <= 0:
+            src_sizes = [int(s.get("expected_size") or 0) for s in hf_sources if int(s.get("expected_size") or 0) > 0]
+            if src_sizes:
+                chosen_size = src_sizes[0]
+        targets.append({
+            "rel_path": chosen_rel,
+            "drive_path": chosen_drive,
+            "hf_sources": hf_sources,
+            "hf_repo": hf_sources[0]["hf_repo"] if hf_sources else "",
+            "hf_filename": hf_sources[0]["hf_filename"] if hf_sources else chosen_rel,
+            "expected_size": chosen_size,
+            "prefer_nvme": False,
+        })
+    sdxl_vae_rel = "vae/sdxl_vae.safetensors"
+    if models_root and os.path.isfile(os.path.join(models_root, sdxl_vae_rel)) and chosen_rel != sdxl_vae_rel:
+        targets.extend(
+            _parse_manifest_target_list(
+                [{"rel_path": sdxl_vae_rel}],
+                target_profile,
+                models_root,
+                top_hf_repo,
+                prefer_private,
+                default_prefer_nvme=False,
+            )
+        )
+    secondary = _append_unique_secondary(targets, secondary, _discover_extra_for_profile(False))
+    return targets, secondary
+
+
+def _collect_prewarm_targets(profile: str, persist_root: str) -> List[Dict[str, Any]]:
+    primary, _ = _collect_prewarm_target_tiers(profile, persist_root)
+    return primary
+
+
+def _verify_file_sha256(file_path: str, expected_sha256: str) -> bool:
+    import hashlib
+    exp = str(expected_sha256 or "").strip().lower()
+    if not exp:
+        return True
+    if not file_path or not os.path.isfile(file_path):
+        return False
+    try:
+        with open(file_path, "rb") as f:
+            if hasattr(hashlib, "file_digest"):
+                digest = hashlib.file_digest(f, "sha256").hexdigest()
+            else:
+                h = hashlib.sha256()
+                while True:
+                    chunk = f.read(8 * 1024 * 1024)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+                digest = h.hexdigest()
+        return digest.lower() == exp
+    except Exception:
+        return False
+
+
+def _sanitize_error_secret(err_text: str, secret: str) -> str:
+    msg = str(err_text or "")
+    if secret:
+        msg = msg.replace(secret, "***")
+    return msg
+
+
+def _download_target_from_hf(
+    hf_repo: str,
+    hf_filename: str,
+    part_path: str,
+    hf_token: str,
+    expected_size: int,
+    on_progress,
+    cancel_check=None,
+    expected_sha256: str = "",
+    stage_token: str = "",
+) -> bool:
+    if not hf_repo or not hf_filename:
+        return False
+    import uuid
+    os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
+    tok_tag = re.sub(r"[^A-Za-z0-9_-]", "", str(stage_token or "")) or uuid.uuid4().hex[:8]
+    stage_dir = os.path.join(os.path.dirname(part_path), f".hf_stage_{tok_tag}_{os.path.basename(part_path)}")
+    stop_evt = threading.Event()
+    try:
+        import huggingface_hub
+    except Exception as imp_ex:
+        print(f"[Prewarm] HuggingFace 客户端未就绪，自动尝试下一候选源: {imp_ex}")
+        return False
+
+    os.makedirs(os.path.dirname(part_path), exist_ok=True)
+    shutil.rmtree(stage_dir, ignore_errors=True)
+    os.makedirs(stage_dir, exist_ok=True)
+
+    def _poll_progress():
+        t_start = time.time()
+        last_bytes = 0
+        last_ts = t_start
+        while not stop_evt.wait(1.5):
+            if callable(cancel_check) and cancel_check():
+                break
+            cur_bytes = 0
+            try:
+                for w_root, _, files in os.walk(stage_dir):
+                    for fn in files:
+                        if fn.endswith((".lock", ".metadata", ".json")):
+                            continue
+                        fp = os.path.join(w_root, fn)
+                        try:
+                            cur_bytes += os.path.getsize(fp)
+                        except OSError:
+                            pass
+            except Exception:
+                pass
+            now_ts = time.time()
+            dt = max(0.1, now_ts - last_ts)
+            speed_mb_s = max(0.0, (cur_bytes - last_bytes) / dt / (1024 * 1024))
+            if cur_bytes > last_bytes:
+                last_bytes = cur_bytes
+                last_ts = now_ts
+            if callable(on_progress):
+                try:
+                    on_progress(cur_bytes, speed_mb_s)
+                except Exception:
+                    pass
+
+    mon_t = threading.Thread(target=_poll_progress, daemon=True)
+    mon_t.start()
+    try:
+        dl_kwargs: Dict[str, Any] = {
+            "repo_id": hf_repo,
+            "filename": hf_filename,
+            "local_dir": stage_dir,
+        }
+        if hf_token:
+            dl_kwargs["token"] = hf_token
+        dl_path = huggingface_hub.hf_hub_download(**dl_kwargs)
+        stop_evt.set()
+        mon_t.join(timeout=0.5)
+        if callable(cancel_check) and cancel_check():
+            return False
+        if not dl_path or not os.path.isfile(dl_path):
+            return False
+        actual_sz = os.path.getsize(dl_path)
+        if actual_sz <= 0:
+            return False
+        if expected_size > 0 and (actual_sz < int(expected_size * 0.95) or actual_sz > int(expected_size * 1.05)):
+            print(f"[Prewarm] ⚠️ HF 文件体积不符预期 (got={actual_sz}, expected={expected_size})，自动尝试下一候选源")
+            return False
+        try:
+            os.replace(dl_path, part_path)
+        except OSError:
+            shutil.copy2(dl_path, part_path)
+        if not (os.path.isfile(part_path) and os.path.getsize(part_path) > 0):
+            return False
+        if expected_sha256 and not _verify_file_sha256(part_path, expected_sha256):
+            print(f"[Prewarm] ⚠️ HF 文件指纹校验失败 ({hf_repo}/{hf_filename})，已丢弃并自动切换下一个源")
+            try:
+                os.remove(part_path)
+            except OSError:
+                pass
+            return False
+        return True
+    except Exception as ex:
+        stop_evt.set()
+        safe_err = _sanitize_error_secret(str(ex), hf_token)
+        env_tok = (os.environ.get("HF_TOKEN") or "").strip()
+        if env_tok:
+            safe_err = _sanitize_error_secret(safe_err, env_tok)
+        print(f"[Prewarm] ⚠️ HuggingFace 拉取失败 ({hf_repo}/{hf_filename}): {safe_err}，自动尝试下一候选源")
+        if os.path.exists(part_path):
+            try:
+                os.remove(part_path)
+            except OSError:
+                pass
+        return False
+    finally:
+        stop_evt.set()
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+def _parse_rclone_speed_mb_s(line: str) -> float:
+    m = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*([kKMGT]?i?B)/s", line)
+    if not m:
+        return 0.0
+    val = float(m.group(1))
+    unit = m.group(2).lower()
+    if unit in ("b",):
+        return val / (1024 * 1024)
+    if unit in ("kb", "kib"):
+        return val / 1024.0
+    if unit in ("mb", "mib"):
+        return val
+    if unit in ("gb", "gib"):
+        return val * 1024.0
+    return val
+
+
+def _download_target_from_rclone_multistream(
+    drive_path: str,
+    part_path: str,
+    expected_size: int,
+    on_progress,
+    cancel_check=None,
+) -> bool:
+    remote_fn = globals().get("_drive_remote_target_for_path")
+    remote_src = remote_fn(drive_path) if callable(remote_fn) else None
+    if not remote_src or not shutil.which("rclone"):
+        return False
+
+    os.makedirs(os.path.dirname(part_path), exist_ok=True)
+    if os.path.exists(part_path):
+        try:
+            os.remove(part_path)
+        except OSError:
+            pass
+
+    cmd = [
+        "rclone", "copyto", remote_src, part_path,
+        "--multi-thread-streams", "16",
+        "--multi-thread-cutoff", "64M",
+        "--buffer-size", "64M",
+        "--drive-chunk-size", "256M",
+        "--inplace",
+        "--stats", "2s",
+        "--stats-one-line",
+        "--timeout", "30s",
+        "--contimeout", "15s",
+        "--low-level-retries", "3",
+        "--retries", "2",
+    ]
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        t_start = time.time()
+        last_speed = 0.0
+        if proc.stdout is not None:
+            for raw_line in proc.stdout:
+                if callable(cancel_check) and cancel_check():
+                    proc.terminate()
+                    return False
+                line = raw_line.strip()
+                if line:
+                    sp = _parse_rclone_speed_mb_s(line)
+                    if sp > 0:
+                        last_speed = sp
+                cur_bytes = 0
+                if os.path.isfile(part_path):
+                    try:
+                        cur_bytes = os.path.getsize(part_path)
+                    except OSError:
+                        cur_bytes = 0
+                if last_speed <= 0 and cur_bytes > 0:
+                    last_speed = cur_bytes / max(0.1, time.time() - t_start) / (1024 * 1024)
+                if callable(on_progress) and (cur_bytes > 0 or last_speed > 0):
+                    try:
+                        on_progress(cur_bytes, last_speed)
+                    except Exception:
+                        pass
+        rc = proc.wait()
+        if rc == 0 and os.path.isfile(part_path):
+            actual_sz = os.path.getsize(part_path)
+            if actual_sz > 0 and (expected_size <= 0 or actual_sz >= int(expected_size * 0.95)):
+                return True
+    except Exception as ex:
+        print(f"[Prewarm] ⚠️ rclone 多流直拉异常，回退 FUSE 读取: {ex}")
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    if os.path.exists(part_path):
+        try:
+            os.remove(part_path)
+        except OSError:
+            pass
+    return False
+
+
+def _download_target_from_local_copy(
+    drive_path: str,
+    part_path: str,
+    on_progress,
+    cancel_check=None,
+) -> bool:
+    if not drive_path or not os.path.isfile(drive_path):
+        return False
+    os.makedirs(os.path.dirname(part_path), exist_ok=True)
+    chunk_sz = 16 * 1024 * 1024
+    copied = 0
+    t0 = time.time()
+    try:
+        with open(drive_path, "rb") as rf, open(part_path, "wb") as wf:
+            while True:
+                if callable(cancel_check) and cancel_check():
+                    return False
+                buf = rf.read(chunk_sz)
+                if not buf:
+                    break
+                wf.write(buf)
+                copied += len(buf)
+                if callable(on_progress):
+                    speed_mb_s = copied / max(0.1, time.time() - t0) / (1024 * 1024)
+                    try:
+                        on_progress(copied, speed_mb_s)
+                    except Exception:
+                        pass
+            wf.flush()
+        return copied > 0 and os.path.isfile(part_path)
+    except Exception:
+        if os.path.exists(part_path):
+            try:
+                os.remove(part_path)
+            except OSError:
+                pass
+        return False
+
+
+def _check_fast_cache_hit(link_path: str, drive_path: str, expected_size: int) -> int:
+    if not (os.path.exists(link_path) and os.path.isfile(link_path)):
+        return 0
+    try:
+        cached_sz = os.path.getsize(link_path)
+    except OSError:
+        cached_sz = 0
+    ref_sz = int(expected_size or 0)
+    if ref_sz <= 0 and drive_path and os.path.isfile(drive_path):
+        try:
+            ref_sz = os.path.getsize(drive_path)
+        except OSError:
+            ref_sz = 0
+    if (ref_sz > 0 and cached_sz == ref_sz) or (ref_sz == 0 and cached_sz > 0):
+        return cached_sz
+    return 0
+
+
+def _acquire_prewarm_target(
+    tgt: Dict[str, Any],
+    fast_root: str,
+    hf_token: str,
+    tier_label: str,
+    link_path: str,
+    real_dst: str,
+    cancel_check,
+    progress_factory=None,
+    stage_token: str = "",
+) -> Tuple[bool, str, int]:
+    rel_path = tgt["rel_path"]
+    drive_path = tgt["drive_path"]
+    expected_size = int(tgt.get("expected_size") or 0)
+    hf_sources = tgt.get("hf_sources")
+    if not hf_sources and tgt.get("hf_repo"):
+        hf_sources = [{
+            "hf_repo": tgt["hf_repo"],
+            "hf_filename": tgt.get("hf_filename") or rel_path,
+            "is_public": False,
+            "expected_size": expected_size,
+            "expected_sha256": "",
+        }]
+
+    tok_suffix = re.sub(r"[^A-Za-z0-9_-]", "", str(stage_token or ""))
+    part_path = f"{real_dst}.{tok_suffix}.part" if tok_suffix else (real_dst + ".part")
+    downloaded_ok = False
+    used_source = ""
+    for hf_src in (hf_sources or []):
+        if cancel_check():
+            break
+        src_repo = str(hf_src.get("hf_repo") or "").strip()
+        src_filename = str(hf_src.get("hf_filename") or "").strip() or rel_path
+        if not src_repo or not src_filename:
+            continue
+        is_public = bool(hf_src.get("is_public", False))
+        src_token = "" if is_public else hf_token
+        src_label = "HuggingFace 公共库" if is_public else "HuggingFace 私有库"
+        src_expected_sz = int(hf_src.get("expected_size") or 0) or expected_size
+        src_expected_sha = str(hf_src.get("expected_sha256") or "").strip()
+        if os.path.exists(part_path):
+            try:
+                os.remove(part_path)
+            except OSError:
+                pass
+        hf_kwargs: Dict[str, Any] = {
+            "cancel_check": cancel_check,
+            "expected_sha256": src_expected_sha,
+        }
+        if tok_suffix:
+            hf_kwargs["stage_token"] = tok_suffix
+        downloaded_ok = _download_target_from_hf(
+            src_repo,
+            src_filename,
+            part_path,
+            src_token,
+            src_expected_sz,
+            progress_factory(src_label, tier_label) if callable(progress_factory) else None,
+            **hf_kwargs,
+        )
+        if downloaded_ok:
+            used_source = src_label
+            break
+
+    if not downloaded_ok and not cancel_check():
+        downloaded_ok = _download_target_from_rclone_multistream(
+            drive_path,
+            part_path,
+            expected_size,
+            progress_factory("Google Drive 多流", tier_label) if callable(progress_factory) else None,
+            cancel_check=cancel_check,
+        )
+        if downloaded_ok:
+            used_source = "Google Drive 多流"
+
+    if not downloaded_ok and not cancel_check():
+        downloaded_ok = _download_target_from_local_copy(
+            drive_path,
+            part_path,
+            progress_factory("Google Drive", tier_label) if callable(progress_factory) else None,
+            cancel_check=cancel_check,
+        )
+        if downloaded_ok:
+            used_source = "Google Drive"
+
+    if cancel_check() or not downloaded_ok:
+        if os.path.exists(part_path):
+            try:
+                os.remove(part_path)
+            except OSError:
+                pass
+        return False, used_source, 0
+
+    _commit_fast_cache_file(part_path, real_dst, link_path, fast_root, rel_path)
+    file_sz = os.path.getsize(real_dst) if os.path.isfile(real_dst) else expected_size
+    return True, used_source, max(0, int(file_sz))
+
+
+def _start_prewarm_profile_models_async(
+    profile: str,
+    persist_root: str,
+    force: bool = False,
+    prewarm_groups: Any = None,
+):
+    """开机首秒在后台并行预拉工作区主模型至 RAMDisk/本地高速盘，主模型就绪后继续在后台静默缓存次要模型至 NVMe。"""
+    global _PREWARM_TOKEN, _PREWARM_ACTIVE_PROFILE, _PREWARM_ACTIVE_PERSIST_ROOT, _PREWARM_ACTIVE_GROUPS, _PREWARM_ACTIVE_THREAD
+    target_profile = _normalize_comfy_profile(profile)
+    target_groups: Optional[List[str]] = None
+    if target_profile == "allinone" and prewarm_groups is not None:
+        norm_grp_fn = globals().get("_normalize_allinone_prewarm_groups")
+        target_groups = norm_grp_fn(prewarm_groups) if callable(norm_grp_fn) else list(prewarm_groups)
+
+    labels_map = globals().get("ALLINONE_PREWARM_GROUP_LABELS_ZH") or {
+        "qwen21": "Qwen 2.1",
+        "sdxl": "SDXL",
+        "h3_image": "H3 图像",
+        "h3_video": "H3 视频",
+    }
+    if target_profile == "allinone":
+        disp_groups = target_groups if target_groups is not None else ["qwen21"]
+        profile_disp = " + ".join(labels_map.get(g, g) for g in disp_groups) if disp_groups else "ALLINONE"
+    else:
+        profile_disp = target_profile.upper()
+
+    with _PREWARM_LOCK:
+        active_alive = _PREWARM_ACTIVE_THREAD is not None and _PREWARM_ACTIVE_THREAD.is_alive()
+        prev_groups = globals().get("_PREWARM_ACTIVE_GROUPS")
+        if (
+            not force
+            and _PREWARM_ACTIVE_PROFILE == target_profile
+            and _PREWARM_ACTIVE_PERSIST_ROOT == persist_root
+            and prev_groups == target_groups
+            and (active_alive or COMFYUI_STATE.get("prewarm_state") == "done")
+        ):
+            return
+        _PREWARM_TOKEN += 1
+        my_tok = _PREWARM_TOKEN
+        _PREWARM_ACTIVE_PROFILE = target_profile
+        _PREWARM_ACTIVE_PERSIST_ROOT = persist_root
+        _PREWARM_ACTIVE_GROUPS = list(target_groups) if target_groups is not None else None
+        if target_profile == "allinone" and target_groups is not None:
+            COMFYUI_STATE["prewarm_groups"] = list(target_groups)
+
+    def _is_cancelled() -> bool:
+        return (
+            _PREWARM_TOKEN != my_tok
+            or not (COMFYUI_STATE.get("is_running") or COMFYUI_STATE.get("is_starting"))
+            or _get_active_comfy_profile() != target_profile
+        )
+
+    def _worker():
+        import inspect
+        t0 = time.time()
+        finished_cleanly = False
+        try:
+            tiers_fn = globals().get("_collect_prewarm_target_tiers")
+            if callable(tiers_fn):
+                supports_groups = False
+                try:
+                    sig_params = inspect.signature(tiers_fn).parameters
+                    supports_groups = (
+                        "prewarm_groups" in sig_params
+                        or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+                    )
+                except (TypeError, ValueError):
+                    supports_groups = False
+                if target_groups is not None and supports_groups:
+                    targets, secondary_targets = tiers_fn(
+                        target_profile,
+                        persist_root,
+                        prewarm_groups=target_groups,
+                    )
+                else:
+                    targets, secondary_targets = tiers_fn(target_profile, persist_root)
+            else:
+                targets = _collect_prewarm_targets(target_profile, persist_root)
+                secondary_targets = []
+
+            if not targets and not secondary_targets:
+                if _PREWARM_TOKEN == my_tok:
+                    COMFYUI_STATE["prewarm_state"] = "idle"
+                    COMFYUI_STATE["prewarm_message"] = ""
+                finished_cleanly = True
+                return
+
+            fast_root = _ensure_comfy_fast_model_dirs()
+            hf_token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_HUB_TOKEN") or "").strip()
+
+            if targets:
+                total_known_bytes = sum(max(0, int(t.get("expected_size") or 0)) for t in targets)
+                COMFYUI_STATE["prewarm_state"] = "warming"
+                if total_known_bytes > 0:
+                    COMFYUI_STATE["prewarm_message"] = (
+                        f"⚡ 正在后台高速预热 {profile_disp} 主模型至本地高速盘 (0% · 0/{total_known_bytes / (1024 ** 3):.2f} GB)..."
+                    )
+                else:
+                    COMFYUI_STATE["prewarm_message"] = f"⚡ 正在后台高速预热 {profile_disp} 主模型至本地高速盘..."
+                print(f"[Prewarm] 开始后台并行预热 {len(targets)} 个 {profile_disp} 主模型 -> {fast_root}")
+
+                completed_bytes = 0
+                actual_total_bytes = 0
+                all_cache_hits = True
+                last_source_label = "本地高速缓存"
+                last_tier_label = "本地高速盘"
+                last_msg_ts = 0.0
+
+                def _make_progress_cb(src_lbl: str, t_lbl: str):
+                    def _cb(cur_file_bytes: int, speed_mb_s: float):
+                        nonlocal last_msg_ts
+                        if _is_cancelled():
+                            return
+                        now_ts = time.time()
+                        if (now_ts - last_msg_ts) < 0.8:
+                            return
+                        last_msg_ts = now_ts
+                        if total_known_bytes > 0:
+                            cur_total = completed_bytes + max(0, int(cur_file_bytes))
+                            pct = min(99, int(cur_total * 100 / total_known_bytes))
+                            COMFYUI_STATE["prewarm_message"] = (
+                                f"⚡ 正在从 {src_lbl} 高速预热 {profile_disp} 主模型至{t_lbl} ({pct}% · {speed_mb_s:.1f} MB/s)..."
+                            )
+                        else:
+                            dl_mb = max(0, int(cur_file_bytes)) / (1024 * 1024)
+                            COMFYUI_STATE["prewarm_message"] = (
+                                f"⚡ 正在从 {src_lbl} 高速预热 {profile_disp} 主模型至{t_lbl} ({dl_mb:.0f} MB · {speed_mb_s:.1f} MB/s)..."
+                            )
+                    return _cb
+
+                for tgt in targets:
+                    if _is_cancelled():
+                        return
+                    rel_path = tgt["rel_path"]
+                    drive_path = tgt["drive_path"]
+                    expected_size = int(tgt.get("expected_size") or 0)
+                    link_path, real_dst, tier_label = _pick_fast_cache_dest(
+                        rel_path,
+                        expected_size,
+                        fast_root,
+                        force_nvme=bool(tgt.get("prefer_nvme", False)),
+                    )
+                    last_tier_label = tier_label
+
+                    hit_sz = _check_fast_cache_hit(link_path, drive_path, expected_size)
+                    if hit_sz > 0:
+                        _record_managed_fast_cache_entry(fast_root, rel_path)
+                        completed_bytes += hit_sz
+                        actual_total_bytes += hit_sz
+                        continue
+
+                    all_cache_hits = False
+                    downloaded_ok, used_source, file_sz = _acquire_prewarm_target(
+                        tgt,
+                        fast_root,
+                        hf_token,
+                        tier_label,
+                        link_path,
+                        real_dst,
+                        _is_cancelled,
+                        progress_factory=_make_progress_cb,
+                        stage_token=f"tok{my_tok}",
+                    )
+                    if _is_cancelled():
+                        return
+                    if not downloaded_ok:
+                        raise RuntimeError(f"无法获取主模型 {rel_path}（HuggingFace 与 Google Drive 均未命中）")
+
+                    completed_bytes += file_sz
+                    actual_total_bytes += file_sz
+                    last_source_label = used_source or last_source_label
+                    print(f"[Prewarm] 已就绪 ({last_source_label} -> {tier_label}): {rel_path} ({file_sz / (1024 ** 3):.2f} GB)")
+
+                elapsed = max(0.1, time.time() - t0)
+                if _is_cancelled():
+                    return
+                gb_done = actual_total_bytes / (1024 ** 3)
+                COMFYUI_STATE["prewarm_state"] = "done"
+                if all_cache_hits:
+                    COMFYUI_STATE["prewarm_message"] = (
+                        f"⚡ {profile_disp} 主模型已在{last_tier_label}缓存就绪（{gb_done:.2f} GB，免重复下载）"
+                    )
+                else:
+                    avg_mb_s = (actual_total_bytes / (1024 * 1024)) / elapsed
+                    COMFYUI_STATE["prewarm_message"] = (
+                        f"⚡ {profile_disp} 主模型已从 {last_source_label} 预热至{last_tier_label}（{gb_done:.2f} GB · {elapsed:.1f}s · {avg_mb_s:.0f} MB/s，首图秒进显存）"
+                    )
+                print(f"[Prewarm] 完成 {profile_disp} 主模型预热: {gb_done:.2f} GB in {elapsed:.1f}s ({last_source_label} -> {last_tier_label})")
+                finished_cleanly = True
+                if target_profile in ("qwen21", "allinone"):
+                    # 主模型（目标精度）落盘后重新校准工作流精度，确保冷启动从 HF 拉到 bf16 后也能自动切换
+                    q_sync_fn = globals().get("_sync_qwen21_gpu_tier_default_workflow")
+                    q_paths_fn = globals().get("_resolve_comfyui_paths_safe")
+                    if callable(q_sync_fn) and callable(q_paths_fn):
+                        try:
+                            q_comfy_root = q_paths_fn(target_profile)[0]
+                            q_sync_fn(q_comfy_root, persist_root)
+                            if target_profile == "allinone":
+                                aio_sync_fn = globals().get("_sync_allinone_default_workflow")
+                                if callable(aio_sync_fn):
+                                    aio_sync_fn(
+                                        q_comfy_root,
+                                        persist_root,
+                                        prewarm_groups=target_groups,
+                                        _sync_qwen21=False,
+                                    )
+                        except Exception as q_ex:
+                            print(f"[Prewarm] ⚠️ Qwen2.1 工作流精度校准跳过: {q_ex}")
+            else:
+                COMFYUI_STATE["prewarm_state"] = "done"
+                COMFYUI_STATE["prewarm_message"] = ""
+                finished_cleanly = True
+
+            # 二级次要模型后台静默预热（始终写入本地 NVMe 高速盘，绝不阻塞主模型就绪状态与 RAMDisk）
+            if secondary_targets and not _is_cancelled():
+                print(f"[Prewarm] 开始后台静默预热 {len(secondary_targets)} 个次要模型至本地高速盘...")
+                try:
+                    for tgt in secondary_targets:
+                        if _is_cancelled():
+                            break
+                        rel_path = tgt["rel_path"]
+                        drive_path = tgt["drive_path"]
+                        expected_size = int(tgt.get("expected_size") or 0)
+                        link_path, real_dst, tier_label = _pick_fast_cache_dest(
+                            rel_path,
+                            expected_size,
+                            fast_root,
+                            force_nvme=True,
+                        )
+                        hit_sz = _check_fast_cache_hit(link_path, drive_path, expected_size)
+                        if hit_sz > 0:
+                            _record_managed_fast_cache_entry(fast_root, rel_path)
+                            continue
+
+                        disk_probe = os.path.dirname(real_dst) if os.path.exists(os.path.dirname(real_dst)) else fast_root
+                        try:
+                            free_bytes = int(shutil.disk_usage(disk_probe).free)
+                        except OSError:
+                            free_bytes = 0
+                        required_free = max(expected_size, 1024 ** 3) + 10 * (1024 ** 3)
+                        if free_bytes < required_free:
+                            print(
+                                f"[Prewarm] ⚠️ 磁盘剩余空间不足 "
+                                f"({free_bytes / (1024 ** 3):.1f} GB < 需要 {required_free / (1024 ** 3):.1f} GB)，"
+                                f"跳过后台预热次要模型: {rel_path}"
+                            )
+                            continue
+
+                        downloaded_ok, used_source, file_sz = _acquire_prewarm_target(
+                            tgt,
+                            fast_root,
+                            hf_token,
+                            tier_label,
+                            link_path,
+                            real_dst,
+                            _is_cancelled,
+                            progress_factory=None,
+                        )
+                        if downloaded_ok:
+                            print(
+                                f"[Prewarm] 次要模型已后台就绪 ({used_source} -> {tier_label}): "
+                                f"{rel_path} ({file_sz / (1024 ** 3):.2f} GB)"
+                            )
+                        elif not _is_cancelled():
+                            print(f"[Prewarm] ⚠️ 次要模型后台预热未命中（已跳过，不影响正常生图）: {rel_path}")
+                except Exception as sec_ex:
+                    print(f"[Prewarm] ⚠️ 次要模型后台预热异常（不影响主模型就绪状态）: {sec_ex}")
+        except Exception as ex:
+            if _PREWARM_TOKEN == my_tok:
+                COMFYUI_STATE["prewarm_state"] = "error"
+                COMFYUI_STATE["prewarm_message"] = f"⚠️ 模型预热中断（不影响正常生图）: {ex}"
+                print(f"[Prewarm] 预热异常: {ex}")
+                finished_cleanly = True
+        finally:
+            if not finished_cleanly and _PREWARM_TOKEN == my_tok:
+                COMFYUI_STATE["prewarm_state"] = "idle"
+                COMFYUI_STATE["prewarm_message"] = ""
+
+    t = threading.Thread(target=_worker, daemon=True)
+    with _PREWARM_LOCK:
+        _PREWARM_ACTIVE_THREAD = t
+    t.start()
+
+
+# === SIMPAI STUDIO RUNTIME ===
+
+SIMPAI_PROC_LOG = "/tmp/easycolab_simpai_proc.log"
+FORGE_PROC_LOG = "/tmp/easycolab_forgeneo_proc.log"
+
+SIMPAI_MODEL_TOP_CATEGORIES: Tuple[str, ...] = (
+    "checkpoints", "loras", "embeddings", "configs", "vae_approx", "vae",
+    "upscale_models", "latent_upscale_models", "inpaint", "controlnet",
+    "clip", "clip_vision", "prompt_expansion", "llms", "LLM", "wildcards",
+    "safety_checker", "sams", "unet", "rembg", "birefnet", "layer_model",
+    "diffusers", "ipadapter", "pulid", "insightface", "style_models", "gligen",
+    "hypernetworks", "photomaker", "audio_encoders", "background_removal",
+    "frame_interpolation", "geometry_estimation", "optical_flow",
+    "model_patches", "grounding-dino", "detection", "ultralytics",
+    "liveportrait", "diffusion_models", "text_encoders", "sam3", "sam3dbody",
+    "sharp", "lsnet", "SEEDVR2", "vosr2", "hunyuan_foley", "qwen-tts",
+    "wd14_tagger", "annotators",
+)
+
+SIMPAI_ALLINONE_EXTRA_NODES: Tuple[str, ...] = (
+    "AIGODLIKE-COMFYUI-TRANSLATION",
+    "ComfyMath",
+    "ComfyUI-Inspire-Pack",
+    "ComfyUI-SizeFromPresets",
+    "ComfyUI_TiledKSampler",
+    "Comfyui-Qwen-Image-2.1-BlockCache-T8",
+    "Derfuu_ComfyUI_ModdedNodes",
+    "Goohaitools-comfyui",
+    "cg-image-picker",
+    "comfyui-dynamicprompts",
+    "comfyui-prompt-reader-node",
+    "masquerade-nodes-comfyui",
+    "story_control_nodes_customer_v1",
+    "was-node-suite-comfyui",
+)
+
+SIMPAI_ORT_CUDA13_INDEX = "https://aiinfra.pkgs.visualstudio.com/PublicPackages/_packaging/ort-cuda-13-nightly/pypi/simple/"
+SIMPAI_ORT_CUDA13_SPEC = "onnxruntime-gpu==1.27.0.dev20260511001"
+SIMPAI_BASE_PKG_VERSION = "0.3.57"
+# SimpAI 运行在独立 --system-site-packages 虚拟环境中，必须保留 numpy/gradio/pydantic/httpx/bitsandbytes 等隔离版本；
+# 仅排除底层 PyTorch/CUDA 与包管理器本身。
+_SIMPAI_PROTECTED_WHEEL_DISTS = {
+    "torch", "torchvision", "torchaudio", "xformers", "triton",
+    "pip", "setuptools", "wheel", "uv",
+}
+_SIMPAI_ALLOWED_NVIDIA_PKGS = {
+    "nvidia-vfx",
+}
+
+
+def _ensure_simpai_pip_constraints_file(
+    venv_python: str,
+    constraints_file: str = "/tmp/easycolab_simpai_pip_constraints.txt",
+) -> str:
+    """从 SimpAI 隔离虚拟环境按 sys.path 首命中探测全部核心版本生成 PIP_CONSTRAINT，避免被系统旧/新版本覆盖。"""
+    if not venv_python or not os.path.exists(venv_python):
+        return ""
+    probe_code = (
+        "import importlib.metadata as im, json, re\n"
+        "want = {\n"
+        "    'numpy', 'torch', 'torchvision', 'torchaudio', 'scipy',\n"
+        "    'gradio', 'gradio-client', 'transformers', 'huggingface-hub', 'diffusers', 'protobuf',\n"
+        "    'pydantic', 'pydantic-core', 'httpx', 'pillow', 'pyjwt', 'packaging',\n"
+        "    'opencv-contrib-python', 'bitsandbytes', 'kornia', 'python-socketio',\n"
+        "    'comfy-kitchen', 'comfy-aimdo', 'comfyui-frontend-package',\n"
+        "    'comfyui-workflow-templates', 'comfyui-embedded-docs',\n"
+        "    'av', 'translators', 'accelerate', 'peft',\n"
+        "}\n"
+        "pinned = {}\n"
+        "for d in im.distributions():\n"
+        "    nm = (d.metadata.get('Name') or '').strip()\n"
+        "    if not nm:\n"
+        "        continue\n"
+        "    nd = re.sub(r'[-_.]+', '-', nm).lower()\n"
+        "    if nd in want and d.version:\n"
+        "        pinned.setdefault(nd, d.version)\n"
+        "print(json.dumps([f'{k}=={v}' for k, v in sorted(pinned.items())]))\n"
+    )
+    try:
+        res = subprocess.run([venv_python, "-s", "-c", probe_code], capture_output=True, text=True, timeout=15, check=False)
+        if res.returncode != 0 or not res.stdout.strip():
+            return ""
+        lines = [str(x).strip() for x in json.loads(res.stdout.strip().splitlines()[-1]) if str(x).strip()]
+    except Exception:
+        return ""
+    if not lines:
+        return ""
+    try:
+        import uuid
+        os.makedirs(os.path.dirname(constraints_file) or "/tmp", exist_ok=True)
+        tmp_cf = f"{constraints_file}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
+        with open(tmp_cf, "w", encoding="utf-8") as cf:
+            cf.write("\n".join(lines) + "\n")
+        os.replace(tmp_cf, constraints_file)
+        return constraints_file
+    except Exception:
+        return ""
+
+
+_SIMPAI_FAST_DISK_PATCH_MARKER = "[EasyColab] fast disk prefixes override"
+_COMFY_FAST_PROMOTE_PATCH_MARKER = "[EasyColab] auto promote Drive models to fast cache"
+_COMFY_FAST_PROMOTE_PATCH_V2_MARKER = "[EasyColab] auto promote v2 (skip event-loop & metadata scanners)"
+_COMFY_FAST_PROMOTE_PATCH_V3_MARKER = "[EasyColab] auto promote v3 (comfy execution-context allowlist)"
+_COMFY_TRUSTED_INPUT_SYMLINK_PATCH_MARKER = "[EasyColab] allow trusted Drive input symlinks in is_within_directory"
+_SIMPAI_PE_RESIDENCY_PATCH_MARKER = "[EasyColab] high-VRAM PE residency"
+_SIMPAI_MODELINFO_PERF_MARKER = "[EasyColab] skip zero-weight lora & prefer fast-disk hash"
+_SIMPAI_MODELINFO_DRIVE_GUARD_MARKER = "[EasyColab] skip huge drive fuse hash"
+_SIMPAI_HIGH_RAM_PATCH_MARKER = "[EasyColab] auto --high-ram in comfyd"
+_SIMPAI_COMFYD_PORT_PATCH_MARKER = "[EasyColab] dynamic comfyd port override"
+
+
+def _detect_system_ram_gb() -> float:
+    """读取 Linux /proc/meminfo MemTotal 返回系统内存 (GiB)；异常或非 Linux 回退 0.0。"""
+    host_fn = globals().get("_detect_host_ram_gb")
+    if callable(host_fn):
+        try:
+            return float(host_fn() or 0.0)
+        except Exception:
+            return 0.0
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        kb = float(parts[1])
+                        if kb > 0:
+                            return kb / (1024 ** 2)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _detect_available_ram_and_shm_gb() -> Tuple[Optional[float], float]:
+    """Return (MemAvailable_GiB or None, /dev/shm_used_GiB)."""
+    avail_gb: Optional[float] = None
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        kb = float(parts[1])
+                        if kb >= 0:
+                            avail_gb = kb / (1024 ** 2)
+                    break
+    except Exception:
+        pass
+    shm_used_gb = 0.0
+    shm_dir = "/dev/shm"
+    if os.path.isdir(shm_dir):
+        try:
+            du = shutil.disk_usage(shm_dir)
+            shm_used_gb = max(0.0, float(du.used) / (1024 ** 3))
+        except OSError:
+            shm_used_gb = 0.0
+    return avail_gb, shm_used_gb
+
+
+def _should_simpai_enable_high_ram(
+    ram_gb: Optional[float] = None,
+    *,
+    avail_ram_gb: Optional[float] = None,
+    shm_used_gb: Optional[float] = None,
+) -> bool:
+    """根据系统总内存、可用内存与 /dev/shm 占用判断是否安全开启 Comfyd --high-ram。"""
+    explicit_ram = ram_gb is not None
+    if not explicit_ram:
+        detect_fn = globals().get("_detect_system_ram_gb") or globals().get("_detect_host_ram_gb")
+        ram = float(detect_fn() if callable(detect_fn) else 0.0)
+    else:
+        try:
+            ram = float(ram_gb or 0.0)
+        except (TypeError, ValueError):
+            ram = 0.0
+    if ram < 32.0:
+        return False
+
+    eff_avail = avail_ram_gb
+    eff_shm = shm_used_gb
+    if not explicit_ram and eff_avail is None and eff_shm is None:
+        avail_fn = globals().get("_detect_available_ram_and_shm_gb")
+        if callable(avail_fn):
+            eff_avail, eff_shm = avail_fn()
+    min_avail_gb = 14.0 if ram >= 48.0 else 18.0
+    min_non_shm_gb = 22.0 if ram >= 48.0 else 24.0
+    if eff_avail is not None:
+        try:
+            if float(eff_avail) < min_avail_gb:
+                return False
+        except (TypeError, ValueError):
+            pass
+    if eff_shm is not None:
+        try:
+            if (ram - float(eff_shm)) < min_non_shm_gb:
+                return False
+        except (TypeError, ValueError):
+            pass
+    return True
+
+
+def _should_simpai_keep_pe_resident(vram_gb: Optional[float] = None) -> Tuple[bool, bool]:
+    """根据 GPU 显存判断是否常驻 9B PE 与启用 --always-high-vram：(keep_pe_loaded, always_high_vram)。"""
+    if vram_gb is None:
+        detect_fn = globals().get("_detect_gpu_vram_gb")
+        vram = float(detect_fn() if callable(detect_fn) else 0.0)
+    else:
+        try:
+            vram = float(vram_gb or 0.0)
+        except (TypeError, ValueError):
+            vram = 0.0
+    return (vram >= 36.0, vram >= 60.0)
+
+
+def _should_simpai_use_normal_vram(vram_gb: Optional[float] = None) -> bool:
+    """8–59.9 GB 显存档位注入 --always-normal-vram，关闭 --disable-smart-memory 避免每次切换节点清空模型并保持 DynamicVRAM。"""
+    if vram_gb is None:
+        detect_fn = globals().get("_detect_gpu_vram_gb")
+        vram = float(detect_fn() if callable(detect_fn) else 0.0)
+    else:
+        try:
+            vram = float(vram_gb or 0.0)
+        except (TypeError, ValueError):
+            vram = 0.0
+    return 8.0 <= vram < 60.0
+
+
+def _patch_simpai_fast_disk_detection(simpai_root: str) -> bool:
+    """幂等修补 comfy/storage.py（兼容 SimpAI comfy/comfy/storage.py 与独立 ComfyUI comfy/storage.py），使高速缓存返回 fast_disk=True（绝不放行 /content/drive）。"""
+    if not simpai_root:
+        return False
+    storage_py = os.path.join(simpai_root, "comfy", "comfy", "storage.py")
+    if not os.path.isfile(storage_py):
+        alt_storage_py = os.path.join(simpai_root, "comfy", "storage.py")
+        if os.path.isfile(alt_storage_py):
+            storage_py = alt_storage_py
+        else:
+            return False
+    try:
+        with open(storage_py, "r", encoding="utf-8", errors="ignore") as fh:
+            src = fh.read()
+        if _SIMPAI_FAST_DISK_PATCH_MARKER in src:
+            return False
+        old_block = (
+            "def fast_storage(path):\n"
+            "    system = platform.system()\n"
+            "    if system == \"Linux\":\n"
+        )
+        if old_block not in src:
+            return False
+        new_block = (
+            f"def _easycolab_is_drive_mount_path(path):  # {_SIMPAI_FAST_DISK_PATCH_MARKER}\n"
+            "    if not path:\n"
+            "        return False\n"
+            "    try:\n"
+            "        abs_p = os.path.abspath(str(path))\n"
+            "        real_p = os.path.realpath(abs_p)\n"
+            "    except OSError:\n"
+            "        return False\n"
+            "    drive_real = os.path.realpath(\"/content/drive\")\n"
+            "    for cand in (abs_p, real_p):\n"
+            "        norm_c = os.path.normcase(cand)\n"
+            "        for droot in (\"/content/drive\", drive_real):\n"
+            "            norm_d = os.path.normcase(os.path.abspath(droot))\n"
+            "            try:\n"
+            "                if os.path.commonpath([norm_c, norm_d]) == norm_d:\n"
+            "                    return True\n"
+            "            except ValueError:\n"
+            "                pass\n"
+            "    return False\n"
+            "\n"
+            "\n"
+            "def _easycolab_is_fast_disk_prefix(path):\n"
+            "    if not path or _easycolab_is_drive_mount_path(path):\n"
+            "        return False\n"
+            "    try:\n"
+            "        real_p = os.path.realpath(os.path.abspath(str(path)))\n"
+            "    except OSError:\n"
+            "        return False\n"
+            "    raw_prefixes = os.environ.get(\"EASYCOLAB_FAST_DISK_PREFIXES\", \"\").strip() or \"/content/easycolab_fast_models:/dev/shm\"\n"
+            "    for raw_pref in raw_prefixes.split(os.pathsep):\n"
+            "        raw_pref = raw_pref.strip()\n"
+            "        if not raw_pref:\n"
+            "            continue\n"
+            "        try:\n"
+            "            real_pref = os.path.realpath(os.path.abspath(raw_pref))\n"
+            "            if os.path.commonpath([os.path.normcase(real_p), os.path.normcase(real_pref)]) == os.path.normcase(real_pref):\n"
+            "                return True\n"
+            "        except (OSError, ValueError):\n"
+            "            continue\n"
+            "    return False\n"
+            "\n"
+            "\n"
+            "def fast_storage(path):\n"
+            "    system = platform.system()\n"
+            "    if system == \"Linux\":\n"
+            "        if _easycolab_is_drive_mount_path(path):\n"
+            "            return False\n"
+            "        if _easycolab_is_fast_disk_prefix(path):\n"
+            "            return True\n"
+        )
+        patched = src.replace(old_block, new_block, 1)
+        tmp_p = f"{storage_py}.{os.getpid()}.tmp"
+        with open(tmp_p, "w", encoding="utf-8") as wf:
+            wf.write(patched)
+        os.replace(tmp_p, storage_py)
+        print("[SimpAI] ✅ 已启用 Colab NVMe/SHM fast_disk 识别补丁 (storage.py)")
+        return True
+    except Exception as ex:
+        print(f"[SimpAI] ⚠️ 修补 storage.py fast_disk 失败（已跳过）: {ex}")
+    return False
+
+
+def _patch_comfy_fast_disk_auto_promote(comfy_dir: str) -> bool:
+    """幂等修补 <comfy_dir>/folder_paths.py：命中 Drive 模型时非阻塞后台按需晋升至高速盘并保留 30GB 安全余量 LRU 淘汰；v2 跳过事件循环/元数据扫描并在 FUSE 校验外释放锁。"""
+    if not comfy_dir:
+        return False
+    folder_paths_py = os.path.join(comfy_dir, "folder_paths.py")
+    if not os.path.isfile(folder_paths_py):
+        return False
+    try:
+        import ast as _ast
+        with open(folder_paths_py, "r", encoding="utf-8", errors="ignore", newline="") as fh:
+            src = fh.read()
+        v1_marker = str(
+            globals().get("_COMFY_FAST_PROMOTE_PATCH_MARKER")
+            or "[EasyColab] auto promote Drive models to fast cache"
+        )
+        v2_marker = str(
+            globals().get("_COMFY_FAST_PROMOTE_PATCH_V2_MARKER")
+            or "[EasyColab] auto promote v2 (skip event-loop & metadata scanners)"
+        )
+        v3_marker = str(
+            globals().get("_COMFY_FAST_PROMOTE_PATCH_V3_MARKER")
+            or "[EasyColab] auto promote v3 (comfy execution-context allowlist)"
+        )
+        if v2_marker in src and v3_marker in src:
+            return False
+        eol = "\r\n" if "\r\n" in src else "\n"
+        norm_src = src.replace("\r\n", "\n")
+
+        # Upgrade legacy v1/v2 patch in-place by stripping injected span & restoring get_full_path
+        if v1_marker in norm_src or v2_marker in norm_src:
+            v1_lines = norm_src.splitlines(keepends=True)
+            v1_marker_line = f"# {v1_marker}"
+            v2_marker_line = f"# {v2_marker}"
+            v1_start_idx = next(
+                (i for i, ln in enumerate(v1_lines) if ln.strip() == v1_marker_line),
+                None,
+            )
+            if v1_start_idx is None:
+                v1_start_idx = next(
+                    (i for i, ln in enumerate(v1_lines) if ln.strip() == v2_marker_line),
+                    None,
+                )
+            if v1_start_idx is None:
+                return False
+            v1_get_idx = next(
+                (i for i in range(v1_start_idx, len(v1_lines)) if re.match(r"^def get_full_path\s*\(", v1_lines[i])),
+                None,
+            )
+            if v1_get_idx is None:
+                return False
+            v1_end_idx = len(v1_lines)
+            for idx in range(v1_get_idx + 1, len(v1_lines)):
+                ln = v1_lines[idx]
+                stripped = ln.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if not ln[:1].isspace():
+                    v1_end_idx = idx
+                    break
+            norm_src = "".join(v1_lines[:v1_start_idx]) + "".join(v1_lines[v1_end_idx:])
+            norm_src = norm_src.replace("def _easycolab_orig_get_full_path(", "def get_full_path(", 1)
+
+        m_def = re.search(r"(?m)^def get_full_path\s*\(", norm_src)
+        if not m_def:
+            return False
+        lines = norm_src.splitlines(keepends=True)
+        start_idx = norm_src[:m_def.start()].count("\n")
+        end_idx = len(lines)
+        for idx in range(start_idx + 1, len(lines)):
+            ln = lines[idx]
+            stripped = ln.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if not ln[:1].isspace():
+                end_idx = idx
+                break
+        orig_fn_block = "".join(lines[start_idx:end_idx]).replace(
+            "def get_full_path(", "def _easycolab_orig_get_full_path(", 1
+        )
+        if orig_fn_block and not orig_fn_block.endswith("\n"):
+            orig_fn_block += "\n"
+
+        injected_block = (
+            f"\n# {v1_marker}\n"
+            f"# {v2_marker}\n"
+            f"# {v3_marker}\n"
+            "import asyncio as _ec_asyncio\n"
+            "import atexit as _ec_atexit\n"
+            "import collections as _ec_collections\n"
+            "import contextlib as _ec_contextlib\n"
+            "import json as _ec_json\n"
+            "import shutil as _ec_shutil\n"
+            "import sys as _ec_sys\n"
+            "import threading as _ec_threading\n"
+            "from concurrent.futures import ThreadPoolExecutor as _ec_ThreadPoolExecutor\n"
+            "try:\n"
+            "    import fcntl as _ec_fcntl\n"
+            "except ImportError:\n"
+            "    _ec_fcntl = None\n"
+            "\n"
+            f"_EASYCOLAB_FAST_PROMOTE_MARKER = {v1_marker!r}\n"
+            f"_EASYCOLAB_FAST_PROMOTE_V2_MARKER = {v2_marker!r}\n"
+            f"_EASYCOLAB_FAST_PROMOTE_V3_MARKER = {v3_marker!r}\n"
+            "_EASYCOLAB_PROMOTE_EXTS = (\".safetensors\", \".ckpt\", \".pt\", \".pth\", \".bin\", \".gguf\", \".onnx\")\n"
+            "_EASYCOLAB_PROMOTE_CATS = {\n"
+            "    \"checkpoints\",\n"
+            "    \"diffusion_models\",\n"
+            "    \"unet\",\n"
+            "    \"text_encoders\",\n"
+            "    \"clip\",\n"
+            "    \"vae\",\n"
+            "    \"loras\",\n"
+            "    \"controlnet\",\n"
+            "    \"upscale_models\",\n"
+            "    \"LLM\",\n"
+            "}\n"
+            "_EASYCOLAB_PROMOTE_ALIAS_TARGET = {\n"
+            "    \"unet\": \"diffusion_models\",\n"
+            "    \"clip\": \"text_encoders\",\n"
+            "}\n"
+            "_EASYCOLAB_PROMOTE_CHECK_ORDER = {\n"
+            "    \"unet\": (\"unet\", \"diffusion_models\"),\n"
+            "    \"diffusion_models\": (\"diffusion_models\", \"unet\"),\n"
+            "    \"clip\": (\"clip\", \"text_encoders\"),\n"
+            "    \"text_encoders\": (\"text_encoders\", \"clip\"),\n"
+            "}\n"
+            "_EASYCOLAB_METADATA_CALLER_FILES = (\n"
+            "    \"better_combos.py\",\n"
+            "    \"model_info.py\",\n"
+            "    \"models_info.py\",\n"
+            "    \"routes_model_info.py\",\n"
+            "    \"utils_info.py\",\n"
+            "    \"autocomplete.py\",\n"
+            "    \"lora_manager\",\n"
+            "    \"lora-manager\",\n"
+            "    \"model_scanner\",\n"
+            "    \"scanner\",\n"
+            "    \"meta_parser\",\n"
+            "    \"civitai\",\n"
+            "    \"folder_scanner.py\",\n"
+            "    \"prompt_reader\",\n"
+            "    \"simpleai_base\",\n"
+            "    \"model_cache\",\n"
+            "    \"comfyui-manager\",\n"
+            "    \"rgthree-comfy/py/server\",\n"
+            "    \"comfyui-custom-scripts\",\n"
+            ")\n"
+            "_EASYCOLAB_METADATA_CALLER_FUNCS = frozenset({\n"
+            "    \"get_images\",\n"
+            "    \"get_examples\",\n"
+            "    \"save_preview\",\n"
+            "    \"get_model_info\",\n"
+            "    \"get_models_info\",\n"
+            "    \"get_lora_info\",\n"
+            "    \"INPUT_TYPES\",\n"
+            "})\n"
+            "_EASYCOLAB_EXECUTION_CALLER_FUNCS = frozenset({\n"
+            "    \"prompt_worker\",\n"
+            "    \"execute_prompt\",\n"
+            "    \"recursive_execute\",\n"
+            "    \"get_output_data\",\n"
+            "})\n"
+            "_easycolab_promote_lock = _ec_threading.Lock()\n"
+            "_easycolab_meta_thread_lock = _ec_threading.Lock()\n"
+            "_easycolab_promote_stop_event = _ec_threading.Event()\n"
+            "_easycolab_promote_inflight = set()\n"
+            "_easycolab_promote_futures = set()\n"
+            "_easycolab_promote_burst_by_tid = {}\n"
+            "_easycolab_promote_burst_logged_tids = set()\n"
+            "_easycolab_promote_executor = None\n"
+            "\n"
+            "\n"
+            "def _easycolab_fc_log(msg: str, is_warn: bool = False) -> None:\n"
+            "    if is_warn:\n"
+            "        logging.warning(\"%s\", msg)\n"
+            "    else:\n"
+            "        logging.info(\"%s\", msg)\n"
+            "        if not logging.getLogger().handlers:\n"
+            "            try:\n"
+            "                print(msg, flush=True)\n"
+            "            except Exception:\n"
+            "                pass\n"
+            "\n"
+            "\n"
+            "def _easycolab_fc_is_enabled() -> bool:\n"
+            "    raw = str(os.environ.get(\"EASYCOLAB_AUTO_PROMOTE_FAST_CACHE\", \"1\") or \"1\").strip().lower()\n"
+            "    return raw not in (\"0\", \"false\", \"no\", \"off\")\n"
+            "\n"
+            "\n"
+            "def _easycolab_fc_root() -> str:\n"
+            "    return (os.environ.get(\"EASYCOLAB_FAST_CACHE_ROOT\") or \"\").strip() or \"/content/easycolab_fast_models\"\n"
+            "\n"
+            "\n"
+            "def _easycolab_fc_min_free_gb() -> float:\n"
+            "    raw = (os.environ.get(\"EASYCOLAB_FAST_CACHE_MIN_FREE_GB\") or \"\").strip()\n"
+            "    if not raw:\n"
+            "        return 30.0\n"
+            "    try:\n"
+            "        return max(0.0, float(raw))\n"
+            "    except (TypeError, ValueError):\n"
+            "        return 30.0\n"
+            "\n"
+            "\n"
+            "def _easycolab_fc_max_queue() -> int:\n"
+            "    raw = (os.environ.get(\"EASYCOLAB_AUTO_PROMOTE_MAX_QUEUE\") or \"\").strip()\n"
+            "    if not raw:\n"
+            "        return 8\n"
+            "    try:\n"
+            "        return int(raw)\n"
+            "    except (TypeError, ValueError):\n"
+            "        return 8\n"
+            "\n"
+            "\n"
+            "def _easycolab_fc_burst_max() -> int:\n"
+            "    raw = (os.environ.get(\"EASYCOLAB_AUTO_PROMOTE_BURST_MAX\") or \"\").strip()\n"
+            "    if not raw:\n"
+            "        return 8\n"
+            "    try:\n"
+            "        return int(raw)\n"
+            "    except (TypeError, ValueError):\n"
+            "        return 8\n"
+            "\n"
+            "\n"
+            "def _easycolab_fc_is_metadata_or_event_loop_caller() -> bool:\n"
+            "    try:\n"
+            "        _ec_asyncio.get_running_loop()\n"
+            "        return True\n"
+            "    except RuntimeError:\n"
+            "        pass\n"
+            "    except Exception:\n"
+            "        pass\n"
+            "    try:\n"
+            "        frame = _ec_sys._getframe(1)\n"
+            "    except Exception:\n"
+            "        return False\n"
+            "    depth = 0\n"
+            "    while frame is not None and depth < 32:\n"
+            "        code = frame.f_code\n"
+            "        co_name = getattr(code, \"co_name\", \"\") or \"\"\n"
+            "        if co_name in _EASYCOLAB_METADATA_CALLER_FUNCS:\n"
+            "            return True\n"
+            "        fn = (getattr(code, \"co_filename\", \"\") or \"\").replace(\"\\\\\", \"/\").lower()\n"
+            "        if fn and any(tok in fn for tok in _EASYCOLAB_METADATA_CALLER_FILES):\n"
+            "            return True\n"
+            "        frame = frame.f_back\n"
+            "        depth += 1\n"
+            "    return False\n"
+            "\n"
+            "\n"
+            "def _easycolab_fc_is_comfy_server_runtime() -> bool:\n"
+            "    if \"execution\" in _ec_sys.modules:\n"
+            "        return True\n"
+            "    srv_mod = _ec_sys.modules.get(\"server\")\n"
+            "    ps_cls = getattr(srv_mod, \"PromptServer\", None) if srv_mod is not None else None\n"
+            "    return getattr(ps_cls, \"instance\", None) is not None\n"
+            "\n"
+            "\n"
+            "def _easycolab_fc_is_execution_context() -> bool:\n"
+            "    try:\n"
+            "        frame = _ec_sys._getframe(1)\n"
+            "    except Exception:\n"
+            "        return False\n"
+            "    depth = 0\n"
+            "    while frame is not None and depth < 48:\n"
+            "        code = frame.f_code\n"
+            "        co_name = getattr(code, \"co_name\", \"\") or \"\"\n"
+            "        if co_name in _EASYCOLAB_EXECUTION_CALLER_FUNCS:\n"
+            "            return True\n"
+            "        fn = (getattr(code, \"co_filename\", \"\") or \"\").replace(\"\\\\\", \"/\").lower()\n"
+            "        if fn and (\n"
+            "            fn == \"execution.py\"\n"
+            "            or fn.endswith(\"/execution.py\")\n"
+            "            or fn.endswith(\"/comfy/sd.py\")\n"
+            "            or fn.endswith(\"/nodes.py\")\n"
+            "        ):\n"
+            "            return True\n"
+            "        frame = frame.f_back\n"
+            "        depth += 1\n"
+            "    return False\n"
+            "\n"
+            "\n"
+            "def _easycolab_fc_norm_roots(roots):\n"
+            "    out = []\n"
+            "    for r in roots:\n"
+            "        if not r:\n"
+            "            continue\n"
+            "        try:\n"
+            "            ar = os.path.abspath(str(r))\n"
+            "            rr = os.path.realpath(ar)\n"
+            "            for cand in (ar, rr):\n"
+            "                nc = os.path.normcase(cand)\n"
+            "                if nc and nc not in out:\n"
+            "                    out.append(nc)\n"
+            "        except OSError:\n"
+            "            continue\n"
+            "    return out\n"
+            "\n"
+            "\n"
+            "def _easycolab_fc_path_in_roots(path_str: str, norm_roots) -> bool:\n"
+            "    if not path_str or not norm_roots:\n"
+            "        return False\n"
+            "    try:\n"
+            "        abs_p = os.path.abspath(str(path_str))\n"
+            "        real_p = os.path.realpath(abs_p)\n"
+            "    except OSError:\n"
+            "        return False\n"
+            "    for cand in (abs_p, real_p):\n"
+            "        nc = os.path.normcase(cand)\n"
+            "        for nr in norm_roots:\n"
+            "            try:\n"
+            "                if os.path.commonpath([nc, nr]) == nr:\n"
+            "                    return True\n"
+            "            except ValueError:\n"
+            "                continue\n"
+            "    return False\n"
+            "\n"
+            "\n"
+            "def _easycolab_fc_is_drive_path(path_str: str, fast_root: str) -> bool:\n"
+            "    fast_roots = _easycolab_fc_norm_roots([fast_root, \"/dev/shm\"])\n"
+            "    if _easycolab_fc_path_in_roots(path_str, fast_roots):\n"
+            "        return False\n"
+            "    drive_env = (os.environ.get(\"EASYCOLAB_DRIVE_MOUNT_ROOT\") or \"\").strip()\n"
+            "    drive_roots = _easycolab_fc_norm_roots([\"/content/drive\", drive_env] if drive_env else [\"/content/drive\"])\n"
+            "    return _easycolab_fc_path_in_roots(path_str, drive_roots)\n"
+            "\n"
+            "\n"
+            "def _easycolab_fc_normalize_rel_filename(filename: str):\n"
+            "    clean = str(filename or \"\").replace(\"\\\\\", \"/\")\n"
+            "    if not clean.strip():\n"
+            "        return None\n"
+            "    rel = os.path.relpath(os.path.join(\"/\", clean), \"/\").replace(\"\\\\\", \"/\")\n"
+            "    if not rel or rel in (\".\", \"..\") or rel.startswith(\"../\") or \"/../\" in rel:\n"
+            "        return None\n"
+            "    parts = [p for p in rel.split(\"/\") if p]\n"
+            "    if not parts or any(p.startswith(\".\") for p in parts):\n"
+            "        return None\n"
+            "    base_low = parts[-1].lower()\n"
+            "    if base_low.endswith((\".tmp\", \".part\", \".linktmp\")) or \".easycolab_promote\" in base_low:\n"
+            "        return None\n"
+            "    if not base_low.endswith(_EASYCOLAB_PROMOTE_EXTS):\n"
+            "        return None\n"
+            "    return os.path.join(*parts), \"/\".join(parts)\n"
+            "\n"
+            "\n"
+            "def _easycolab_fc_meta_paths(fast_root: str):\n"
+            "    return (\n"
+            "        os.path.join(fast_root, \".cache_meta.lock\"),\n"
+            "        os.path.join(fast_root, \".managed_cache.json\"),\n"
+            "        os.path.join(fast_root, \".auto_promoted_cache.json\"),\n"
+            "    )\n"
+            "\n"
+            "\n"
+            "@_ec_contextlib.contextmanager\n"
+            "def _easycolab_fc_locked(fast_root: str):\n"
+            "    os.makedirs(fast_root, exist_ok=True)\n"
+            "    lock_path = os.path.join(fast_root, \".cache_meta.lock\")\n"
+            "    with _easycolab_meta_thread_lock:\n"
+            "        lock_fh = None\n"
+            "        try:\n"
+            "            if _ec_fcntl is not None:\n"
+            "                lock_fh = open(lock_path, \"a+\", encoding=\"utf-8\")\n"
+            "                _ec_fcntl.flock(lock_fh.fileno(), _ec_fcntl.LOCK_EX)\n"
+            "            yield\n"
+            "        finally:\n"
+            "            if lock_fh is not None:\n"
+            "                try:\n"
+            "                    if _ec_fcntl is not None:\n"
+            "                        _ec_fcntl.flock(lock_fh.fileno(), _ec_fcntl.LOCK_UN)\n"
+            "                except OSError:\n"
+            "                    pass\n"
+            "                try:\n"
+            "                    lock_fh.close()\n"
+            "                except OSError:\n"
+            "                    pass\n"
+            "\n"
+            "\n"
+            "def _easycolab_fc_read_json(path: str, default):\n"
+            "    if not os.path.isfile(path):\n"
+            "        return default\n"
+            "    try:\n"
+            "        with open(path, \"r\", encoding=\"utf-8\") as rf:\n"
+            "            loaded = _ec_json.load(rf)\n"
+            "        if isinstance(loaded, type(default)):\n"
+            "            return loaded\n"
+            "    except Exception:\n"
+            "        pass\n"
+            "    return default\n"
+            "\n"
+            "\n"
+            "def _easycolab_fc_write_json(path: str, obj) -> None:\n"
+            "    os.makedirs(os.path.dirname(path) or \".\", exist_ok=True)\n"
+            "    tmp_p = f\"{path}.{os.getpid()}.tmp\"\n"
+            "    try:\n"
+            "        with open(tmp_p, \"w\", encoding=\"utf-8\") as wf:\n"
+            "            _ec_json.dump(obj, wf, ensure_ascii=False, indent=2)\n"
+            "        os.replace(tmp_p, path)\n"
+            "    finally:\n"
+            "        if os.path.lexists(tmp_p):\n"
+            "            try:\n"
+            "                os.unlink(tmp_p)\n"
+            "            except OSError:\n"
+            "                pass\n"
+            "\n"
+            "\n"
+            "def _easycolab_fc_touch_atime(fast_root: str, hit_rel: str) -> None:\n"
+            "    auto_path = os.path.join(fast_root, \".auto_promoted_cache.json\")\n"
+            "    if not os.path.isfile(auto_path):\n"
+            "        return\n"
+            "    with _easycolab_fc_locked(fast_root):\n"
+            "        auto_data = _easycolab_fc_read_json(auto_path, {})\n"
+            "        entry = auto_data.get(hit_rel)\n"
+            "        if isinstance(entry, dict):\n"
+            "            entry[\"atime\"] = time.time()\n"
+            "            _easycolab_fc_write_json(auto_path, auto_data)\n"
+            "\n"
+            "\n"
+            "def _easycolab_fc_invalidate_stale(fast_root: str, cand_rel: str, cand_path: str) -> None:\n"
+            "    _, managed_p, auto_p = _easycolab_fc_meta_paths(fast_root)\n"
+            "    if not os.path.isfile(auto_p):\n"
+            "        return\n"
+            "    with _easycolab_fc_locked(fast_root):\n"
+            "        auto_data = _easycolab_fc_read_json(auto_p, {})\n"
+            "        if cand_rel not in auto_data:\n"
+            "            return\n"
+            "        auto_data.pop(cand_rel, None)\n"
+            "        _easycolab_fc_write_json(auto_p, auto_data)\n"
+            "        raw_managed = _easycolab_fc_read_json(managed_p, [])\n"
+            "        managed_set = {str(x).replace(\"\\\\\", \"/\").lstrip(\"/\") for x in raw_managed if x}\n"
+            "        if cand_rel in managed_set:\n"
+            "            managed_set.discard(cand_rel)\n"
+            "            _easycolab_fc_write_json(managed_p, sorted(managed_set))\n"
+            "        if os.path.lexists(cand_path):\n"
+            "            try:\n"
+            "                os.unlink(cand_path)\n"
+            "            except OSError:\n"
+            "                pass\n"
+            "\n"
+            "\n"
+            "def _easycolab_shutdown_promote_executor() -> None:\n"
+            "    _easycolab_promote_stop_event.set()\n"
+            "    with _easycolab_promote_lock:\n"
+            "        ex = _easycolab_promote_executor\n"
+            "    if ex is not None:\n"
+            "        try:\n"
+            "            ex.shutdown(wait=False, cancel_futures=True)\n"
+            "        except TypeError:\n"
+            "            ex.shutdown(wait=False)\n"
+            "        except Exception:\n"
+            "            pass\n"
+            "\n"
+            "\n"
+            "def _easycolab_get_promote_executor():\n"
+            "    global _easycolab_promote_executor\n"
+            "    with _easycolab_promote_lock:\n"
+            "        if _easycolab_promote_executor is None:\n"
+            "            _easycolab_promote_executor = _ec_ThreadPoolExecutor(\n"
+            "                max_workers=1,\n"
+            "                thread_name_prefix=\"easycolab_fast_promote\",\n"
+            "            )\n"
+            "            _ec_atexit.register(_easycolab_shutdown_promote_executor)\n"
+            "        return _easycolab_promote_executor\n"
+            "\n"
+            "\n"
+            "def _easycolab_promote_worker(\n"
+            "    fast_root: str,\n"
+            "    min_free_gb: float,\n"
+            "    rel_path: str,\n"
+            "    src_path: str,\n"
+            "    dst_path: str,\n"
+            ") -> None:\n"
+            "    if _easycolab_promote_stop_event.is_set():\n"
+            "        return\n"
+            "    try:\n"
+            "        real_src = os.path.realpath(src_path)\n"
+            "        src_size = int(os.path.getsize(src_path))\n"
+            "    except OSError:\n"
+            "        return\n"
+            "    if src_size <= 0:\n"
+            "        return\n"
+            "    os.makedirs(fast_root, exist_ok=True)\n"
+            "    os.makedirs(os.path.dirname(dst_path), exist_ok=True)\n"
+            "\n"
+            "    try:\n"
+            "        if os.path.isfile(dst_path) and os.path.getsize(dst_path) == src_size:\n"
+            "            with _easycolab_fc_locked(fast_root):\n"
+            "                _, managed_p, auto_p = _easycolab_fc_meta_paths(fast_root)\n"
+            "                raw_managed = _easycolab_fc_read_json(managed_p, [])\n"
+            "                managed_set = {str(x).replace(\"\\\\\", \"/\").lstrip(\"/\") for x in raw_managed if x}\n"
+            "                if rel_path not in managed_set:\n"
+            "                    managed_set.add(rel_path)\n"
+            "                    _easycolab_fc_write_json(managed_p, sorted(managed_set))\n"
+            "                auto_data = _easycolab_fc_read_json(auto_p, {})\n"
+            "                if isinstance(auto_data.get(rel_path), dict):\n"
+            "                    auto_data[rel_path][\"atime\"] = time.time()\n"
+            "                    _easycolab_fc_write_json(auto_p, auto_data)\n"
+            "            return\n"
+            "    except OSError:\n"
+            "        pass\n"
+            "\n"
+            "    min_free_bytes = int(max(0.0, float(min_free_gb)) * (1024 ** 3))\n"
+            "    try:\n"
+            "        free_bytes = int(_ec_shutil.disk_usage(fast_root).free)\n"
+            "    except OSError:\n"
+            "        return\n"
+            "\n"
+            "    if free_bytes - src_size < min_free_bytes:\n"
+            "        with _easycolab_fc_locked(fast_root):\n"
+            "            _, managed_p, auto_p = _easycolab_fc_meta_paths(fast_root)\n"
+            "            auto_data = _easycolab_fc_read_json(auto_p, {})\n"
+            "            raw_managed = _easycolab_fc_read_json(managed_p, [])\n"
+            "            managed_set = {str(x).replace(\"\\\\\", \"/\").lstrip(\"/\") for x in raw_managed if x}\n"
+            "            evict_order = sorted(\n"
+            "                auto_data.items(),\n"
+            "                key=lambda kv: (\n"
+            "                    float(kv[1].get(\"atime\", 0.0)) if isinstance(kv[1], dict) else 0.0,\n"
+            "                    str(kv[0]),\n"
+            "                ),\n"
+            "            )\n"
+            "            evicted_any = False\n"
+            "            for ev_rel, _ev_meta in evict_order:\n"
+            "                try:\n"
+            "                    cur_free = int(_ec_shutil.disk_usage(fast_root).free)\n"
+            "                except OSError:\n"
+            "                    break\n"
+            "                if cur_free - src_size >= min_free_bytes:\n"
+            "                    break\n"
+            "                norm_ev = str(ev_rel).replace(\"\\\\\", \"/\").lstrip(\"/\")\n"
+            "                ev_abs = os.path.join(fast_root, norm_ev.replace(\"/\", os.sep))\n"
+            "                if os.path.lexists(ev_abs):\n"
+            "                    try:\n"
+            "                        if os.path.islink(ev_abs) or os.path.isfile(ev_abs):\n"
+            "                            os.unlink(ev_abs)\n"
+            "                    except OSError:\n"
+            "                        continue\n"
+            "                auto_data.pop(ev_rel, None)\n"
+            "                managed_set.discard(norm_ev)\n"
+            "                evicted_any = True\n"
+            "                _easycolab_fc_log(f\"[EasyColab-FastCache] ♻️ LRU 淘汰旧晋升缓存: {norm_ev}\")\n"
+            "            if evicted_any:\n"
+            "                _easycolab_fc_write_json(auto_p, auto_data)\n"
+            "                _easycolab_fc_write_json(managed_p, sorted(managed_set))\n"
+            "\n"
+            "        try:\n"
+            "            free_bytes = int(_ec_shutil.disk_usage(fast_root).free)\n"
+            "        except OSError:\n"
+            "            return\n"
+            "        if free_bytes - src_size < min_free_bytes:\n"
+            "            floor_str = \"30\" if abs(float(min_free_gb) - 30.0) < 1e-6 else f\"{float(min_free_gb):g}\"\n"
+            "            _easycolab_fc_log(\n"
+            "                f\"[EasyColab-FastCache] 跳过晋升（剩余空间不足，需保留 {floor_str}GB 安全余量）\",\n"
+            "                is_warn=True,\n"
+            "            )\n"
+            "            return\n"
+            "\n"
+            "    tmp_dst = f\"{dst_path}.easycolab_promote.{os.getpid()}.tmp\"\n"
+            "    copied_bytes = 0\n"
+            "    try:\n"
+            "        with open(src_path, \"rb\") as rf, open(tmp_dst, \"wb\") as wf:\n"
+            "            while not _easycolab_promote_stop_event.is_set():\n"
+            "                chunk = rf.read(4194304)\n"
+            "                if not chunk:\n"
+            "                    break\n"
+            "                wf.write(chunk)\n"
+            "                copied_bytes += len(chunk)\n"
+            "            wf.flush()\n"
+            "        if _easycolab_promote_stop_event.is_set() or copied_bytes <= 0 or copied_bytes != src_size:\n"
+            "            return\n"
+            "        with _easycolab_fc_locked(fast_root):\n"
+            "            os.replace(tmp_dst, dst_path)\n"
+            "            _, managed_p, auto_p = _easycolab_fc_meta_paths(fast_root)\n"
+            "            raw_managed = _easycolab_fc_read_json(managed_p, [])\n"
+            "            managed_set = {str(x).replace(\"\\\\\", \"/\").lstrip(\"/\") for x in raw_managed if x}\n"
+            "            managed_set.add(rel_path)\n"
+            "            _easycolab_fc_write_json(managed_p, sorted(managed_set))\n"
+            "            auto_data = _easycolab_fc_read_json(auto_p, {})\n"
+            "            auto_data[rel_path] = {\n"
+            "                \"atime\": time.time(),\n"
+            "                \"size\": int(copied_bytes),\n"
+            "                \"src\": real_src,\n"
+            "            }\n"
+            "            _easycolab_fc_write_json(auto_p, auto_data)\n"
+            "    except Exception as ex:\n"
+            "        _easycolab_fc_log(f\"[EasyColab-FastCache] ⚠️ 后台晋升失败 {rel_path}: {ex}\", is_warn=True)\n"
+            "        return\n"
+            "    finally:\n"
+            "        if os.path.lexists(tmp_dst):\n"
+            "            try:\n"
+            "                os.unlink(tmp_dst)\n"
+            "            except OSError:\n"
+            "                pass\n"
+            "    size_gb = copied_bytes / float(1024 ** 3)\n"
+            "    _easycolab_fc_log(f\"[EasyColab-FastCache] ✅ 已后台晋升至高速盘: {rel_path} ({size_gb:.2f} GB)\")\n"
+            "\n"
+            "\n"
+            "def _easycolab_enqueue_promote(\n"
+            "    fast_root: str,\n"
+            "    rel_path: str,\n"
+            "    src_path: str,\n"
+            "    dst_path: str,\n"
+            ") -> None:\n"
+            "    key = (os.path.abspath(fast_root), rel_path)\n"
+            "    min_free_gb = _easycolab_fc_min_free_gb()\n"
+            "    with _easycolab_promote_lock:\n"
+            "        if key in _easycolab_promote_inflight:\n"
+            "            return\n"
+            "        max_q = _easycolab_fc_max_queue()\n"
+            "        if max_q > 0 and len(_easycolab_promote_inflight) >= max_q:\n"
+            "            return\n"
+            "        burst_max = _easycolab_fc_burst_max()\n"
+            "        if burst_max > 0:\n"
+            "            tid = _ec_threading.get_ident()\n"
+            "            now_m = time.monotonic()\n"
+            "            dq = _easycolab_promote_burst_by_tid.get(tid)\n"
+            "            if dq is None:\n"
+            "                dq = _ec_collections.deque()\n"
+            "                _easycolab_promote_burst_by_tid[tid] = dq\n"
+            "            while dq and (now_m - dq[0]) > 3.0:\n"
+            "                dq.popleft()\n"
+            "            if len(dq) < burst_max:\n"
+            "                _easycolab_promote_burst_logged_tids.discard(tid)\n"
+            "            if len(dq) >= burst_max:\n"
+            "                if tid not in _easycolab_promote_burst_logged_tids:\n"
+            "                    _easycolab_promote_burst_logged_tids.add(tid)\n"
+            "                    _easycolab_fc_log(\"[EasyColab-FastCache] ⏭️ 检测到批量扫描突发，已跳过后续自动晋升\")\n"
+            "                return\n"
+            "            dq.append(now_m)\n"
+            "        _easycolab_promote_inflight.add(key)\n"
+            "\n"
+            "    def _run():\n"
+            "        try:\n"
+            "            _easycolab_promote_worker(fast_root, min_free_gb, rel_path, src_path, dst_path)\n"
+            "        finally:\n"
+            "            with _easycolab_promote_lock:\n"
+            "                _easycolab_promote_inflight.discard(key)\n"
+            "\n"
+            "    try:\n"
+            "        ex = _easycolab_get_promote_executor()\n"
+            "        fut = ex.submit(_run)\n"
+            "        with _easycolab_promote_lock:\n"
+            "            _easycolab_promote_futures.add(fut)\n"
+            "        fut.add_done_callback(lambda f: _easycolab_promote_futures.discard(f))\n"
+            "    except Exception:\n"
+            "        with _easycolab_promote_lock:\n"
+            "            _easycolab_promote_inflight.discard(key)\n"
+            "\n"
+            "\n"
+            "def _easycolab_wait_promotions(timeout: float = 10.0) -> None:\n"
+            "    deadline = time.time() + max(0.0, float(timeout))\n"
+            "    while True:\n"
+            "        with _easycolab_promote_lock:\n"
+            "            pending = list(_easycolab_promote_futures)\n"
+            "        if not pending:\n"
+            "            return\n"
+            "        for fut in pending:\n"
+            "            rem = deadline - time.time()\n"
+            "            if rem <= 0:\n"
+            "                return\n"
+            "            try:\n"
+            "                fut.result(timeout=rem)\n"
+            "            except Exception:\n"
+            "                pass\n"
+            "\n"
+            "\n"
+            "def get_full_path(folder_name: str, filename: str):\n"
+            "    resolved_path = _easycolab_orig_get_full_path(folder_name, filename)\n"
+            "    if not resolved_path or not _easycolab_fc_is_enabled():\n"
+            "        return resolved_path\n"
+            "    raw_cat = str(folder_name or \"\").strip()\n"
+            "    if raw_cat not in _EASYCOLAB_PROMOTE_CATS:\n"
+            "        return resolved_path\n"
+            "    norm_pair = _easycolab_fc_normalize_rel_filename(filename)\n"
+            "    if norm_pair is None:\n"
+            "        return resolved_path\n"
+            "    if _easycolab_fc_is_metadata_or_event_loop_caller():\n"
+            "        return resolved_path\n"
+            "    if _easycolab_fc_is_comfy_server_runtime() and not _easycolab_fc_is_execution_context():\n"
+            "        return resolved_path\n"
+            "    os_rel_fn, posix_rel_fn = norm_pair\n"
+            "    fast_root = _easycolab_fc_root()\n"
+            "\n"
+            "    if not _easycolab_fc_is_drive_path(resolved_path, fast_root):\n"
+            "        fast_roots = _easycolab_fc_norm_roots([fast_root])\n"
+            "        if _easycolab_fc_path_in_roots(resolved_path, fast_roots):\n"
+            "            try:\n"
+            "                rel_in_fast = os.path.relpath(os.path.abspath(resolved_path), os.path.abspath(fast_root)).replace(\"\\\\\", \"/\").lstrip(\"/\")\n"
+            "                auto_p = os.path.join(fast_root, \".auto_promoted_cache.json\")\n"
+            "                if os.path.isfile(auto_p):\n"
+            "                    stale_src = None\n"
+            "                    src_p = \"\"\n"
+            "                    with _easycolab_fc_locked(fast_root):\n"
+            "                        auto_data = _easycolab_fc_read_json(auto_p, {})\n"
+            "                        entry = auto_data.get(rel_in_fast)\n"
+            "                        if isinstance(entry, dict):\n"
+            "                            src_p = str(entry.get(\"src\") or \"\").strip()\n"
+            "                    if src_p and os.path.isfile(src_p) and os.path.isfile(resolved_path):\n"
+            "                        try:\n"
+            "                            if os.path.getsize(src_p) != os.path.getsize(resolved_path):\n"
+            "                                stale_src = src_p\n"
+            "                        except OSError:\n"
+            "                            pass\n"
+            "                    if stale_src is None and src_p:\n"
+            "                        _easycolab_fc_touch_atime(fast_root, rel_in_fast)\n"
+            "                    if stale_src is not None:\n"
+            "                        _easycolab_fc_invalidate_stale(fast_root, rel_in_fast, resolved_path)\n"
+            "                        target_cat = _EASYCOLAB_PROMOTE_ALIAS_TARGET.get(raw_cat, raw_cat)\n"
+            "                        target_rel = f\"{target_cat}/{posix_rel_fn}\"\n"
+            "                        dst_path = os.path.join(fast_root, target_cat, os_rel_fn)\n"
+            "                        _easycolab_enqueue_promote(fast_root, target_rel, stale_src, dst_path)\n"
+            "                        return stale_src\n"
+            "            except Exception:\n"
+            "                pass\n"
+            "        return resolved_path\n"
+            "\n"
+            "    try:\n"
+            "        src_size = int(os.path.getsize(resolved_path))\n"
+            "    except OSError:\n"
+            "        return resolved_path\n"
+            "    if src_size <= 0:\n"
+            "        return resolved_path\n"
+            "\n"
+            "    check_cats = _EASYCOLAB_PROMOTE_CHECK_ORDER.get(raw_cat, (raw_cat,))\n"
+            "    target_cat = _EASYCOLAB_PROMOTE_ALIAS_TARGET.get(raw_cat, raw_cat)\n"
+            "    for cat_cand in check_cats:\n"
+            "        cand_path = os.path.join(fast_root, cat_cand, os_rel_fn)\n"
+            "        cand_rel = f\"{cat_cand}/{posix_rel_fn}\"\n"
+            "        if os.path.isfile(cand_path):\n"
+            "            try:\n"
+            "                cand_size = int(os.path.getsize(cand_path))\n"
+            "            except OSError:\n"
+            "                cand_size = -1\n"
+            "            if cand_size > 0 and cand_size == src_size:\n"
+            "                _easycolab_fc_touch_atime(fast_root, cand_rel)\n"
+            "                return cand_path\n"
+            "            _easycolab_fc_invalidate_stale(fast_root, cand_rel, cand_path)\n"
+            "\n"
+            "    target_rel = f\"{target_cat}/{posix_rel_fn}\"\n"
+            "    dst_path = os.path.join(fast_root, target_cat, os_rel_fn)\n"
+            "    _easycolab_enqueue_promote(fast_root, target_rel, resolved_path, dst_path)\n"
+            "    return resolved_path\n"
+        )
+
+        patched_norm = "".join(lines[:start_idx]) + orig_fn_block + injected_block + "".join(lines[end_idx:])
+        _ast.parse(patched_norm, filename=folder_paths_py)
+        final_src = patched_norm.replace("\n", eol) if eol != "\n" else patched_norm
+        tmp_p = f"{folder_paths_py}.{os.getpid()}.tmp"
+        with open(tmp_p, "w", encoding="utf-8", newline="") as wf:
+            wf.write(final_src)
+        os.replace(tmp_p, folder_paths_py)
+        print("[ComfyUI] ✅ 已启用 Drive 模型自动按需晋升高速盘补丁 v3 (folder_paths.py)")
+        return True
+    except Exception as ex:
+        print(f"[ComfyUI] ⚠️ 修补 folder_paths.py 自动晋升失败（已跳过）: {ex}")
+    return False
+
+
+def _patch_comfy_trusted_input_symlinks(comfy_dir: str) -> bool:
+    """幂等修补 <comfy_dir>/folder_paths.py：放行指向可信 Drive input 目录的输入软链，同时保持越界与非 input 目录严格拦截。"""
+    if not comfy_dir:
+        return False
+    folder_paths_py = os.path.join(comfy_dir, "folder_paths.py")
+    if not os.path.isfile(folder_paths_py):
+        return False
+    try:
+        import ast as _ast
+        with open(folder_paths_py, "r", encoding="utf-8", errors="ignore", newline="") as fh:
+            src = fh.read()
+        if _COMFY_TRUSTED_INPUT_SYMLINK_PATCH_MARKER in src:
+            return False
+        eol = "\r\n" if "\r\n" in src else "\n"
+        norm_src = src.replace("\r\n", "\n")
+        m_def = re.search(r"(?m)^def is_within_directory\s*\(", norm_src)
+        if not m_def:
+            return False
+        lines = norm_src.splitlines(keepends=True)
+        start_idx = norm_src[:m_def.start()].count("\n")
+        end_idx = len(lines)
+        for idx in range(start_idx + 1, len(lines)):
+            ln = lines[idx]
+            stripped = ln.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if not ln[:1].isspace():
+                end_idx = idx
+                break
+        orig_fn_block = "".join(lines[start_idx:end_idx]).replace(
+            "def is_within_directory(", "def _easycolab_orig_is_within_directory(", 1
+        )
+        if orig_fn_block and not orig_fn_block.endswith("\n"):
+            orig_fn_block += "\n"
+
+        injected_block = (
+            f"\n# {_COMFY_TRUSTED_INPUT_SYMLINK_PATCH_MARKER}\n"
+            "import glob as _ec_input_glob\n"
+            "\n"
+            "\n"
+            "def _easycolab_trusted_input_real_roots():\n"
+            "    roots = []\n"
+            "    raw_env = str(os.environ.get(\"EASYCOLAB_TRUSTED_INPUT_REAL_DIRS\", \"\") or \"\").strip()\n"
+            "    if raw_env:\n"
+            "        for item in raw_env.split(os.pathsep):\n"
+            "            cand = item.strip()\n"
+            "            if not cand:\n"
+            "                continue\n"
+            "            try:\n"
+            "                rp = os.path.realpath(cand)\n"
+            "                if rp and rp not in roots:\n"
+            "                    roots.append(rp)\n"
+            "            except OSError:\n"
+            "                continue\n"
+            "    else:\n"
+            "        for pat in (\n"
+            "            \"/content/drive/MyDrive/EasyColab_*/input\",\n"
+            "            \"/content/drive/MyDrive/EasyColab_Drive/EasyColab_*/input\",\n"
+            "        ):\n"
+            "            for cand in sorted(_ec_input_glob.glob(pat)):\n"
+            "                if os.path.isdir(cand):\n"
+            "                    try:\n"
+            "                        rp = os.path.realpath(cand)\n"
+            "                        if rp and rp not in roots:\n"
+            "                            roots.append(rp)\n"
+            "                    except OSError:\n"
+            "                        continue\n"
+            "    return roots\n"
+            "\n"
+            "\n"
+            "def _easycolab_has_symlink_below(abs_dir: str, abs_target: str) -> bool:\n"
+            "    cur = abs_target\n"
+            "    while True:\n"
+            "        if cur == abs_dir:\n"
+            "            return False\n"
+            "        if os.path.islink(cur):\n"
+            "            return True\n"
+            "        parent = os.path.dirname(cur)\n"
+            "        if not parent or parent == cur:\n"
+            "            return False\n"
+            "        cur = parent\n"
+            "\n"
+            "\n"
+            "def is_within_directory(directory: str, target: str) -> bool:\n"
+            "    if _easycolab_orig_is_within_directory(directory, target):\n"
+            "        return True\n"
+            "    try:\n"
+            "        abs_dir = os.path.abspath(directory)\n"
+            "        abs_target = os.path.abspath(target)\n"
+            "        if os.path.commonpath((abs_dir, abs_target)) != abs_dir:\n"
+            "            return False\n"
+            "        input_dir = get_input_directory()\n"
+            "        if os.path.realpath(abs_dir) != os.path.realpath(input_dir):\n"
+            "            return False\n"
+            "        if not _easycolab_has_symlink_below(abs_dir, abs_target):\n"
+            "            return False\n"
+            "        real_target = os.path.realpath(abs_target)\n"
+            "        for trusted_root in _easycolab_trusted_input_real_roots():\n"
+            "            if os.path.commonpath((trusted_root, real_target)) == trusted_root:\n"
+            "                return True\n"
+            "        return False\n"
+            "    except (ValueError, OSError):\n"
+            "        return False\n"
+        )
+
+        patched_norm = "".join(lines[:start_idx]) + orig_fn_block + injected_block + "".join(lines[end_idx:])
+        _ast.parse(patched_norm, filename=folder_paths_py)
+        final_src = patched_norm.replace("\n", eol) if eol != "\n" else patched_norm
+        tmp_p = f"{folder_paths_py}.{os.getpid()}.tmp"
+        with open(tmp_p, "w", encoding="utf-8", newline="") as wf:
+            wf.write(final_src)
+        os.replace(tmp_p, folder_paths_py)
+        print("[ComfyUI] ✅ 已启用 Drive 输入软链安全校验放行补丁 (folder_paths.py)")
+        return True
+    except Exception as ex:
+        print(f"[ComfyUI] ⚠️ 修补 folder_paths.py 输入软链放行失败（已跳过）: {ex}")
+    return False
+
+
+def _patch_simpai_high_vram_pe_residency(simpai_root: str) -> int:
+    """幂等修补 SimpAI async_worker / topbar / SimpAIQwenImage21TextGenerate，大显存开启 EASYCOLAB_SIMPAI_KEEP_PE_LOADED=1 时跳过 PE/VLM 反复卸载。"""
+    if not simpai_root or not os.path.isdir(simpai_root):
+        return 0
+    patched_files = 0
+
+    def _apply_atomic_replace(fp: str, replacements: List[Tuple[str, str]]) -> bool:
+        if not os.path.isfile(fp):
+            return False
+        try:
+            with open(fp, "r", encoding="utf-8", errors="ignore") as fh:
+                src = fh.read()
+            if _SIMPAI_PE_RESIDENCY_PATCH_MARKER in src:
+                return False
+            if not all(old in src for old, _ in replacements):
+                return False
+            updated = src
+            for old, new in replacements:
+                updated = updated.replace(old, new, 1)
+            if updated == src:
+                return False
+            tmp_p = fp + ".tmp"
+            with open(tmp_p, "w", encoding="utf-8") as wf:
+                wf.write(updated)
+            os.replace(tmp_p, fp)
+            return True
+        except Exception as ex:
+            print(f"[SimpAI] ⚠️ 修补高显存 PE 常驻文件失败 ({fp}): {ex}")
+            return False
+
+    worker_py = os.path.join(simpai_root, "modules", "async_worker.py")
+    if _apply_atomic_replace(
+        worker_py,
+        [(
+            "        self.keep_vlm_model_loaded = bool(self.params_backend.pop('keep_vlm_model_loaded', False))",
+            (
+                f"        _ec_keep_pe = os.environ.get('EASYCOLAB_SIMPAI_KEEP_PE_LOADED') == '1'  # {_SIMPAI_PE_RESIDENCY_PATCH_MARKER}\n"
+                "        self.keep_vlm_model_loaded = bool(self.params_backend.pop('keep_vlm_model_loaded', _ec_keep_pe)) or _ec_keep_pe"
+            ),
+        )],
+    ):
+        patched_files += 1
+
+    topbar_py = os.path.join(simpai_root, "enhanced", "topbar.py")
+    if _apply_atomic_replace(
+        topbar_py,
+        [(
+            "    if not reuse_prompt_encoder and not is_cpu_only_llama_model_loaded(llamacpp_vlm):\n"
+            "        vlm.free_model()",
+            f"    if os.environ.get(\"EASYCOLAB_SIMPAI_KEEP_PE_LOADED\") != \"1\" and not reuse_prompt_encoder and not is_cpu_only_llama_model_loaded(llamacpp_vlm):  # {_SIMPAI_PE_RESIDENCY_PATCH_MARKER}\n"
+            "        vlm.free_model()",
+        )],
+    ):
+        patched_files += 1
+
+    node_py = os.path.join(simpai_root, "comfy", "custom_nodes", "SimpAINodes", "SimpAIQwenImage21TextGenerate.py")
+    if _apply_atomic_replace(
+        node_py,
+        [
+            (
+                "    model_management.unload_all_models()\n"
+                "    storage = module.LLAMA_CPP_STORAGE",
+                f"    if os.environ.get(\"EASYCOLAB_SIMPAI_KEEP_PE_LOADED\") != \"1\":  # {_SIMPAI_PE_RESIDENCY_PATCH_MARKER}\n"
+                "        model_management.unload_all_models()\n"
+                "    storage = module.LLAMA_CPP_STORAGE",
+            ),
+            (
+                "        )[0]\n"
+                "    finally:\n"
+                "        storage.clean(all=True)",
+                "        )[0]\n"
+                "    finally:\n"
+                "        if os.environ.get(\"EASYCOLAB_SIMPAI_KEEP_PE_LOADED\") != \"1\":\n"
+                "            storage.clean(all=True)",
+            ),
+        ],
+    ):
+        patched_files += 1
+
+    if patched_files > 0:
+        print(f"[SimpAI] ✅ 已应用高显存 PE/VLM 常驻保护补丁 ({patched_files} 个文件)")
+    return patched_files
+
+
+def _resolve_simpai_base_dir(
+    venv_python: Optional[str] = None,
+    simpai_venv_dir: Optional[str] = None,
+) -> str:
+    """根据 venv_python 或 simpai_venv_dir 定位 site-packages/simpleai_base 目录；未找到返回空字符串。"""
+    import glob as _glob
+
+    venv_candidates: List[str] = []
+    if simpai_venv_dir:
+        venv_candidates.append(os.path.abspath(str(simpai_venv_dir)))
+    if venv_python:
+        vp_abs = os.path.abspath(str(venv_python))
+        parent_dir = os.path.dirname(vp_abs)
+        if os.path.basename(parent_dir) in ("bin", "Scripts"):
+            venv_candidates.append(os.path.dirname(parent_dir))
+        else:
+            venv_candidates.append(parent_dir)
+
+    seen_venvs: set = set()
+    for venv_root in venv_candidates:
+        if not venv_root or venv_root in seen_venvs or not os.path.isdir(venv_root):
+            continue
+        seen_venvs.add(venv_root)
+        sp_candidates: List[str] = []
+        for pat in (
+            os.path.join(venv_root, "lib", "python*", "site-packages", "simpleai_base"),
+            os.path.join(venv_root, "lib64", "python*", "site-packages", "simpleai_base"),
+            os.path.join(venv_root, "Lib", "site-packages", "simpleai_base"),
+        ):
+            sp_candidates.extend(sorted(_glob.glob(pat)))
+        for cand in sp_candidates:
+            if os.path.isdir(cand):
+                return cand
+    return ""
+
+
+def _patch_simpai_modelinfo_perf(
+    simpai_root: Optional[str] = None,
+    *,
+    venv_python: Optional[str] = None,
+    simpai_venv_dir: Optional[str] = None,
+) -> int:
+    """幂等修补 meta_parser.py 与 simpleai_base/models_info.py：跳过 0 权重 LoRA 哈希并优先读取本地高速盘副本计算 SHA256。"""
+    patched_files = 0
+
+    def _write_atomic(fp: str, content: str) -> None:
+        tmp_p = f"{fp}.{os.getpid()}.tmp"
+        with open(tmp_p, "w", encoding="utf-8", newline="") as wf:
+            wf.write(content)
+        os.replace(tmp_p, fp)
+
+    if simpai_root and os.path.isdir(simpai_root):
+        meta_py = os.path.join(simpai_root, "modules", "meta_parser.py")
+        if os.path.isfile(meta_py):
+            try:
+                with open(meta_py, "r", encoding="utf-8", errors="ignore", newline="") as fh:
+                    raw_src = fh.read()
+                if _SIMPAI_MODELINFO_PERF_MARKER not in raw_src:
+                    eol = "\r\n" if "\r\n" in raw_src else "\n"
+                    norm_src = raw_src.replace("\r\n", "\n")
+
+                    def _replace_lora_loop(m: "re.Match[str]") -> str:
+                        i1, i2, i3, _i4, i5, i6 = m.groups()
+                        return (
+                            f"{i1}for (lora_name, lora_weight) in loras:  # {_SIMPAI_MODELINFO_PERF_MARKER}\n"
+                            f"{i2}if lora_name != 'None':\n"
+                            f"{i3}try:\n"
+                            f"{i3}    _ec_zero_w = abs(float(lora_weight or 0.0)) < 1e-9\n"
+                            f"{i3}except (TypeError, ValueError):\n"
+                            f"{i3}    _ec_zero_w = False\n"
+                            f"{i3}if _ec_zero_w:\n"
+                            f"{i3}    lora_hash = ''\n"
+                            f"{i3}else:\n"
+                            f"{i3}    lora_path = shared.modelsinfo.get_model_filepath('loras', lora_name)\n"
+                            f"{i3}    lora_hash = shared.modelsinfo.get_file_muid(lora_path)\n"
+                            f"{i5}self.loras.append((Path(lora_name).stem, lora_weight, lora_hash))\n"
+                            f"{i6}self.lora_filenames.append((lora_name, lora_weight, lora_hash))"
+                        )
+
+                    updated, count = re.subn(
+                        r"([ \t]*)for\s+\(lora_name,\s*lora_weight\)\s+in\s+loras:\s*\n"
+                        r"([ \t]*)if\s+lora_name\s*!=\s*['\"]None['\"]:\s*\n"
+                        r"([ \t]*)lora_path\s*=\s*shared\.modelsinfo\.get_model_filepath\(\s*['\"]loras['\"]\s*,\s*lora_name\s*\)\s*\n"
+                        r"([ \t]*)lora_hash\s*=\s*shared\.modelsinfo\.get_file_muid\(\s*lora_path\s*\)\s*\n"
+                        r"([ \t]*)self\.loras\.append\(\(\s*Path\(lora_name\)\.stem,\s*lora_weight,\s*lora_hash\s*\)\)\s*\n"
+                        r"([ \t]*)self\.lora_filenames\.append\(\(\s*lora_name,\s*lora_weight,\s*lora_hash\s*\)\)",
+                        _replace_lora_loop,
+                        norm_src,
+                        count=1,
+                    )
+                    if count > 0 and updated != norm_src:
+                        _write_atomic(meta_py, updated.replace("\n", eol) if eol != "\n" else updated)
+                        patched_files += 1
+            except Exception as ex:
+                print(f"[SimpAI] ⚠️ 修补 meta_parser.py 跳过零权重 LoRA 失败（已跳过）: {ex}")
+
+    base_dir = _resolve_simpai_base_dir(venv_python=venv_python, simpai_venv_dir=simpai_venv_dir)
+    models_info_py = os.path.join(base_dir, "models_info.py") if base_dir else ""
+    drive_guard_marker = str(globals().get("_SIMPAI_MODELINFO_DRIVE_GUARD_MARKER") or "[EasyColab] skip huge drive fuse hash")
+    if models_info_py and os.path.isfile(models_info_py):
+        try:
+            with open(models_info_py, "r", encoding="utf-8", errors="ignore", newline="") as fh:
+                raw_mi = fh.read()
+            if _SIMPAI_MODELINFO_PERF_MARKER not in raw_mi:
+                eol = "\r\n" if "\r\n" in raw_mi else "\n"
+                norm_mi = raw_mi.replace("\r\n", "\n")
+
+                helper_snippet = (
+                    f"\n# {_SIMPAI_MODELINFO_PERF_MARKER}\n"
+                    f"# {drive_guard_marker}\n"
+                    "def _easycolab_is_under_roots(path_str, roots):\n"
+                    "    if not path_str or not roots:\n"
+                    "        return False\n"
+                    "    try:\n"
+                    "        abs_p = os.path.abspath(str(path_str))\n"
+                    "        real_p = os.path.realpath(abs_p)\n"
+                    "    except OSError:\n"
+                    "        return False\n"
+                    "    for cand in (abs_p, real_p):\n"
+                    "        nc = os.path.normcase(cand)\n"
+                    "        for root in roots:\n"
+                    "            if not root:\n"
+                    "                continue\n"
+                    "            try:\n"
+                    "                ar = os.path.normcase(os.path.abspath(str(root)))\n"
+                    "                rr = os.path.normcase(os.path.realpath(ar))\n"
+                    "                for nr in (ar, rr):\n"
+                    "                    if os.path.commonpath([nc, nr]) == nr:\n"
+                    "                        return True\n"
+                    "            except (OSError, ValueError):\n"
+                    "                continue\n"
+                    "    return False\n"
+                    "\n"
+                    "\n"
+                    "def _easycolab_is_large_drive_fuse_file(file_path, expected_size):\n"
+                    "    if not file_path or os.path.isdir(file_path):\n"
+                    "        return False\n"
+                    "    drive_env = (os.environ.get('EASYCOLAB_DRIVE_MOUNT_ROOT') or '').strip()\n"
+                    "    drive_roots = ['/content/drive', drive_env] if drive_env else ['/content/drive']\n"
+                    "    if not _easycolab_is_under_roots(file_path, drive_roots):\n"
+                    "        return False\n"
+                    "    try:\n"
+                    "        max_bytes = int(os.environ.get('EASYCOLAB_MODELINFO_MAX_DRIVE_HASH_BYTES') or (256 * 1024 * 1024))\n"
+                    "        exp_sz = int(expected_size)\n"
+                    "    except (TypeError, ValueError):\n"
+                    "        return False\n"
+                    "    return max_bytes > 0 and exp_sz >= max_bytes\n"
+                    "\n"
+                    "\n"
+                    "def _easycolab_resolve_fast_hash_file(model_key, file_path, expected_size):\n"
+                    "    if not file_path or os.path.isdir(file_path):\n"
+                    "        return file_path\n"
+                    "    fast_roots = []\n"
+                    "    for env_k, default_r in (\n"
+                    "        ('EASYCOLAB_FAST_CACHE_SHM_ROOT', '/dev/shm/easycolab_fast_models'),\n"
+                    "        ('EASYCOLAB_FAST_CACHE_ROOT', '/content/easycolab_fast_models'),\n"
+                    "    ):\n"
+                    "        r = (os.environ.get(env_k) or '').strip() or default_r\n"
+                    "        if r and r not in fast_roots:\n"
+                    "            fast_roots.append(r)\n"
+                    "    if _easycolab_is_under_roots(file_path, fast_roots + ['/dev/shm']):\n"
+                    "        return file_path\n"
+                    "    drive_env = (os.environ.get('EASYCOLAB_DRIVE_MOUNT_ROOT') or '').strip()\n"
+                    "    drive_roots = ['/content/drive', drive_env] if drive_env else ['/content/drive']\n"
+                    "    if not _easycolab_is_under_roots(file_path, drive_roots):\n"
+                    "        return file_path\n"
+                    "    try:\n"
+                    "        exp_sz = int(expected_size)\n"
+                    "    except (TypeError, ValueError):\n"
+                    "        return file_path\n"
+                    "    if exp_sz < 0:\n"
+                    "        return file_path\n"
+                    "\n"
+                    "    def _matches(cand_p):\n"
+                    "        if not cand_p:\n"
+                    "            return None\n"
+                    "        try:\n"
+                    "            if not os.path.isfile(cand_p):\n"
+                    "                return None\n"
+                    "            cand_real = os.path.realpath(cand_p)\n"
+                    "            if not os.path.isfile(cand_real) or _easycolab_is_under_roots(cand_real, drive_roots):\n"
+                    "                return None\n"
+                    "            if os.path.getsize(cand_real) == exp_sz:\n"
+                    "                return cand_real\n"
+                    "        except OSError:\n"
+                    "            return None\n"
+                    "        return None\n"
+                    "\n"
+                    "    rel_candidates = []\n"
+                    "    key_str = str(model_key or '').replace('\\\\', '/').strip('/')\n"
+                    "    cata = ''\n"
+                    "    if '/' in key_str:\n"
+                    "        cata, rel_key = key_str.split('/', 1)\n"
+                    "        if rel_key:\n"
+                    "            rel_candidates.append(f'{cata}/{rel_key}')\n"
+                    "            if cata == 'unet':\n"
+                    "                rel_candidates.append(f'diffusion_models/{rel_key}')\n"
+                    "            elif cata == 'diffusion_models':\n"
+                    "                rel_candidates.append(f'unet/{rel_key}')\n"
+                    "            elif cata == 'clip':\n"
+                    "                rel_candidates.append(f'text_encoders/{rel_key}')\n"
+                    "            elif cata == 'text_encoders':\n"
+                    "                rel_candidates.append(f'clip/{rel_key}')\n"
+                    "    for raw_p in (file_path, os.path.realpath(file_path)):\n"
+                    "        norm_p = str(raw_p).replace('\\\\', '/')\n"
+                    "        if '/models/' in norm_p:\n"
+                    "            after_models = norm_p.split('/models/', 1)[1].strip('/')\n"
+                    "            if after_models:\n"
+                    "                rel_candidates.append(after_models)\n"
+                    "    base_name = os.path.basename(str(file_path))\n"
+                    "    if cata and base_name:\n"
+                    "        rel_candidates.append(f'{cata}/{base_name}')\n"
+                    "    for fr in fast_roots:\n"
+                    "        if not os.path.isdir(fr):\n"
+                    "            continue\n"
+                    "        for rel in rel_candidates:\n"
+                    "            if not rel:\n"
+                    "                continue\n"
+                    "            hit = _matches(os.path.join(fr, *rel.split('/')))\n"
+                    "            if hit:\n"
+                    "                return hit\n"
+                    "    if base_name:\n"
+                    "        search_dirs = []\n"
+                    "        for fr in fast_roots:\n"
+                    "            if cata and os.path.isdir(os.path.join(fr, cata)):\n"
+                    "                search_dirs.append(os.path.join(fr, cata))\n"
+                    "        for fr in fast_roots:\n"
+                    "            if os.path.isdir(fr):\n"
+                    "                search_dirs.append(fr)\n"
+                    "        for sd in search_dirs:\n"
+                    "            try:\n"
+                    "                for cur_root, _, files in os.walk(sd):\n"
+                    "                    if base_name in files:\n"
+                    "                        hit = _matches(os.path.join(cur_root, base_name))\n"
+                    "                        if hit:\n"
+                    "                            return hit\n"
+                    "            except OSError:\n"
+                    "                continue\n"
+                    "    return file_path\n\n"
+                )
+
+                m_class = re.search(r"(?m)^class\s+ModelsInfo\b", norm_mi)
+
+                def _replace_calc_hash(m: "re.Match[str]") -> str:
+                    ind = m.group(1)
+                    return (
+                        f"{ind}hash_file = _easycolab_resolve_fast_hash_file(model_key, file_path, size)\n"
+                        f"{ind}if hash_file != file_path:\n"
+                        f"{ind}    print(f'{{utils.now_string()}} [ModelInfo] Using local fast cache for hash: {{file_path}} -> {{hash_file}}')\n"
+                        f"{ind}if _easycolab_is_large_drive_fuse_file(hash_file, size):\n"
+                        f"{ind}    print(f'{{utils.now_string()}} [ModelInfo] Skip FUSE hash for large Drive file ({{size}} B): {{hash_file}}')\n"
+                        f"{ind}    hash = ''\n"
+                        f"{ind}    muid = ''\n"
+                        f"{ind}else:\n"
+                        f"{ind}    hash = utils.sha256(hash_file, length=None)\n"
+                        f"{ind}    _, file_extension = os.path.splitext(file_path)\n"
+                        f"{ind}    if file_extension == '.safetensors':\n"
+                        f"{ind}        print(f'{{utils.now_string()}} [ModelInfo] Calculate addnet hash for {{hash_file}}')\n"
+                        f"{ind}        muid = utils.sha256(hash_file, use_addnet_hash=True)\n"
+                        f"{ind}    else:\n"
+                        f"{ind}        muid = hash[:10]"
+                    )
+
+                updated_mi, n_hash = re.subn(
+                    r"([ \t]*)hash\s*=\s*utils\.sha256\(file_path,\s*length=None\)\s*\n"
+                    r"\1_,\s*file_extension\s*=\s*os\.path\.splitext\(file_path\)\s*\n"
+                    r"\1if\s+file_extension\s*==\s*['\"]\.safetensors['\"]:\s*\n"
+                    r"\1[ \t]*print\(f['\"]\{utils\.now_string\(\)\}\s*\[ModelInfo\]\s*Calculate addnet hash for \{file_path\}['\"]\)\s*\n"
+                    r"\1[ \t]*muid\s*=\s*utils\.sha256\(file_path,\s*use_addnet_hash=True\)\s*\n"
+                    r"\1else:\s*\n"
+                    r"\1[ \t]*muid\s*=\s*hash\[:10\]",
+                    _replace_calc_hash,
+                    norm_mi,
+                    count=1,
+                )
+                if m_class and n_hash > 0:
+                    updated_mi = (
+                        updated_mi[:m_class.start()]
+                        + helper_snippet
+                        + updated_mi[m_class.start():]
+                    )
+                    _write_atomic(models_info_py, updated_mi.replace("\n", eol) if eol != "\n" else updated_mi)
+                    patched_files += 1
+            elif drive_guard_marker not in raw_mi:
+                # Upgrade previously patched models_info.py in-place with the large Drive FUSE guard
+                eol = "\r\n" if "\r\n" in raw_mi else "\n"
+                norm_mi = raw_mi.replace("\r\n", "\n")
+                guard_helper = (
+                    f"\n# {drive_guard_marker}\n"
+                    "def _easycolab_is_large_drive_fuse_file(file_path, expected_size):\n"
+                    "    if not file_path or os.path.isdir(file_path):\n"
+                    "        return False\n"
+                    "    drive_env = (os.environ.get('EASYCOLAB_DRIVE_MOUNT_ROOT') or '').strip()\n"
+                    "    drive_roots = ['/content/drive', drive_env] if drive_env else ['/content/drive']\n"
+                    "    if not _easycolab_is_under_roots(file_path, drive_roots):\n"
+                    "        return False\n"
+                    "    try:\n"
+                    "        max_bytes = int(os.environ.get('EASYCOLAB_MODELINFO_MAX_DRIVE_HASH_BYTES') or (256 * 1024 * 1024))\n"
+                    "        exp_sz = int(expected_size)\n"
+                    "    except (TypeError, ValueError):\n"
+                    "        return False\n"
+                    "    return max_bytes > 0 and exp_sz >= max_bytes\n\n"
+                )
+                m_class = re.search(r"(?m)^class\s+ModelsInfo\b", norm_mi)
+
+                def _upgrade_calc_hash(m: "re.Match[str]") -> str:
+                    ind = m.group(1)
+                    return (
+                        f"{ind}if _easycolab_is_large_drive_fuse_file(hash_file, size):\n"
+                        f"{ind}    print(f'{{utils.now_string()}} [ModelInfo] Skip FUSE hash for large Drive file ({{size}} B): {{hash_file}}')\n"
+                        f"{ind}    hash = ''\n"
+                        f"{ind}    muid = ''\n"
+                        f"{ind}else:\n"
+                        f"{ind}    hash = utils.sha256(hash_file, length=None)\n"
+                        f"{ind}    _, file_extension = os.path.splitext(file_path)\n"
+                        f"{ind}    if file_extension == '.safetensors':\n"
+                        f"{ind}        print(f'{{utils.now_string()}} [ModelInfo] Calculate addnet hash for {{hash_file}}')\n"
+                        f"{ind}        muid = utils.sha256(hash_file, use_addnet_hash=True)\n"
+                        f"{ind}    else:\n"
+                        f"{ind}        muid = hash[:10]"
+                    )
+
+                updated_mi, n_upg = re.subn(
+                    r"([ \t]*)hash\s*=\s*utils\.sha256\(hash_file,\s*length=None\)\s*\n"
+                    r"\1_,\s*file_extension\s*=\s*os\.path\.splitext\(file_path\)\s*\n"
+                    r"\1if\s+file_extension\s*==\s*['\"]\.safetensors['\"]:\s*\n"
+                    r"\1[ \t]*print\(f['\"]\{utils\.now_string\(\)\}\s*\[ModelInfo\]\s*Calculate addnet hash for \{hash_file\}['\"]\)\s*\n"
+                    r"\1[ \t]*muid\s*=\s*utils\.sha256\(hash_file,\s*use_addnet_hash=True\)\s*\n"
+                    r"\1else:\s*\n"
+                    r"\1[ \t]*muid\s*=\s*hash\[:10\]",
+                    _upgrade_calc_hash,
+                    norm_mi,
+                    count=1,
+                )
+                if m_class and n_upg > 0:
+                    updated_mi = updated_mi[:m_class.start()] + guard_helper + updated_mi[m_class.start():]
+                    _write_atomic(models_info_py, updated_mi.replace("\n", eol) if eol != "\n" else updated_mi)
+                    patched_files += 1
+        except Exception as ex:
+            print(f"[SimpAI] ⚠️ 修补 simpleai_base/models_info.py 本地高速盘哈希失败（已跳过）: {ex}")
+
+    if patched_files > 0:
+        print(f"[SimpAI] ✅ 已启用 ModelInfo 本地高速盘哈希与零权重 LoRA 跳过补丁 ({patched_files} 个文件)")
+    return patched_files
+
+
+def _patch_simpai_comfyd_high_ram(
+    venv_python: Optional[str] = None,
+    *,
+    simpai_venv_dir: Optional[str] = None,
+    comfyd_path: Optional[str] = None,
+) -> bool:
+    """幂等修补 simpleai_base/comfyd.py：当 EASYCOLAB_SIMPAI_HIGH_RAM=1 时为 comfy/main.py 注入 --high-ram（避开 --cache-classic 互斥冲突），并支持 EASYCOLAB_SIMPAI_COMFY_PORT 动态端口覆盖。"""
+    target_py = os.path.abspath(comfyd_path) if comfyd_path else ""
+    if not target_py:
+        base_dir = _resolve_simpai_base_dir(venv_python=venv_python, simpai_venv_dir=simpai_venv_dir)
+        target_py = os.path.join(base_dir, "comfyd.py") if base_dir else ""
+    if not target_py or not os.path.isfile(target_py):
+        return False
+    port_marker = str(globals().get("_SIMPAI_COMFYD_PORT_PATCH_MARKER") or "[EasyColab] dynamic comfyd port override")
+    try:
+        with open(target_py, "r", encoding="utf-8", errors="ignore", newline="") as fh:
+            raw_src = fh.read()
+        has_endpoint_sync = "COMFYUI_ENDPOINT_PORT = _ec_cport" in raw_src
+        if _SIMPAI_HIGH_RAM_PATCH_MARKER in raw_src and port_marker in raw_src and has_endpoint_sync:
+            return False
+        eol = "\r\n" if "\r\n" in raw_src else "\n"
+        norm_src = raw_src.replace("\r\n", "\n")
+
+        def _port_override_lines(ind: str) -> str:
+            return (
+                f"{ind}_ec_cport = (os.environ.get('EASYCOLAB_SIMPAI_COMFY_PORT') or '').strip()  # {port_marker}\n"
+                f"{ind}if _ec_cport.isdigit():\n"
+                f"{ind}    if '--port' in arguments:\n"
+                f"{ind}        _ec_pi = arguments.index('--port')\n"
+                f"{ind}        if _ec_pi + 1 < len(arguments):\n"
+                f"{ind}            arguments[_ec_pi + 1] = _ec_cport\n"
+                f"{ind}        else:\n"
+                f"{ind}            arguments.append(_ec_cport)\n"
+                f"{ind}    else:\n"
+                f"{ind}        arguments.extend(['--port', _ec_cport])\n"
+                f"{ind}    try:\n"
+                f"{ind}        comfyclient_pipeline.COMFYUI_ENDPOINT_PORT = _ec_cport\n"
+                f"{ind}    except Exception:\n"
+                f"{ind}        pass"
+            )
+
+        if _SIMPAI_HIGH_RAM_PATCH_MARKER not in norm_src:
+            def _replace_arguments(m: "re.Match[str]") -> str:
+                ind = m.group(1)
+                return (
+                    f"{ind}arguments = [arg for sublist in args_comfyd for arg in sublist]  # {_SIMPAI_HIGH_RAM_PATCH_MARKER}\n"
+                    f"{ind}if os.environ.get('EASYCOLAB_SIMPAI_HIGH_RAM') == '1' and '--high-ram' not in arguments:\n"
+                    f"{ind}    if not any(flag in arguments for flag in ('--cache-ram', '--cache-lru', '--cache-none')):\n"
+                    f"{ind}        arguments = [arg for arg in arguments if arg != '--cache-classic']\n"
+                    f"{ind}        arguments.append('--high-ram')\n"
+                    + _port_override_lines(ind)
+                )
+
+            updated, count = re.subn(
+                r"(?m)^([ \t]*)arguments\s*=\s*\[arg\s+for\s+sublist\s+in\s+args_comfyd\s+for\s+arg\s+in\s+sublist\][ \t]*$",
+                _replace_arguments,
+                norm_src,
+                count=1,
+            )
+        elif port_marker not in norm_src:
+            def _append_port_override(m: "re.Match[str]") -> str:
+                ind = m.group(1)
+                return f"{m.group(0)}\n" + _port_override_lines(ind)
+
+            updated, count = re.subn(
+                r"(?m)^([ \t]*)if os\.environ\.get\('EASYCOLAB_SIMPAI_HIGH_RAM'\) == '1'[^\n]*(?:\n\1[ \t]+[^\n]*){1,4}",
+                _append_port_override,
+                norm_src,
+                count=1,
+            )
+        else:
+            def _append_endpoint_sync(m: "re.Match[str]") -> str:
+                ind = m.group(1)
+                return (
+                    f"{m.group(0)}\n"
+                    f"{ind}    try:\n"
+                    f"{ind}        comfyclient_pipeline.COMFYUI_ENDPOINT_PORT = _ec_cport\n"
+                    f"{ind}    except Exception:\n"
+                    f"{ind}        pass"
+                )
+
+            updated, count = re.subn(
+                r"(?m)^([ \t]*)if _ec_cport\.isdigit\(\):(?:\n\1[ \t]+[^\n]*){1,10}",
+                _append_endpoint_sync,
+                norm_src,
+                count=1,
+            )
+        if count > 0 and updated != norm_src:
+            compile(updated, target_py, "exec")
+            tmp_p = f"{target_py}.{os.getpid()}.tmp"
+            with open(tmp_p, "w", encoding="utf-8", newline="") as wf:
+                wf.write(updated.replace("\n", eol) if eol != "\n" else updated)
+            os.replace(tmp_p, target_py)
+            print("[SimpAI] ✅ 已启用 Comfyd --high-ram 与动态端口覆盖补丁 (simpleai_base/comfyd.py)")
+            return True
+    except Exception as ex:
+        print(f"[SimpAI] ⚠️ 修补 simpleai_base/comfyd.py --high-ram 失败（已跳过）: {ex}")
+    return False
+
+
+_SIMPAI_PORT_REUSEADDR_MARKER = "[EasyColab] SO_REUSEADDR port bind"
+
+
+def _patch_simpai_port_reuseaddr(simpai_root: str) -> int:
+    """幂等修补 launch.py 与 enhanced/simpleai.py 的 is_port_available，POSIX 下启用 SO_REUSEADDR 防止 TIME_WAIT 触发端口漂移。"""
+    if not simpai_root or not os.path.isdir(simpai_root):
+        return 0
+    patched_files = 0
+
+    def _patch_one(fp: str, old_block: str, new_block: str) -> bool:
+        if not os.path.isfile(fp):
+            return False
+        try:
+            with open(fp, "r", encoding="utf-8", errors="ignore") as fh:
+                src = fh.read()
+            if _SIMPAI_PORT_REUSEADDR_MARKER in src:
+                return False
+            if old_block not in src:
+                return False
+            updated = src.replace(old_block, new_block, 1)
+            if updated == src:
+                return False
+            tmp_p = fp + ".tmp"
+            with open(tmp_p, "w", encoding="utf-8") as wf:
+                wf.write(updated)
+            os.replace(tmp_p, fp)
+            return True
+        except Exception as ex:
+            print(f"[SimpAI] ⚠️ 修补 SO_REUSEADDR 失败 ({fp}): {ex}")
+            return False
+
+    launch_py = os.path.join(simpai_root, "launch.py")
+    if _patch_one(
+        launch_py,
+        "def is_port_available(port, host='127.0.0.1'):\n"
+        "    try:\n"
+        "        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:\n"
+        "            s.bind((host, port))\n"
+        "            return True\n"
+        "    except Exception:\n"
+        "        return False",
+        f"def is_port_available(port, host='127.0.0.1'):  # {_SIMPAI_PORT_REUSEADDR_MARKER}\n"
+        "    try:\n"
+        "        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:\n"
+        "            if os.name != 'nt':\n"
+        "                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+        "            s.bind((host, port))\n"
+        "            return True\n"
+        "    except Exception:\n"
+        "        return False",
+    ):
+        patched_files += 1
+
+    simpleai_py = os.path.join(simpai_root, "enhanced", "simpleai.py")
+    if _patch_one(
+        simpleai_py,
+        "def is_port_available(port, host='127.0.0.1'):\n"
+        "    try:\n"
+        "        # Windows can allow overlapping wildcard and specific-address binds.\n"
+        "        # Check both without sharing; close each probe before checking the next.\n"
+        "        for bind_host in dict.fromkeys(('0.0.0.0', host)):\n"
+        "            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:\n"
+        "                if hasattr(socket, \"SO_EXCLUSIVEADDRUSE\"):\n"
+        "                    s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)\n"
+        "                s.bind((bind_host, port))\n"
+        "        return True\n"
+        "    except Exception:\n"
+        "        return False",
+        f"def is_port_available(port, host='127.0.0.1'):  # {_SIMPAI_PORT_REUSEADDR_MARKER}\n"
+        "    try:\n"
+        "        # Windows can allow overlapping wildcard and specific-address binds.\n"
+        "        # Check both without sharing; close each probe before checking the next.\n"
+        "        for bind_host in dict.fromkeys(('0.0.0.0', host)):\n"
+        "            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:\n"
+        "                if hasattr(socket, \"SO_EXCLUSIVEADDRUSE\"):\n"
+        "                    s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)\n"
+        "                elif os.name != 'nt':\n"
+        "                    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+        "                s.bind((bind_host, port))\n"
+        "        return True\n"
+        "    except Exception:\n"
+        "        return False",
+    ):
+        patched_files += 1
+
+    if patched_files > 0:
+        print(f"[SimpAI] ✅ 已启用 POSIX SO_REUSEADDR 端口绑定补丁 ({patched_files} 个文件)")
+    return patched_files
+
+
+def _patch_simpai_launch_location_bug(simpai_root: str) -> bool:
+    """幂等修补上游 SimpAI_Studio launch.py:1092 裸 args.location -> shared.args.location。"""
+    launch_py = os.path.join(simpai_root, "launch.py")
+    if not os.path.isfile(launch_py):
+        return False
+    try:
+        with open(launch_py, "r", encoding="utf-8", errors="ignore") as fh:
+            src = fh.read()
+        old_stmt = 'shared.sysinfo["location"] = args.location'
+        new_stmt = 'shared.sysinfo["location"] = shared.args.location'
+        if old_stmt in src:
+            patched = src.replace(old_stmt, new_stmt)
+            tmp_p = launch_py + ".tmp"
+            with open(tmp_p, "w", encoding="utf-8") as wf:
+                wf.write(patched)
+            os.replace(tmp_p, launch_py)
+            print("[SimpAI] ✅ 已自动修补 launch.py: shared.sysinfo['location'] -> shared.args.location")
+            return True
+    except Exception as ex:
+        print(f"[SimpAI] ⚠️ 修补 launch.py 失败（已跳过）: {ex}")
+    return False
+
+
+_SIMPAI_OUTPUTS_PATCH_MARKER = "[EasyColab] allow symlinked Drive outputs"
+
+
+def _patch_simpai_allowed_outputs_paths(simpai_root: str) -> int:
+    """幂等修补 webui.py / webui-forge-neo.py 的 allowed_paths 与 enhanced/gallery.py，放行软链到 Drive 的 outputs 目录。"""
+    if not simpai_root or not os.path.isdir(simpai_root):
+        return 0
+
+    def _allowed_snippet(cfg_expr: str) -> str:
+        return (
+            f"        {cfg_expr}.path_userhome,\n"
+            f"        os.path.realpath({cfg_expr}.path_userhome),  # {_SIMPAI_OUTPUTS_PATCH_MARKER}\n"
+            "        os.path.realpath(os.path.abspath(\".\")),\n"
+            "        os.path.realpath(os.path.abspath(\"./presets\")),\n"
+            f"        *[os.path.realpath(p.strip()) for p in os.environ.get(\"EASYCOLAB_SIMPAI_ALLOWED_PATHS\", \"\").split(os.pathsep) if p.strip()],\n"
+            f"        *[os.path.realpath(os.path.join({cfg_expr}.path_userhome, _d, \"outputs\")) for _d in (os.listdir({cfg_expr}.path_userhome) if os.path.isdir({cfg_expr}.path_userhome) else []) if os.path.exists(os.path.join({cfg_expr}.path_userhome, _d, \"outputs\"))],\n"
+            f"        {cfg_expr}.get_path_models_root(),"
+        )
+
+    gallery_old = (
+        "def _gallery_display_preview_path_allowed(media_path):\n"
+        "    if not media_path:\n"
+        "        return False\n"
+        "    try:\n"
+        "        abs_path = os.path.abspath(str(media_path))\n"
+        "        userhome = os.path.abspath(config.path_userhome)\n"
+        "        if os.path.normcase(os.path.commonpath([abs_path, userhome])) != os.path.normcase(userhome):\n"
+        "            return False\n"
+        "        parts = [part.lower() for part in abs_path.replace(\"\\\\\", \"/\").split(\"/\")]\n"
+        "        return \"outputs\" in parts\n"
+        "    except Exception:\n"
+        "        return False\n"
+        "\n"
+        "\n"
+        "def get_gallery_original_download_path(download_name):\n"
+        "    media_path = _gallery_output_download_path_from_name(download_name)\n"
+        "    if not media_path or not _gallery_display_preview_path_allowed(media_path):\n"
+        "        return \"\"\n"
+        "    try:\n"
+        "        media_path = os.path.realpath(os.path.abspath(str(media_path)))\n"
+        "        userhome = os.path.realpath(os.path.abspath(config.path_userhome))\n"
+        "        if os.path.normcase(os.path.commonpath([media_path, userhome])) != os.path.normcase(userhome):\n"
+        "            return \"\"\n"
+        "    except Exception:\n"
+        "        return \"\""
+    )
+    gallery_new = (
+        f"def _easycolab_allowed_outputs_roots():  # {_SIMPAI_OUTPUTS_PATCH_MARKER}\n"
+        "    roots = []\n"
+        "    uh = getattr(config, \"path_userhome\", \"\") or \"\"\n"
+        "    if uh:\n"
+        "        roots.append(os.path.realpath(os.path.abspath(uh)))\n"
+        "        if os.path.isdir(uh):\n"
+        "            try:\n"
+        "                for entry in os.listdir(uh):\n"
+        "                    out_cand = os.path.join(uh, entry, \"outputs\")\n"
+        "                    if os.path.exists(out_cand):\n"
+        "                        roots.append(os.path.realpath(os.path.abspath(out_cand)))\n"
+        "            except OSError:\n"
+        "                pass\n"
+        "    for raw in os.environ.get(\"EASYCOLAB_SIMPAI_ALLOWED_PATHS\", \"\").split(os.pathsep):\n"
+        "        raw = raw.strip()\n"
+        "        if raw:\n"
+        "            roots.append(os.path.realpath(os.path.abspath(raw)))\n"
+        "    return list(dict.fromkeys(r for r in roots if r))\n"
+        "\n"
+        "\n"
+        "def _easycolab_path_in_roots(path_str, roots):\n"
+        "    norm_p = os.path.normcase(path_str)\n"
+        "    for root in roots:\n"
+        "        try:\n"
+        "            norm_r = os.path.normcase(root)\n"
+        "            if os.path.commonpath([norm_p, norm_r]) == norm_r:\n"
+        "                return True\n"
+        "        except (OSError, ValueError):\n"
+        "            continue\n"
+        "    return False\n"
+        "\n"
+        "\n"
+        "def _gallery_display_preview_path_allowed(media_path):\n"
+        "    if not media_path:\n"
+        "        return False\n"
+        "    try:\n"
+        "        abs_path = os.path.abspath(str(media_path))\n"
+        "        real_path = os.path.realpath(abs_path)\n"
+        "        if not _easycolab_path_in_roots(real_path, _easycolab_allowed_outputs_roots()):\n"
+        "            return False\n"
+        "        parts = [part.lower() for part in abs_path.replace(\"\\\\\", \"/\").split(\"/\")]\n"
+        "        return \"outputs\" in parts\n"
+        "    except Exception:\n"
+        "        return False\n"
+        "\n"
+        "\n"
+        "def get_gallery_original_download_path(download_name):\n"
+        "    media_path = _gallery_output_download_path_from_name(download_name)\n"
+        "    if not media_path or not _gallery_display_preview_path_allowed(media_path):\n"
+        "        return \"\"\n"
+        "    try:\n"
+        "        media_path = os.path.realpath(os.path.abspath(str(media_path)))\n"
+        "        if not _easycolab_path_in_roots(media_path, _easycolab_allowed_outputs_roots()):\n"
+        "            return \"\"\n"
+        "    except Exception:\n"
+        "        return \"\""
+    )
+
+    patches = (
+        (
+            "webui.py",
+            "        modules.config.path_userhome,\n        modules.config.get_path_models_root(),",
+            _allowed_snippet("modules.config"),
+        ),
+        (
+            "webui-forge-neo.py",
+            "        modules_config.path_userhome,\n        modules_config.get_path_models_root(),",
+            _allowed_snippet("modules_config"),
+        ),
+        (
+            os.path.join("enhanced", "gallery.py"),
+            gallery_old,
+            gallery_new,
+        ),
+    )
+
+    patched_count = 0
+    presets_marker = 'os.path.realpath(os.path.abspath("./presets"))'
+    for rel_path, old_stmt, new_stmt in patches:
+        fp = os.path.join(simpai_root, rel_path)
+        if not os.path.isfile(fp):
+            continue
+        try:
+            with open(fp, "r", encoding="utf-8", errors="ignore") as rf:
+                src = rf.read()
+            updated = None
+            if _SIMPAI_OUTPUTS_PATCH_MARKER in src:
+                if rel_path in ("webui.py", "webui-forge-neo.py") and presets_marker not in src:
+                    marker_line = f"# {_SIMPAI_OUTPUTS_PATCH_MARKER}\n"
+                    if marker_line in src:
+                        updated = src.replace(
+                            marker_line,
+                            marker_line
+                            + '        os.path.realpath(os.path.abspath(".")),\n'
+                            + '        os.path.realpath(os.path.abspath("./presets")),\n',
+                            1,
+                        )
+            elif old_stmt in src:
+                updated = src.replace(old_stmt, new_stmt, 1)
+            if not updated or updated == src:
+                continue
+            tmp_p = fp + ".tmp"
+            with open(tmp_p, "w", encoding="utf-8") as wf:
+                wf.write(updated)
+            os.replace(tmp_p, fp)
+            patched_count += 1
+            print(f"[SimpAI] ✅ 已修补输出白名单以兼容 Drive 软链: {rel_path}")
+        except Exception as ex:
+            print(f"[SimpAI] ⚠️ 修补输出白名单失败 {rel_path}（已跳过）: {ex}")
+    return patched_count
+
+
+_SIMPAI_UI_STABILITY_PATCH_MARKER = "[EasyColab] guard portalFloatingShells document.body"
+_SIMPAI_PRESET_STORE_FAILURE_PATCH_MARKER = "[EasyColab] hide preset_store wait feedback on failure"
+_SIMPAI_PRESET_STORE_EMPTY_SHELL_PATCH_MARKER = "[EasyColab] guard empty preset_store shell"
+
+
+def _patch_simpai_ui_stability(simpai_root: str) -> bool:
+    """幂等修补 SimpAI 前端浮层空守卫、Preset Store 失败等待提示清理与空白壳弹窗防护。"""
+    if not simpai_root or not os.path.isdir(simpai_root):
+        return False
+    patched_any = False
+
+    def _write_atomic(target_path: str, content: str) -> None:
+        tmp_p = target_path + ".tmp"
+        with open(tmp_p, "w", encoding="utf-8") as wf:
+            wf.write(content)
+        os.replace(tmp_p, target_path)
+
+    script_js = os.path.join(simpai_root, "javascript", "script.js")
+    if os.path.isfile(script_js):
+        try:
+            with open(script_js, "r", encoding="utf-8", errors="ignore") as rf:
+                src = rf.read()
+            src_updated = src
+            script_changed = False
+            if _SIMPAI_UI_STABILITY_PATCH_MARKER not in src_updated:
+                m = re.search(r"\bfunction\s+portalFloatingShells\s*\(", src_updated)
+                idx = m.start() if m else src_updated.find("portalFloatingShells")
+                if idx >= 0:
+                    head = src_updated[:idx]
+                    window = src_updated[idx:idx + 2500]
+                    tail = src_updated[idx + 2500:]
+                    patched_window, n_subs = re.subn(
+                        r"([ \t]*)document\.body\.appendChild\(host\);",
+                        rf"\1if (!document.body) return;  // {_SIMPAI_UI_STABILITY_PATCH_MARKER}\n\1document.body.appendChild(host);",
+                        window,
+                        count=1,
+                    )
+                    if n_subs > 0:
+                        src_updated = head + patched_window + tail
+                        print("[SimpAI] ✅ 已修补 javascript/script.js portalFloatingShells document.body 空守卫")
+                        script_changed = True
+            if _SIMPAI_PRESET_STORE_EMPTY_SHELL_PATCH_MARKER not in src_updated:
+                m = re.search(r"\bfunction\s+portalFloatingShells\s*\(", src_updated)
+                if m:
+                    idx = m.start()
+                    head = src_updated[:idx]
+                    window = src_updated[idx:idx + 6000]
+                    tail = src_updated[idx + 6000:]
+
+                    def _replace_portal_empty_guard(match: re.Match) -> str:
+                        ind = match.group(1)
+                        return (
+                            f"{ind}const portalNode = getPortalNode(node, target);\n"
+                            f"{ind}if (!portalNode) return;\n"
+                            f"{ind}if (target.id === 'preset_store' && (!portalNode.querySelector || !portalNode.querySelector('#preset_store_tools'))) {{  // {_SIMPAI_PRESET_STORE_EMPTY_SHELL_PATCH_MARKER}\n"
+                            f"{ind}    if (portalNode.parentElement === host && !restorePresetStoreToManagedTree(portalNode)) {{\n"
+                            f"{ind}        portalNode.setAttribute('hidden', '');\n"
+                            f"{ind}        portalNode.classList.add('hidden', 'hide');\n"
+                            f"{ind}        portalNode.style.display = 'none';\n"
+                            f"{ind}        portalNode.style.pointerEvents = 'none';\n"
+                            f"{ind}    }}\n"
+                            f"{ind}    const hostedStores = Array.from(host.querySelectorAll('.preset_store'));\n"
+                            f"{ind}    hostedStores.forEach((store) => {{\n"
+                            f"{ind}        if ((!store.querySelector || !store.querySelector('#preset_store_tools')) && !restorePresetStoreToManagedTree(store)) {{\n"
+                            f"{ind}            store.setAttribute('hidden', '');\n"
+                            f"{ind}            store.classList.add('hidden', 'hide');\n"
+                            f"{ind}            store.style.display = 'none';\n"
+                            f"{ind}            store.style.pointerEvents = 'none';\n"
+                            f"{ind}        }}\n"
+                            f"{ind}    }});\n"
+                            f"{ind}    return;\n"
+                            f"{ind}}}"
+                        )
+
+                    patched_window, n_empty = re.subn(
+                        r"([ \t]*)const\s+portalNode\s*=\s*getPortalNode\(node,\s*target\);\s*\n\1if\s*\(!portalNode\)\s*return;",
+                        _replace_portal_empty_guard,
+                        window,
+                        count=1,
+                    )
+                    if n_empty > 0:
+                        src_updated = head + patched_window + tail
+                        print("[SimpAI] ✅ 已修补 javascript/script.js portalFloatingShells 空白 preset_store 空壳拦截")
+                        script_changed = True
+            if script_changed:
+                _write_atomic(script_js, src_updated)
+                patched_any = True
+        except Exception as ex:
+            print(f"[SimpAI] ⚠️ 修补 javascript/script.js 失败（已跳过）: {ex}")
+
+    topbar_py = os.path.join(simpai_root, "ui", "events", "topbar.py")
+    if os.path.isfile(topbar_py):
+        try:
+            with open(topbar_py, "r", encoding="utf-8", errors="ignore") as rf:
+                tb_src = rf.read()
+            if _SIMPAI_PRESET_STORE_FAILURE_PATCH_MARKER not in tb_src:
+                m_fail = re.search(
+                    r"(store_event\.failure\([\s\S]{0,300}?js\s*=\s*)([\"'])(.*?)\2([ \t]*,?)",
+                    tb_src,
+                )
+                if m_fail and "simpleaiCancelPresetStoreOptimisticIntent" in m_fail.group(3):
+                    js_body = m_fail.group(3)
+                    if "simpleaiHideInteractionWaitFeedback" not in js_body:
+                        quote = m_fail.group(2)
+                        new_js = "()=>{window.simpleaiCancelPresetStoreOptimisticIntent?.();window.simpleaiHideInteractionWaitFeedback?.('preset_store');}"
+                        if quote == "'":
+                            new_js = '()=>{window.simpleaiCancelPresetStoreOptimisticIntent?.();window.simpleaiHideInteractionWaitFeedback?.("preset_store");}'
+                        replacement = f"{m_fail.group(1)}{quote}{new_js}{quote}{m_fail.group(4)}  # {_SIMPAI_PRESET_STORE_FAILURE_PATCH_MARKER}"
+                        updated_tb = tb_src[:m_fail.start()] + replacement + tb_src[m_fail.end():]
+                        _write_atomic(topbar_py, updated_tb)
+                        print("[SimpAI] ✅ 已修补 ui/events/topbar.py Preset Store 失败等待提示清理")
+                        patched_any = True
+        except Exception as ex:
+            print(f"[SimpAI] ⚠️ 修补 ui/events/topbar.py 失败（已跳过）: {ex}")
+
+    topbar_js = os.path.join(simpai_root, "javascript", "topbar.js")
+    if os.path.isfile(topbar_js):
+        try:
+            with open(topbar_js, "r", encoding="utf-8", errors="ignore") as rf:
+                tjs_src = rf.read()
+            tjs_updated = tjs_src
+            tjs_changed = False
+            if _SIMPAI_PRESET_STORE_FAILURE_PATCH_MARKER not in tjs_updated:
+                m_fn = re.search(r"\bfunction\s+cancelPresetStoreOptimisticIntent\s*\(", tjs_updated)
+                if m_fn:
+                    fn_idx = m_fn.start()
+                    fn_win = tjs_updated[fn_idx:fn_idx + 1200]
+                    if "simpleaiHideInteractionWaitFeedback" not in fn_win:
+                        patched_fn, n_js = re.subn(
+                            r"([ \t]*)setPresetStoreOpen\(getPresetStoreElement\(\),\s*false\);",
+                            rf'\1setPresetStoreOpen(getPresetStoreElement(), false);\n\1window.simpleaiHideInteractionWaitFeedback?.("preset_store");  // {_SIMPAI_PRESET_STORE_FAILURE_PATCH_MARKER}',
+                            fn_win,
+                            count=1,
+                        )
+                        if n_js > 0:
+                            tjs_updated = tjs_updated[:fn_idx] + patched_fn + tjs_updated[fn_idx + 1200:]
+                            print("[SimpAI] ✅ 已修补 javascript/topbar.js cancelPresetStoreOptimisticIntent 等待提示清理")
+                            tjs_changed = True
+            if _SIMPAI_PRESET_STORE_EMPTY_SHELL_PATCH_MARKER not in tjs_updated:
+                def _replace_set_open_guard(match: re.Match) -> str:
+                    ind = match.group(2)
+                    return (
+                        f"{match.group(1)}\n"
+                        f"{ind}if (isOpen && typeof presetStoreShellHasStructure === \"function\" && !presetStoreShellHasStructure(presetStoreEl)) {{  // {_SIMPAI_PRESET_STORE_EMPTY_SHELL_PATCH_MARKER}\n"
+                        f"{ind}    try {{ document.documentElement.classList.remove(\"preset-store-open\"); }} catch (e) {{}}\n"
+                        f"{ind}    presetStoreEl.style.display = \"none\";\n"
+                        f"{ind}    presetStoreEl.style.pointerEvents = \"none\";\n"
+                        f"{ind}    try {{ presetStoreEl.setAttribute(\"hidden\", \"\"); }} catch (e) {{}}\n"
+                        f"{ind}    try {{\n"
+                        f"{ind}        if (presetStoreEl.classList) {{\n"
+                        f"{ind}            presetStoreEl.classList.add(\"hidden\");\n"
+                        f"{ind}            presetStoreEl.classList.add(\"hide\");\n"
+                        f"{ind}        }}\n"
+                        f"{ind}    }} catch (e) {{}}\n"
+                        f"{ind}    const restoreFn = window.restorePresetStoreToManagedTree || (typeof restorePresetStoreToManagedTree === \"function\" ? restorePresetStoreToManagedTree : null);\n"
+                        f"{ind}    if (typeof restoreFn === \"function\") {{\n"
+                        f"{ind}        restoreFn(presetStoreEl);\n"
+                        f"{ind}    }} else {{\n"
+                        f"{ind}        const portalFn = window.portalFloatingShells || (typeof portalFloatingShells === \"function\" ? portalFloatingShells : null);\n"
+                        f"{ind}        if (typeof portalFn === \"function\") {{\n"
+                        f"{ind}            portalFn({{ forcePresetStore: false }});\n"
+                        f"{ind}        }}\n"
+                        f"{ind}    }}\n"
+                        f"{ind}    return false;\n"
+                        f"{ind}}}"
+                    )
+
+                tjs_updated, n_open = re.subn(
+                    r"(function\s+setPresetStoreOpen\s*\(\s*presetStoreEl\s*,\s*isOpen\s*\)\s*\{\s*\n([ \t]*)if\s*\(!presetStoreEl\)\s*return\s+false;)",
+                    _replace_set_open_guard,
+                    tjs_updated,
+                    count=1,
+                )
+                n_upd = 0
+                m_upd = re.search(r"\bfunction\s+updatePresetStore\s*\(", tjs_updated)
+                if m_upd:
+                    upd_idx = m_upd.start()
+                    upd_win = tjs_updated[upd_idx:upd_idx + 2500]
+
+                    def _replace_update_preset_store_guard(match: re.Match) -> str:
+                        ind = match.group(1)
+                        return (
+                            f"{ind}const retryHost = typeof window !== \"undefined\" ? window : globalThis;  // {_SIMPAI_PRESET_STORE_EMPTY_SHELL_PATCH_MARKER}\n"
+                            f"{ind}const clearHydrationRetry = () => {{\n"
+                            f"{ind}    const activeRetry = retryHost.__simpleaiPresetStoreHydrationRetry;\n"
+                            f"{ind}    if (activeRetry && activeRetry.timer) {{\n"
+                            f"{ind}        clearTimeout(activeRetry.timer);\n"
+                            f"{ind}    }}\n"
+                            f"{ind}    retryHost.__simpleaiPresetStoreHydrationRetry = null;\n"
+                            f"{ind}}};\n"
+                            f"{ind}const scheduleHydrationRetry = () => {{\n"
+                            f"{ind}    const existingRetry = retryHost.__simpleaiPresetStoreHydrationRetry;\n"
+                            f"{ind}    const deadline = existingRetry && existingRetry.deadline ? existingRetry.deadline : (Date.now() + 2500);\n"
+                            f"{ind}    if (existingRetry && existingRetry.timer) return;\n"
+                            f"{ind}    const step = () => {{\n"
+                            f"{ind}        const stateNow = retryHost.__simpleaiPresetStoreHydrationRetry;\n"
+                            f"{ind}        if (!stateNow) return;\n"
+                            f"{ind}        stateNow.timer = 0;\n"
+                            f"{ind}        const uiState = typeof presetStoreUiState === \"object\" && presetStoreUiState ? presetStoreUiState : null;\n"
+                            f"{ind}        if (uiState && !uiState.expand_flag) {{\n"
+                            f"{ind}            clearHydrationRetry();\n"
+                            f"{ind}            return;\n"
+                            f"{ind}        }}\n"
+                            f"{ind}        const candidate = getPresetStoreElement();\n"
+                            f"{ind}        const ready = !!(candidate && (typeof presetStoreShellHasStructure !== \"function\" || presetStoreShellHasStructure(candidate)));\n"
+                            f"{ind}        if (ready) {{\n"
+                            f"{ind}            clearHydrationRetry();\n"
+                            f"{ind}            updatePresetStore(\n"
+                            f"{ind}                uiState ? uiState.nav_name_list : navList,\n"
+                            f"{ind}                uiState ? uiState.role : role,\n"
+                            f"{ind}                true,\n"
+                            f"{ind}                uiState ? uiState.theme : theme\n"
+                            f"{ind}            );\n"
+                            f"{ind}            if (typeof syncPresetStorePosition === \"function\") {{\n"
+                            f"{ind}                syncPresetStorePosition();\n"
+                            f"{ind}            }}\n"
+                            f"{ind}            return;\n"
+                            f"{ind}        }}\n"
+                            f"{ind}        if (Date.now() >= stateNow.deadline) {{\n"
+                            f"{ind}            clearHydrationRetry();\n"
+                            f"{ind}            if (typeof cancelPresetStoreOptimisticIntent === \"function\") {{\n"
+                            f"{ind}                cancelPresetStoreOptimisticIntent();\n"
+                            f"{ind}            }}\n"
+                            f"{ind}            if (typeof window !== \"undefined\") {{\n"
+                            f"{ind}                window.simpleaiHideInteractionWaitFeedback?.(\"preset_store\");\n"
+                            f"{ind}            }}\n"
+                            f"{ind}            return;\n"
+                            f"{ind}        }}\n"
+                            f"{ind}        stateNow.timer = setTimeout(step, 80);\n"
+                            f"{ind}    }};\n"
+                            f"{ind}    retryHost.__simpleaiPresetStoreHydrationRetry = {{\n"
+                            f"{ind}        deadline,\n"
+                            f"{ind}        timer: setTimeout(step, 80),\n"
+                            f"{ind}    }};\n"
+                            f"{ind}}};\n"
+                            f"{ind}const initialPresetStore = getPresetStoreElement();\n"
+                            f"{ind}const initialHasStructure = !!(initialPresetStore && (typeof presetStoreShellHasStructure !== \"function\" || presetStoreShellHasStructure(initialPresetStore)));\n"
+                            f"{ind}const portalFn = window.portalFloatingShells || (typeof portalFloatingShells === \"function\" ? portalFloatingShells : null);\n"
+                            f"{ind}if (typeof portalFn === \"function\") {{\n"
+                            f"{ind}    portalFn({{ forcePresetStore: !!(expand_flag && initialHasStructure) }});\n"
+                            f"{ind}}}\n"
+                            f"{ind}const preset_store = getPresetStoreElement();\n"
+                            f"{ind}const hasStructure = !!(preset_store && (typeof presetStoreShellHasStructure !== \"function\" || presetStoreShellHasStructure(preset_store)));\n"
+                            f"{ind}if (!preset_store || !hasStructure) {{\n"
+                            f"{ind}    if (preset_store) {{\n"
+                            f"{ind}        setPresetStoreOpen(preset_store, false);\n"
+                            f"{ind}    }}\n"
+                            f"{ind}    if (expand_flag) {{\n"
+                            f"{ind}        scheduleHydrationRetry();\n"
+                            f"{ind}    }} else {{\n"
+                            f"{ind}        clearHydrationRetry();\n"
+                            f"{ind}    }}\n"
+                            f"{ind}    return;\n"
+                            f"{ind}}}\n"
+                            f"{ind}clearHydrationRetry();"
+                        )
+
+                    patched_upd, n_upd = re.subn(
+                        r"([ \t]*)const\s+portalFn\s*=\s*window\.portalFloatingShells\s*\|\|\s*\(typeof\s+portalFloatingShells\s*===\s*[\"']function[\"']\s*\?\s*portalFloatingShells\s*:\s*null\);\s*\n"
+                        r"\1if\s*\(typeof\s+portalFn\s*===\s*[\"']function[\"']\)\s*\{\s*\n"
+                        r"\1[ \t]*portalFn\(\{\s*forcePresetStore:\s*!!expand_flag\s*\}\);\s*\n"
+                        r"\1\}\s*\n"
+                        r"(?:\1[ \t]*//[^\n]*\n)*"
+                        r"\1const\s+preset_store\s*=\s*getPresetStoreElement\(\);\s*\n"
+                        r"\1if\s*\(!preset_store\)\s*return;[ \t]*",
+                        _replace_update_preset_store_guard,
+                        upd_win,
+                        count=1,
+                    )
+                    if n_upd > 0:
+                        tjs_updated = tjs_updated[:upd_idx] + patched_upd + tjs_updated[upd_idx + 2500:]
+                if n_open > 0 or n_upd > 0:
+                    print("[SimpAI] ✅ 已修补 javascript/topbar.js preset_store 空白壳防御与渐进挂载重试")
+                    tjs_changed = True
+            if tjs_changed:
+                _write_atomic(topbar_js, tjs_updated)
+                patched_any = True
+        except Exception as ex:
+            print(f"[SimpAI] ⚠️ 修补 javascript/topbar.js 失败（已跳过）: {ex}")
+
+    return patched_any
+
+
+_SIMPAI_PROGRESS_HEARTBEAT_PATCH_MARKER = "[EasyColab] keep SSE progress heartbeat alive"
+
+
+def _patch_simpai_progress_heartbeat(simpai_root: str) -> bool:
+    """幂等修补 webui.py 生图轮询心跳：在模型加载/首步等静默阶段每 5s 输出带耗时的进度心跳，防止前端卡死和 SSE 断流。"""
+    if not simpai_root or not os.path.isdir(simpai_root):
+        return False
+    webui_py = os.path.join(simpai_root, "webui.py")
+    if not os.path.isfile(webui_py):
+        return False
+    try:
+        with open(webui_py, "r", encoding="utf-8", errors="ignore", newline="") as rf:
+            raw_src = rf.read()
+        if _SIMPAI_PROGRESS_HEARTBEAT_PATCH_MARKER in raw_src:
+            return False
+        eol = "\r\n" if "\r\n" in raw_src else "\n"
+        norm_src = raw_src.replace("\r\n", "\n")
+
+        def _inject_keepalive_init(m: "re.Match[str]") -> str:
+            ind = m.group(1)
+            return f"{m.group(0)}\n{ind}last_sse_keepalive_time = local_start_time  # {_SIMPAI_PROGRESS_HEARTBEAT_PATCH_MARKER}"
+
+        updated, n_init = re.subn(
+            r"(?m)^([ \t]*)last_heartbeat_time\s*=\s*local_start_time\s*\n\1HEARTBEAT_INTERVAL\s*=\s*1\.0[ \t]*$",
+            _inject_keepalive_init,
+            norm_src,
+            count=1,
+        )
+        if n_init == 0:
+            return False
+
+        def _replace_in_progress_continue(m: "re.Match[str]") -> str:
+            outer_ind = m.group(1)
+            inner_ind = m.group(2)
+            deep_ind = inner_ind + "    "
+            return (
+                f"{outer_ind}elif (current_time - last_heartbeat_time) >= HEARTBEAT_INTERVAL or force_unlock_update:\n"
+                f"{inner_ind}if not force_unlock_update:\n"
+                f"{deep_ind}last_heartbeat_time = current_time\n"
+                f"{deep_ind}if in_progress:\n"
+                f"{deep_ind}    # {_SIMPAI_PROGRESS_HEARTBEAT_PATCH_MARKER}\n"
+                f"{deep_ind}    if (current_time - last_update_time) < 5.0 or (current_time - last_sse_keepalive_time) < 5.0:\n"
+                f"{deep_ind}        continue\n"
+                f"{deep_ind}    last_sse_keepalive_time = current_time\n"
+                f"{deep_ind}    _ec_fallback_title = (\n"
+                f"{deep_ind}        _cloud_task_text(state, 'Cloud image task in progress...', '云端生图任务进行中...')\n"
+                f"{deep_ind}        if is_cloud_task\n"
+                f"{deep_ind}        else ('Preparing task. Loading models...' if not controls_unlocked else 'Task in progress...')\n"
+                f"{deep_ind}    )\n"
+                f"{deep_ind}    _ec_base_title = str(last_preview_title or '').strip() or _ec_fallback_title\n"
+                f"{deep_ind}    _ec_elapsed_s = max(1, int(current_time - local_start_time))\n"
+                f"{deep_ind}    _ec_hb_title = f\"{{_ec_base_title}} ({{_ec_elapsed_s}}s)\"\n"
+                f"{deep_ind}    stop_update, skip_update = controls_interactive_updates(controls_unlocked)\n"
+                f"{deep_ind}    yield progress_html_update(max(last_preview_percentage, 1), _ec_hb_title, eta_text=last_preview_eta_text), \\\n"
+                f"{deep_ind}        skip_component_update(), \\\n"
+                f"{deep_ind}        current_task_gallery_update(), \\\n"
+                f"{deep_ind}        tracked_component_update(\"progress_video\", visible=False), \\\n"
+                f"{deep_ind}        tracked_component_update(\"gallery\", visible=False), \\\n"
+                f"{deep_ind}        comparison_state_update(False), \\\n"
+                f"{deep_ind}        tracked_component_update(\"comparison_box\", visible=False), \\\n"
+                f"{deep_ind}        compare_button_update(False), \\\n"
+                f"{deep_ind}        stop_update, \\\n"
+                f"{deep_ind}        skip_update\n"
+                f"{deep_ind}    continue"
+            )
+
+        updated, n_hb = re.subn(
+            r"(?m)^([ \t]*)elif \(current_time - last_heartbeat_time\) >= HEARTBEAT_INTERVAL or force_unlock_update:\s*\n"
+            r"([ \t]*)if not force_unlock_update:\s*\n"
+            r"\2[ \t]*last_heartbeat_time = current_time\s*\n"
+            r"\2[ \t]*if in_progress:\s*\n"
+            r"\2[ \t]*continue[ \t]*$",
+            _replace_in_progress_continue,
+            updated,
+            count=1,
+        )
+        if n_hb == 0:
+            return False
+
+        compile(updated, webui_py, "exec")
+        tmp_p = f"{webui_py}.{os.getpid()}.tmp"
+        with open(tmp_p, "w", encoding="utf-8", newline="") as wf:
+            wf.write(updated.replace("\n", eol) if eol != "\n" else updated)
+        os.replace(tmp_p, webui_py)
+        print("[SimpAI] ✅ 已启用 SSE 静默阶段进度心跳保活补丁 (webui.py)")
+        return True
+    except Exception as ex:
+        print(f"[SimpAI] ⚠️ 修补 webui.py SSE 进度心跳失败（已跳过）: {ex}")
+    return False
+
+
+def _simpai_effective_paths(
+    comfy_root: Optional[str] = None,
+    persist_root: Optional[str] = None,
+    state_root: Optional[str] = None,
+    models_root: Optional[str] = None,
+    venv_dir: Optional[str] = None,
+    simpleai_vip_dir: Optional[str] = None,
+) -> Dict[str, str]:
+    """解析 SimpAI Studio 的核心 NVMe 与 Google Drive 路径，兼容实机 /content 与测试临时目录。"""
+    if comfy_root is None or persist_root is None:
+        resolved_root, resolved_persist, _, _, _ = _resolve_comfyui_paths_safe("simpai")
+        comfy_root = comfy_root or resolved_root
+        persist_root = persist_root or resolved_persist
+    simpai_root = os.path.abspath(comfy_root)
+    persist_abs = os.path.abspath(persist_root)
+    parent_dir = os.path.dirname(simpai_root) or "/content"
+    is_default_colab = (simpai_root == os.path.abspath(SIMPAI_REPO_ROOT))
+    eff_state = os.path.abspath(
+        state_root or (SIMPAI_STATE_ROOT if is_default_colab else _get_local_comfy_state_root(simpai_root))
+    )
+    eff_models = os.path.abspath(
+        models_root or (SIMPAI_MODELS_ROOT if is_default_colab else os.path.join(parent_dir, "SimpleModels"))
+    )
+    eff_venv = os.path.abspath(
+        venv_dir or (SIMPAI_VENV_DIR if is_default_colab else os.path.join(parent_dir, "simpai_venv"))
+    )
+    eff_vip = os.path.abspath(
+        simpleai_vip_dir or (os.path.expanduser("~/.simpleai.vip") if is_default_colab else os.path.join(parent_dir, ".simpleai.vip"))
+    )
+    drive_parent = os.path.dirname(persist_abs)
+    return {
+        "simpai_root": simpai_root,
+        "persist_root": persist_abs,
+        "state_root": eff_state,
+        "models_root": eff_models,
+        "venv_dir": eff_venv,
+        "simpleai_vip_dir": eff_vip,
+        "drive_parent": drive_parent,
+    }
+
+
+def _move_tree_no_clobber(src_dir: str, dst_dir: str) -> int:
+    """将 src_dir 中文件非覆盖迁移至 dst_dir（保留同名已有文件或按时间戳避让）。"""
+    if not src_dir or not os.path.isdir(src_dir):
+        return 0
+    if os.path.realpath(src_dir) == os.path.realpath(dst_dir):
+        return 0
+    os.makedirs(dst_dir, exist_ok=True)
+    moved = 0
+    for root_d, dirnames, filenames in os.walk(src_dir):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        rel_root = os.path.relpath(root_d, src_dir)
+        dst_sub = dst_dir if rel_root == "." else os.path.join(dst_dir, rel_root)
+        os.makedirs(dst_sub, exist_ok=True)
+        for fn in sorted(filenames):
+            if fn.startswith(".") or fn.lower().endswith((".tmp", ".part")):
+                continue
+            src_fp = os.path.join(root_d, fn)
+            if not os.path.isfile(src_fp):
+                continue
+            dst_fp = os.path.join(dst_sub, fn)
+            if os.path.exists(dst_fp):
+                try:
+                    if os.path.getsize(src_fp) == os.path.getsize(dst_fp) and _file_sha256(src_fp) == _file_sha256(dst_fp):
+                        os.remove(src_fp)
+                        continue
+                except Exception:
+                    pass
+                stem, ext = os.path.splitext(fn)
+                idx = 1
+                while os.path.exists(dst_fp):
+                    dst_fp = os.path.join(dst_sub, f"{stem}_migrated_{idx}{ext}")
+                    idx += 1
+            try:
+                shutil.move(src_fp, dst_fp)
+                moved += 1
+            except Exception:
+                pass
+    return moved
+
+
+def _iter_simpai_user_dirs(users_dir: str) -> List[str]:
+    """返回 users/ 下真实用户目录列表（含 Local，排除 tags/local/隐藏目录与符号链接）。"""
+    dirs: List[str] = []
+    if not users_dir or not os.path.isdir(users_dir):
+        return dirs
+    for entry in sorted(os.listdir(users_dir)):
+        if entry.startswith(".") or entry in ("tags", "local"):
+            continue
+        did_dir = os.path.join(users_dir, entry)
+        if os.path.isdir(did_dir) and not os.path.islink(did_dir):
+            dirs.append(did_dir)
+    return dirs
+
+
+def _wire_simpai_outputs_symlinks(users_dir: str, persist_root: str) -> List[str]:
+    """保持 users/<did> (含默认用户 Local) 为本地 NVMe 真实目录，仅将其子目录 outputs 迁移并软链至 persist_root/outputs；排除 tags/local/隐藏目录。"""
+    wired: List[str] = []
+    if not users_dir or not persist_root:
+        return wired
+    persist_outputs = os.path.join(persist_root, "outputs")
+    os.makedirs(persist_outputs, exist_ok=True)
+    if not os.path.isdir(users_dir):
+        return wired
+
+    # 清理早期误建的 users/tags/outputs 软链
+    bogus_tags_out = os.path.join(users_dir, "tags", "outputs")
+    if os.path.islink(bogus_tags_out):
+        try:
+            os.unlink(bogus_tags_out)
+        except OSError:
+            pass
+
+    for did_dir in _iter_simpai_user_dirs(users_dir):
+        outputs_link = os.path.join(did_dir, "outputs")
+        if os.path.islink(outputs_link):
+            try:
+                if os.path.abspath(os.readlink(outputs_link)) == os.path.abspath(persist_outputs):
+                    wired.append(outputs_link)
+                    continue
+            except OSError:
+                pass
+            os.unlink(outputs_link)
+        elif os.path.isdir(outputs_link):
+            _move_tree_no_clobber(outputs_link, persist_outputs)
+            shutil.rmtree(outputs_link, ignore_errors=True)
+        elif os.path.exists(outputs_link):
+            os.remove(outputs_link)
+        os.symlink(persist_outputs, outputs_link)
+        wired.append(outputs_link)
+    return wired
+
+
+def _fast_extract_archive(src_tar: str, dst_dir: str) -> int:
+    """使用 zstd -dc -T0 / pigz -dc | tar -xf 极速并行解压 .tar.zst 或 .tar.gz，并支持安全回退。"""
+    import importlib.util
+
+    os.makedirs(dst_dir, exist_ok=True)
+    is_zst_magic = False
+    try:
+        with open(src_tar, "rb") as head_f:
+            is_zst_magic = head_f.read(4) == b"\x28\xb5\x2f\xfd"
+    except OSError:
+        pass
+    is_zst_fn = globals().get("_is_zst_path")
+    is_zst = bool((is_zst_fn(src_tar) if callable(is_zst_fn) else str(src_tar).lower().endswith((".tar.zst", ".tzst", ".zst"))) or is_zst_magic)
+
+    if is_zst:
+        zstd_bin = shutil.which("zstd")
+        if zstd_bin:
+            for z_cmd in ([zstd_bin, "-dc", "-T0", src_tar], [zstd_bin, "-dc", src_tar]):
+                p1 = None
+                p2 = None
+                try:
+                    p1 = subprocess.Popen(z_cmd, stdout=subprocess.PIPE)
+                    p2 = subprocess.Popen(["tar", "-xf", "-", "-C", dst_dir], stdin=p1.stdout)
+                    if p1.stdout is not None:
+                        p1.stdout.close()
+                    rc2 = p2.wait()
+                    rc1 = p1.wait()
+                    if rc1 == 0 and rc2 == 0:
+                        return 0
+                except Exception:
+                    for p in (p2, p1):
+                        if p is not None:
+                            try:
+                                p.kill()
+                            except Exception:
+                                pass
+
+        if importlib.util.find_spec("zstandard") is not None:
+            import zstandard as _zstd
+
+            p_tar = None
+            try:
+                p_tar = subprocess.Popen(["tar", "-xf", "-", "-C", dst_dir], stdin=subprocess.PIPE)
+                dctx = _zstd.ZstdDecompressor()
+                with open(src_tar, "rb") as fin:
+                    if p_tar.stdin is not None:
+                        dctx.copy_stream(fin, p_tar.stdin, read_size=1 << 20, write_size=1 << 20)
+                        p_tar.stdin.close()
+                rc = int(p_tar.wait() or 0)
+                if rc == 0:
+                    return 0
+            except Exception:
+                if p_tar is not None:
+                    try:
+                        p_tar.kill()
+                    except Exception:
+                        pass
+
+        safe_ext_fn = globals().get("_safe_extract_tar_to_dir")
+        if callable(safe_ext_fn):
+            try:
+                safe_ext_fn(src_tar, dst_dir)
+                return 0
+            except Exception:
+                return 1
+        return 1
+
+    pigz_bin = shutil.which("pigz")
+    if pigz_bin:
+        p1 = None
+        p2 = None
+        try:
+            p1 = subprocess.Popen([pigz_bin, "-dc", src_tar], stdout=subprocess.PIPE)
+            p2 = subprocess.Popen(["tar", "-xf", "-", "-C", dst_dir], stdin=p1.stdout)
+            if p1.stdout is not None:
+                p1.stdout.close()
+            rc2 = p2.wait()
+            rc1 = p1.wait()
+            if rc1 == 0 and rc2 == 0:
+                return 0
+        except Exception:
+            for p in (p2, p1):
+                if p is not None:
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+    return int(subprocess.run(["tar", "-xzf", src_tar, "-C", dst_dir], check=False).returncode or 0)
+
+
+def _fast_extract_tar_gz(src_tar: str, dst_dir: str) -> int:
+    """使用 pigz -dc | tar -xf 极速并行解压 .tar.gz（并兼容 .tar.zst 委托至 _fast_extract_archive）。"""
+    fast_fn = globals().get("_fast_extract_archive")
+    if callable(fast_fn):
+        return int(fast_fn(src_tar, dst_dir) or 0)
+    os.makedirs(dst_dir, exist_ok=True)
+    return int(subprocess.run(["tar", "-xzf", src_tar, "-C", dst_dir], check=False).returncode or 0)
+
+
+def _sync_dir_non_clobber(src_dir: str, dst_dir: str) -> int:
+    """将 src_dir 中缺失或更新的文件安全复制至 dst_dir（Drive 源优先 rclone 16并发直拉，回退 8 线程并发拷贝，绝不覆盖目标侧更新的文件）。"""
+    if not src_dir or not os.path.isdir(src_dir):
+        return 0
+    os.makedirs(dst_dir, exist_ok=True)
+
+    abs_src = os.path.abspath(src_dir)
+    has_rclone_fn = globals().get("_has_rclone_drive_remote")
+    remote_fn = globals().get("_drive_remote_target_for_path")
+    if (
+        abs_src.startswith("/content/drive/")
+        and callable(has_rclone_fn)
+        and callable(remote_fn)
+        and has_rclone_fn()
+    ):
+        remote_src = remote_fn(abs_src)
+        if remote_src:
+            try:
+                dst_entries = {e.name for e in os.scandir(dst_dir) if not e.name.startswith(".")}
+                need_rclone = not dst_entries
+                if not need_rclone:
+                    src_top = [fn for fn in os.listdir(abs_src) if not fn.startswith(".") and not fn.endswith((".tmp", ".part"))]
+                    if any(fn not in dst_entries for fn in src_top):
+                        need_rclone = True
+                if need_rclone:
+                    before_cnt = sum(
+                        1
+                        for _, _, fns in os.walk(dst_dir)
+                        for fn in fns
+                        if not fn.startswith(".") and not fn.endswith((".tmp", ".part"))
+                    )
+                    rc_res = subprocess.run(
+                        [
+                            "rclone", "copy", remote_src, dst_dir,
+                            "--transfers", "16", "--checkers", "16", "--update",
+                            "--exclude", ".*", "--exclude", "*.tmp", "--exclude", "*.part",
+                        ],
+                        timeout=90,
+                        check=False,
+                    )
+                    if getattr(rc_res, "returncode", 1) == 0:
+                        after_cnt = sum(
+                            1
+                            for _, _, fns in os.walk(dst_dir)
+                            for fn in fns
+                            if not fn.startswith(".") and not fn.endswith((".tmp", ".part"))
+                        )
+                        return max(0, after_cnt - before_cnt)
+            except Exception as ex:
+                print(f"[SimpAI] ⚠️ rclone 并发同步目录回退本地拷贝 ({abs_src}): {ex}")
+
+    pending: List[Tuple[str, str]] = []
+    for root_d, dirnames, filenames in os.walk(src_dir):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        rel_root = os.path.relpath(root_d, src_dir)
+        dst_sub = dst_dir if rel_root == "." else os.path.join(dst_dir, rel_root)
+        for fn in sorted(filenames):
+            if fn.startswith(".") or fn.endswith((".tmp", ".part")):
+                continue
+            src_fp = os.path.join(root_d, fn)
+            if not os.path.isfile(src_fp):
+                continue
+            dst_fp = os.path.join(dst_sub, fn)
+            need_copy = not os.path.exists(dst_fp)
+            if not need_copy:
+                try:
+                    src_st = os.stat(src_fp)
+                    dst_st = os.stat(dst_fp)
+                    if src_st.st_mtime > (dst_st.st_mtime + 1.0):
+                        need_copy = True
+                except OSError:
+                    need_copy = False
+            if need_copy:
+                os.makedirs(dst_sub, exist_ok=True)
+                pending.append((src_fp, dst_fp))
+
+    if not pending:
+        return 0
+
+    def _copy_one(pair: Tuple[str, str]) -> int:
+        s_fp, d_fp = pair
+        tmp_fp = d_fp + ".tmp"
+        shutil.copy2(s_fp, tmp_fp)
+        os.replace(tmp_fp, d_fp)
+        return 1
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    copied = 0
+    workers = min(8, len(pending))
+    with ThreadPoolExecutor(max_workers=workers) as copy_pool:
+        for res in copy_pool.map(_copy_one, pending):
+            copied += res
+    return copied
+
+
+def _sync_simpai_user_comfyd_inputs(src_input_dir: str, users_dir: str) -> int:
+    """将参考输入图同步到默认 users/Local/comfyd_inputs 及所有已存在真实用户目录的 comfyd_inputs。"""
+    if not users_dir or not src_input_dir or not os.path.isdir(src_input_dir):
+        return 0
+    os.makedirs(os.path.join(users_dir, "Local", "comfyd_inputs"), exist_ok=True)
+    copied = 0
+    for did_dir in _iter_simpai_user_dirs(users_dir):
+        copied += _sync_dir_non_clobber(src_input_dir, os.path.join(did_dir, "comfyd_inputs"))
+    return copied
+
+
+def _simpai_shared_drive_config_paths(
+    models_root: str,
+    drive_parent: str,
+    fast_models_root: Optional[str] = None,
+) -> Dict[str, List[str]]:
+    """构造 SimpAI users/config.txt 的多路径模型配置：索引 [0] 指向 SimpleModels/<cat>（写入持久化），[1:] 优先挂载本地高速缓存（NVMe/SHM），随后附加只读共享盘路径。"""
+    qwen_m = os.path.join(drive_parent, "EasyColab_Qwen21", "models")
+    sdxl_m = os.path.join(drive_parent, "EasyColab_ComfyUI", "models")
+    h3_m = os.path.join(drive_parent, "EasyColab_H3", "models")
+
+    if fast_models_root is None:
+        resolve_fast_fn = globals().get("_resolve_comfy_fast_model_cache_root")
+        raw_fast = resolve_fast_fn() if callable(resolve_fast_fn) else ""
+    else:
+        raw_fast = str(fast_models_root or "").strip()
+    eff_fast = os.path.normpath(raw_fast) if raw_fast else ""
+
+    def _fast_list(*rel_subs: Tuple[str, ...]) -> List[str]:
+        if not eff_fast:
+            return []
+        return [os.path.join(eff_fast, *parts) for parts in rel_subs]
+
+    raw_map: Dict[str, List[str]] = {
+        "path_checkpoints": [
+            os.path.join(models_root, "checkpoints"),
+            *_fast_list(("checkpoints",)),
+            os.path.join(sdxl_m, "checkpoints"),
+        ],
+        "path_diffusion_models": [
+            os.path.join(models_root, "diffusion_models"),
+            *_fast_list(("diffusion_models",), ("diffusion_models", "Qwen")),
+            os.path.join(qwen_m, "diffusion_models"),
+            os.path.join(qwen_m, "diffusion_models", "Qwen"),
+            os.path.join(h3_m, "diffusion_models"),
+        ],
+        "path_unet": [
+            os.path.join(models_root, "unet"),
+            *_fast_list(("unet",), ("diffusion_models",), ("diffusion_models", "Qwen")),
+            os.path.join(qwen_m, "diffusion_models"),
+            os.path.join(qwen_m, "diffusion_models", "Qwen"),
+            os.path.join(h3_m, "diffusion_models"),
+        ],
+        "path_text_encoders": [
+            os.path.join(models_root, "text_encoders"),
+            *_fast_list(("text_encoders",)),
+            os.path.join(qwen_m, "text_encoders"),
+            os.path.join(h3_m, "text_encoders"),
+        ],
+        "path_clip": [
+            os.path.join(models_root, "clip"),
+            *_fast_list(("clip",), ("text_encoders",)),
+            os.path.join(qwen_m, "text_encoders"),
+            os.path.join(h3_m, "text_encoders"),
+        ],
+        "path_vae": [
+            os.path.join(models_root, "vae"),
+            *_fast_list(("vae",)),
+            os.path.join(qwen_m, "vae"),
+            os.path.join(sdxl_m, "vae"),
+            os.path.join(h3_m, "vae"),
+        ],
+        "path_loras": [
+            os.path.join(models_root, "loras"),
+            *_fast_list(("loras",)),
+            os.path.join(qwen_m, "loras"),
+            os.path.join(sdxl_m, "loras"),
+            os.path.join(h3_m, "loras"),
+        ],
+        "path_controlnet": [
+            os.path.join(models_root, "controlnet"),
+            *_fast_list(("controlnet",)),
+            os.path.join(sdxl_m, "controlnet"),
+        ],
+        "path_upscale_models": [
+            os.path.join(models_root, "upscale_models"),
+            *_fast_list(("upscale_models",)),
+            os.path.join(sdxl_m, "upscale_models"),
+        ],
+        "path_sams": [
+            os.path.join(models_root, "sams"),
+            os.path.join(sdxl_m, "sams"),
+        ],
+        "path_ultralytics": [
+            os.path.join(models_root, "ultralytics"),
+            os.path.join(sdxl_m, "ultralytics"),
+        ],
+        "path_bbox": [
+            os.path.join(models_root, "ultralytics", "bbox"),
+            os.path.join(sdxl_m, "ultralytics", "bbox"),
+        ],
+        "path_segm": [
+            os.path.join(models_root, "ultralytics", "segm"),
+            os.path.join(sdxl_m, "ultralytics", "segm"),
+        ],
+        "path_LLM": [
+            os.path.join(models_root, "LLM"),
+            *_fast_list(("LLM",)),
+            os.path.join(qwen_m, "LLM"),
+        ],
+        "path_wd14_tagger": [
+            os.path.join(models_root, "wd14_tagger"),
+            os.path.join(sdxl_m, "wd14_tagger"),
+        ],
+        "path_annotators": [
+            os.path.join(models_root, "annotators"),
+            os.path.join(sdxl_m, "annotators"),
+        ],
+    }
+
+    is_fuse = _is_rclone_fuse_mount()
+    sibling_exists = {
+        "EasyColab_Qwen21": os.path.isdir(qwen_m),
+        "EasyColab_ComfyUI": os.path.isdir(sdxl_m),
+        "EasyColab_H3": os.path.isdir(h3_m),
+    }
+
+    filtered: Dict[str, List[str]] = {}
+    for key, paths in raw_map.items():
+        deduped: List[str] = []
+        for idx, p in enumerate(paths):
+            norm_p = os.path.normpath(p)
+            if idx > 0 and is_fuse:
+                # 在真实 FUSE 挂载上仅保留已存在的共享父工作区路径，避免 config.py 自动 mkdir 空目录
+                matched_sib = next((sib for sib in sibling_exists if f"/{sib}/" in norm_p), None)
+                if matched_sib and not sibling_exists[matched_sib]:
+                    continue
+            if norm_p not in deduped:
+                deduped.append(norm_p)
+        filtered[key] = deduped
+    return filtered
+
+
+def _ensure_simpai_parent_users_symlink(
+    simpai_root: str,
+    users_dir: str,
+    *,
+    platform_name: Optional[str] = None,
+    symlink_fn: Optional[Any] = None,
+) -> bool:
+    """Colab 下 /content/SimpAI_Studio 的 ../../users 解析为 /users；仅在 Linux 下安全将其软链到 users_dir。"""
+    eff_platform = str(platform_name or sys.platform or "").lower()
+    if not eff_platform.startswith("linux"):
+        return False
+    parent2_users = os.path.abspath(os.path.join(simpai_root, "..", "..", "users"))
+    if parent2_users != "/users":
+        return False
+    (symlink_fn or _safe_symlink_dir)(users_dir, parent2_users)
+    return True
+
+
+def _apply_simpai_path_env(
+    env: Dict[str, str],
+    state_root: str,
+    models_root: str,
+    persist_root: Optional[str] = None,
+) -> Dict[str, str]:
+    """统一注入 SimpAI 与 Forge Neo 所需的 userhome / models_root / XDG 与输出白名单环境变量。"""
+    users_dir = os.path.join(state_root, "users")
+    env["XDG_DATA_HOME"] = os.path.join(state_root, "xdg_data")
+    env["GRADIO_TEMP_DIR"] = os.path.join(state_root, "gradio_tmp")
+    env["SIMPLEAI_USERHOME"] = users_dir
+    env["simpleai_userhome"] = users_dir
+    env["SIMPLEAI_MODELS_ROOT"] = models_root
+    env["simpleai_models_root"] = models_root
+    if persist_root:
+        outputs_real = os.path.realpath(os.path.join(persist_root, "outputs"))
+        existing = [p.strip() for p in str(env.get("EASYCOLAB_SIMPAI_ALLOWED_PATHS") or "").split(os.pathsep) if p.strip()]
+        if outputs_real not in existing:
+            existing.append(outputs_real)
+        env["EASYCOLAB_SIMPAI_ALLOWED_PATHS"] = os.pathsep.join(existing)
+    return env
+
+
+def _prepare_simpai_workspace(
+    simpai_root: Optional[str] = None,
+    persist_root: Optional[str] = None,
+    *,
+    state_root: Optional[str] = None,
+    models_root: Optional[str] = None,
+    allinone_persist_root: Optional[str] = None,
+    fast_models_root: Optional[str] = None,
+    venv_dir: Optional[str] = None,
+    venv_python: Optional[str] = None,
+) -> Dict[str, Any]:
+    """初始化 SimpAI NVMe 目录、SimpleModels 顶层分类软链、users/config.txt 多路径、89 套工作流、34 个输入图及 outputs 软链。"""
+    paths = _simpai_effective_paths(
+        comfy_root=simpai_root,
+        persist_root=persist_root,
+        state_root=state_root,
+        models_root=models_root,
+        venv_dir=venv_dir,
+    )
+    eff_simpai = paths["simpai_root"]
+    eff_persist = paths["persist_root"]
+    eff_state = paths["state_root"]
+    eff_models = paths["models_root"]
+    eff_venv = paths["venv_dir"]
+    drive_parent = paths["drive_parent"]
+
+    xdg_dir = os.path.join(eff_state, "xdg_data")
+    users_dir = os.path.join(eff_state, "users")
+    gradio_tmp_dir = os.path.join(eff_state, "gradio_tmp")
+    os.makedirs(xdg_dir, exist_ok=True)
+    os.makedirs(users_dir, exist_ok=True)
+    os.makedirs(gradio_tmp_dir, exist_ok=True)
+    os.makedirs(eff_models, exist_ok=True)
+    patch_fn = globals().get("_patch_simpai_launch_location_bug")
+    if callable(patch_fn):
+        patch_fn(eff_simpai)
+    patch_out_fn = globals().get("_patch_simpai_allowed_outputs_paths")
+    if callable(patch_out_fn):
+        patch_out_fn(eff_simpai)
+    patch_fast_fn = globals().get("_patch_simpai_fast_disk_detection")
+    if callable(patch_fast_fn):
+        patch_fast_fn(eff_simpai)
+    patch_promote_fn = globals().get("_patch_comfy_fast_disk_auto_promote")
+    if callable(patch_promote_fn):
+        patch_promote_fn(os.path.join(eff_simpai, "comfy"))
+    patch_input_symlink_fn = globals().get("_patch_comfy_trusted_input_symlinks")
+    if callable(patch_input_symlink_fn):
+        patch_input_symlink_fn(os.path.join(eff_simpai, "comfy"))
+    patch_pe_fn = globals().get("_patch_simpai_high_vram_pe_residency")
+    if callable(patch_pe_fn):
+        patch_pe_fn(eff_simpai)
+    patch_reuse_fn = globals().get("_patch_simpai_port_reuseaddr")
+    if callable(patch_reuse_fn):
+        patch_reuse_fn(eff_simpai)
+    patch_ui_fn = globals().get("_patch_simpai_ui_stability")
+    if callable(patch_ui_fn):
+        patch_ui_fn(eff_simpai)
+    patch_hb_fn = globals().get("_patch_simpai_progress_heartbeat")
+    if callable(patch_hb_fn):
+        patch_hb_fn(eff_simpai)
+    venv_py_fn = globals().get("_simpai_venv_python")
+    eff_venv_py = venv_python or (venv_py_fn(eff_venv) if callable(venv_py_fn) and eff_venv else "")
+    patch_modelinfo_fn = globals().get("_patch_simpai_modelinfo_perf")
+    if callable(patch_modelinfo_fn):
+        patch_modelinfo_fn(eff_simpai, venv_python=eff_venv_py, simpai_venv_dir=eff_venv)
+    patch_high_ram_fn = globals().get("_patch_simpai_comfyd_high_ram")
+    if callable(patch_high_ram_fn):
+        patch_high_ram_fn(venv_python=eff_venv_py, simpai_venv_dir=eff_venv)
+
+    persist_models = os.path.join(eff_persist, "models")
+    os.makedirs(persist_models, exist_ok=True)
+    categories = set(SIMPAI_MODEL_TOP_CATEGORIES)
+    try:
+        for existing_cat in os.listdir(persist_models):
+            if not existing_cat.startswith(".") and os.path.isdir(os.path.join(persist_models, existing_cat)):
+                categories.add(existing_cat)
+    except OSError:
+        pass
+    for cat in sorted(categories):
+        target_cat_dir = os.path.join(persist_models, cat)
+        os.makedirs(target_cat_dir, exist_ok=True)
+        _safe_symlink_dir(target_cat_dir, os.path.join(eff_models, cat))
+    os.makedirs(os.path.join(persist_models, "ultralytics", "bbox"), exist_ok=True)
+    os.makedirs(os.path.join(persist_models, "ultralytics", "segm"), exist_ok=True)
+
+    # 生成/合并 users/config.txt（保留已有键，确保 [0] 为 SimpleModels/<cat>，[1:] 优先本地高速缓存，随后附加只读共享 Drive 路径）
+    cfg_path = os.path.join(users_dir, "config.txt")
+    cfg_obj: Dict[str, Any] = {}
+    if os.path.isfile(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as rf:
+                loaded_cfg = json.load(rf)
+            if isinstance(loaded_cfg, dict):
+                cfg_obj = loaded_cfg
+        except Exception:
+            cfg_obj = {}
+
+    cfg_obj["path_models_root"] = os.path.normpath(eff_models)
+
+    ensure_fast_fn = globals().get("_ensure_comfy_fast_model_dirs")
+    resolve_fast_fn = globals().get("_resolve_comfy_fast_model_cache_root")
+    if fast_models_root is None:
+        eff_fast_models = (
+            ensure_fast_fn()
+            if callable(ensure_fast_fn)
+            else (resolve_fast_fn() if callable(resolve_fast_fn) else "")
+        )
+    else:
+        eff_fast_models = str(fast_models_root or "").strip()
+        if eff_fast_models and callable(ensure_fast_fn):
+            eff_fast_models = ensure_fast_fn(eff_fast_models)
+
+    desired_paths = _simpai_shared_drive_config_paths(
+        eff_models,
+        drive_parent,
+        fast_models_root=eff_fast_models,
+    )
+    fast_exact = os.path.normpath(eff_fast_models) if eff_fast_models else ""
+    fast_prefix = (fast_exact + os.sep) if fast_exact else ""
+
+    def _is_fast_entry(path_str: str) -> bool:
+        if not fast_exact:
+            return False
+        np = os.path.normpath(path_str)
+        return np == fast_exact or np.startswith(fast_prefix)
+
+    for key, target_list in desired_paths.items():
+        primary = target_list[0]
+        fast_entries = [p for p in target_list[1:] if _is_fast_entry(p)]
+        shared_tail = [p for p in target_list[1:] if not _is_fast_entry(p)]
+        existing_val = cfg_obj.get(key)
+        existing_list = (
+            [str(x).strip() for x in existing_val if isinstance(x, str) and x.strip()]
+            if isinstance(existing_val, list)
+            else ([str(existing_val).strip()] if isinstance(existing_val, str) and existing_val.strip() else [])
+        )
+        merged: List[str] = [primary]
+        for item in fast_entries + existing_list + shared_tail:
+            norm_item = os.path.normpath(item)
+            if norm_item not in merged:
+                merged.append(norm_item)
+        cfg_obj[key] = merged
+
+    tmp_cfg = cfg_path + ".tmp"
+    with open(tmp_cfg, "w", encoding="utf-8") as wf:
+        json.dump(cfg_obj, wf, ensure_ascii=False, indent=2)
+    os.replace(tmp_cfg, cfg_path)
+
+    # 内置 ComfyUI 模型辅助目录软链（wd14_tagger / annotators / sams / ultralytics）
+    comfy_dir = os.path.join(eff_simpai, "comfy")
+    if os.path.isdir(comfy_dir):
+        comfy_models_dir = os.path.join(comfy_dir, "models")
+        os.makedirs(comfy_models_dir, exist_ok=True)
+        sdxl_models_dir = os.path.join(drive_parent, "EasyColab_ComfyUI", "models")
+        for sub in ("wd14_tagger", "annotators", "sams", "ultralytics"):
+            sdxl_cand = os.path.join(sdxl_models_dir, sub)
+            target_sub = sdxl_cand if os.path.isdir(sdxl_cand) else os.path.join(persist_models, sub)
+            _safe_symlink_dir(target_sub, os.path.join(comfy_models_dir, sub))
+        prune_fn = globals().get("_prune_disabled_custom_nodes")
+        if callable(prune_fn):
+            prune_fn(comfy_dir, eff_persist)
+        _link_comfyui_custom_node_model_dirs(comfy_dir, eff_persist)
+        compat_fn = globals().get("_patch_comfyui_custom_nodes_runtime_compat")
+        if callable(compat_fn):
+            compat_fn(comfy_dir)
+
+    # 同步 EasyColab_AllInOne 的 89 套工作流与 34 个参考输入（优先压缩包防已删工作流复活，不覆盖更新的文件）
+    aio_root = os.path.abspath(allinone_persist_root or os.path.join(drive_parent, "EasyColab_AllInOne"))
+    dst_wf_dir = os.path.join(comfy_dir, "user", "default", "workflows")
+    src_wf_dir = os.path.join(aio_root, "user", "default", "workflows")
+    synced_wfs = 0
+    extracted_aio_wf = False
+    aio_cache_dir = os.path.join(aio_root, ".runtime_cache")
+    resolve_arc_fn = globals().get("_resolve_archive_path")
+    aio_wf_tar = (
+        resolve_arc_fn(aio_cache_dir, "workflows_bundle")
+        if callable(resolve_arc_fn)
+        else os.path.join(aio_cache_dir, "workflows_bundle.tar.gz")
+    )
+    if os.path.isfile(aio_wf_tar):
+        try:
+            with tempfile.TemporaryDirectory(prefix="simpai_aio_wf_") as wf_tmp:
+                _safe_extract_tar_to_dir(aio_wf_tar, wf_tmp)
+                synced_wfs = _sync_dir_non_clobber(wf_tmp, dst_wf_dir)
+            extracted_aio_wf = True
+        except Exception as ex:
+            print(f"[SimpAI] ⚠️ 解压 AllInOne {os.path.basename(aio_wf_tar)} 失败（回退逐文件同步）: {ex}")
+    if not extracted_aio_wf and os.path.isdir(src_wf_dir):
+        synced_wfs = _sync_dir_non_clobber(src_wf_dir, dst_wf_dir)
+
+    if os.path.isdir(dst_wf_dir):
+        _sync_qwen21_gpu_tier_default_workflow(comfy_dir, eff_persist)
+
+    src_input_dir = os.path.join(aio_root, "input")
+    dst_input_dir = os.path.join(comfy_dir, "input")
+    os.makedirs(os.path.join(users_dir, "Local"), exist_ok=True)
+    synced_inputs = _sync_dir_non_clobber(src_input_dir, dst_input_dir) if os.path.isdir(src_input_dir) else 0
+    local_input_src = dst_input_dir if os.path.isdir(dst_input_dir) else src_input_dir
+    synced_comfyd_inputs = _sync_simpai_user_comfyd_inputs(local_input_src, users_dir) if os.path.isdir(local_input_src) else 0
+
+    linked_root_users = _ensure_simpai_parent_users_symlink(eff_simpai, users_dir)
+    wired_outputs = _wire_simpai_outputs_symlinks(users_dir, eff_persist)
+    return {
+        "simpai_root": eff_simpai,
+        "persist_root": eff_persist,
+        "state_root": eff_state,
+        "models_root": eff_models,
+        "config_path": cfg_path,
+        "synced_workflows": synced_wfs,
+        "synced_inputs": synced_inputs,
+        "synced_comfyd_inputs": synced_comfyd_inputs,
+        "linked_root_users": linked_root_users,
+        "wired_outputs": wired_outputs,
+    }
+
+
+def _checkpoint_sqlite_file(src_db: str, copy_to: Optional[str] = None) -> bool:
+    """安全执行 SQLite WAL 截断检查点；若提供 copy_to 则通过 sqlite3.backup 生成一致快照。"""
+    import sqlite3
+    if not src_db or not os.path.isfile(src_db):
+        return False
+    src_conn = None
+    dst_conn = None
+    try:
+        src_conn = sqlite3.connect(src_db, timeout=5.0)
+        try:
+            src_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.DatabaseError:
+            pass
+        if copy_to:
+            os.makedirs(os.path.dirname(copy_to), exist_ok=True)
+            dst_conn = sqlite3.connect(copy_to)
+            src_conn.backup(dst_conn)
+        return True
+    except Exception:
+        if copy_to and os.path.isfile(src_db):
+            try:
+                os.makedirs(os.path.dirname(copy_to), exist_ok=True)
+                shutil.copy2(src_db, copy_to)
+                return True
+            except Exception:
+                return False
+        return False
+    finally:
+        for conn in (dst_conn, src_conn):
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+
+def _compute_simpai_state_sig(paths: Dict[str, str]) -> str:
+    """计算 SimpAI 需持久化状态文件的轻量指纹，用于静默定期同步跳重。"""
+    records: List[str] = []
+    scan_targets = [
+        ("vip", paths.get("simpleai_vip_dir", "")),
+        ("xdg", os.path.join(paths["state_root"], "xdg_data", "SimpleAI")),
+        ("users", os.path.join(paths["state_root"], "users")),
+        ("wfs", os.path.join(paths["simpai_root"], "comfy", "user", "default", "workflows")),
+        ("mb", os.path.join(paths["models_root"], ".model_browser")),
+    ]
+    for tag, root_d in scan_targets:
+        if not root_d or not os.path.isdir(root_d):
+            continue
+        for walk_d, dirnames, filenames in os.walk(root_d):
+            if tag == "vip":
+                dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
+            else:
+                dirnames[:] = sorted(
+                    d for d in dirnames
+                    if d not in ("outputs", "comfyd_inputs", "__pycache__") and (not d.startswith(".") or d == ".agent_authorizations")
+                )
+            rel_d = os.path.relpath(walk_d, root_d)
+            for fn in sorted(filenames):
+                if fn.endswith((".tmp", ".part")):
+                    continue
+                fp = os.path.join(walk_d, fn)
+                try:
+                    st = os.stat(fp)
+                    records.append(f"{tag}/{rel_d}/{fn}:{st.st_size}:{st.st_mtime_ns}")
+                except OSError:
+                    continue
+    for tag, single_fp in (
+        ("comfyd_db", os.path.join(paths["simpai_root"], "comfy", "user", "comfyd.db")),
+        ("models_info", os.path.join(paths["models_root"], "models_info.json")),
+        ("hash_cache", os.path.join(paths["simpai_root"], "hash_cache.txt")),
+    ):
+        if os.path.isfile(single_fp):
+            try:
+                st = os.stat(single_fp)
+                records.append(f"{tag}:{st.st_size}:{st.st_mtime_ns}")
+            except OSError:
+                pass
+    import hashlib
+    return hashlib.sha256("\n".join(records).encode("utf-8")).hexdigest()
+
+
+def _sync_simpai_state_to_drive(
+    stop_first: bool = False,
+    quiet: bool = False,
+    flush_wait_s: Optional[float] = None,
+    simpai_root: Optional[str] = None,
+    persist_root: Optional[str] = None,
+    state_root: Optional[str] = None,
+    models_root: Optional[str] = None,
+    simpleai_vip_dir: Optional[str] = None,
+    wait_if_busy_s: float = 0.0,
+    timeout_s: Optional[float] = None,
+) -> Tuple[bool, str]:
+    """安全检查点 SQLite WAL 并原子打包上传 SimpAI 状态快照 (simpai_state_v1) 至 Drive。"""
+    import gzip
+    import tarfile
+    import uuid
+
+    sync_lock = globals().get("_DRIVE_SYNC_LOCK")
+    done_ev = globals().get("_DRIVE_SYNC_DONE_EVENT")
+    acquired = False
+    wait_deadline = time.time() + max(0.0, float(wait_if_busy_s or 0.0))
+    while True:
+        if sync_lock is not None:
+            with sync_lock:
+                if not COMFYUI_STATE.get("is_syncing_drive"):
+                    COMFYUI_STATE["is_syncing_drive"] = True
+                    if done_ev is not None:
+                        done_ev.clear()
+                    acquired = True
+                    break
+        else:
+            if not COMFYUI_STATE.get("is_syncing_drive"):
+                COMFYUI_STATE["is_syncing_drive"] = True
+                acquired = True
+                break
+        if wait_if_busy_s <= 0 or time.time() >= wait_deadline:
+            return True, "正在后台同步 SimpAI 状态到 Google Drive..."
+        if done_ev is not None:
+            done_ev.wait(timeout=max(0.05, min(0.5, wait_deadline - time.time())))
+        else:
+            time.sleep(0.1)
+
+    try:
+        paths = _simpai_effective_paths(
+            comfy_root=simpai_root,
+            persist_root=persist_root,
+            state_root=state_root,
+            models_root=models_root,
+            simpleai_vip_dir=simpleai_vip_dir,
+        )
+        eff_simpai = paths["simpai_root"]
+        eff_persist = paths["persist_root"]
+        eff_state = paths["state_root"]
+        eff_models = paths["models_root"]
+        eff_vip = paths["simpleai_vip_dir"]
+
+        if not os.path.isdir(eff_simpai) and not os.path.isdir(eff_state) and not os.path.isdir(eff_vip):
+            return False, "SimpAI 工作台尚未初始化"
+
+        if stop_first:
+            stop_forge_neo_core()
+            _stop_simpai_processes_and_ports()
+
+        deadline_ts = (time.time() + max(1.0, float(timeout_s))) if timeout_s is not None else None
+        users_dir = os.path.join(eff_state, "users")
+        _wire_simpai_outputs_symlinks(users_dir, eff_persist)
+
+        state_dir = os.path.join(eff_persist, "state")
+        pref_fn = globals().get("_preferred_archive_ext")
+        ext = pref_fn() if callable(pref_fn) else ".tar.gz"
+        state_name = f"simpai_state_v1{ext}"
+        target_tar = os.path.join(state_dir, state_name)
+        if quiet and flush_wait_s is None and not stop_first and os.path.isfile(target_tar):
+            sig = _compute_simpai_state_sig(paths)
+            if sig == SIMPAI_STATE.get("last_state_sig"):
+                return True, "SimpAI 状态无变化，跳过本次上传"
+
+        os.makedirs(state_dir, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="simpai_state_stage_") as stage_dir:
+            # 0) ~/.simpleai.vip/ (.token/token.db, .did, .token, .pem 等 simpleai_base 身份密钥)
+            if os.path.isdir(eff_vip):
+                vip_dst_root = os.path.join(stage_dir, "home_simpleai_vip")
+                vip_sqlite_rels: set = set()
+                for root_d, dirnames, filenames in os.walk(eff_vip):
+                    dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
+                    rel_root = os.path.relpath(root_d, eff_vip)
+                    for fn in sorted(filenames):
+                        if fn.endswith((".tmp", ".part")):
+                            continue
+                        src_fp = os.path.join(root_d, fn)
+                        if os.path.islink(src_fp) or not os.path.isfile(src_fp):
+                            continue
+                        rel_p = fn if rel_root == "." else os.path.join(rel_root, fn)
+                        dst_fp = os.path.join(vip_dst_root, rel_p)
+                        if fn.endswith((".sqlite3", ".db")):
+                            vip_sqlite_rels.add(rel_p)
+                            _checkpoint_sqlite_file(src_fp, copy_to=dst_fp)
+                        elif fn.endswith(("-wal", "-shm")):
+                            base_rel = rel_p[:-4]
+                            if base_rel in vip_sqlite_rels or os.path.isfile(os.path.join(eff_vip, base_rel)):
+                                continue
+                            os.makedirs(os.path.dirname(dst_fp), exist_ok=True)
+                            shutil.copy2(src_fp, dst_fp)
+                        else:
+                            os.makedirs(os.path.dirname(dst_fp), exist_ok=True)
+                            shutil.copy2(src_fp, dst_fp)
+
+            # 1) xdg_data/SimpleAI/ (Rust sled token.db 等)
+            xdg_src = os.path.join(eff_state, "xdg_data", "SimpleAI")
+            if os.path.isdir(xdg_src):
+                shutil.copytree(xdg_src, os.path.join(stage_dir, "state", "xdg_data", "SimpleAI"), dirs_exist_ok=True)
+
+            # 2) users/ (排除 outputs/ 与 comfyd_inputs/，对 SQLite 执行 WAL 检查点与一致性备份)
+            sqlite_rels: set = set()
+            if os.path.isdir(users_dir):
+                for root_d, dirnames, filenames in os.walk(users_dir):
+                    dirnames[:] = sorted(
+                        d for d in dirnames
+                        if d not in ("outputs", "comfyd_inputs", "__pycache__")
+                    )
+                    rel_root = os.path.relpath(root_d, users_dir)
+                    for fn in sorted(filenames):
+                        if fn.endswith((".tmp", ".part")):
+                            continue
+                        src_fp = os.path.join(root_d, fn)
+                        if os.path.islink(src_fp) or not os.path.isfile(src_fp):
+                            continue
+                        rel_p = fn if rel_root == "." else os.path.join(rel_root, fn)
+                        dst_fp = os.path.join(stage_dir, "state", "users", rel_p)
+                        if fn.endswith((".sqlite3", ".db")):
+                            sqlite_rels.add(rel_p)
+                            _checkpoint_sqlite_file(src_fp, copy_to=dst_fp)
+                        elif fn.endswith(("-wal", "-shm")):
+                            base_rel = rel_p[:-4]
+                            if base_rel in sqlite_rels or os.path.isfile(os.path.join(users_dir, base_rel)):
+                                continue
+                            os.makedirs(os.path.dirname(dst_fp), exist_ok=True)
+                            shutil.copy2(src_fp, dst_fp)
+                        else:
+                            os.makedirs(os.path.dirname(dst_fp), exist_ok=True)
+                            shutil.copy2(src_fp, dst_fp)
+
+            # 3) comfy/user/comfyd.db, comfy/user/default/workflows/, hash_cache.txt
+            comfyd_db = os.path.join(eff_simpai, "comfy", "user", "comfyd.db")
+            if os.path.isfile(comfyd_db):
+                _checkpoint_sqlite_file(
+                    comfyd_db,
+                    copy_to=os.path.join(stage_dir, "repo", "comfy", "user", "comfyd.db"),
+                )
+            comfy_wfs = os.path.join(eff_simpai, "comfy", "user", "default", "workflows")
+            if os.path.isdir(comfy_wfs):
+                shutil.copytree(
+                    comfy_wfs,
+                    os.path.join(stage_dir, "repo", "comfy", "user", "default", "workflows"),
+                    dirs_exist_ok=True,
+                )
+            hash_cache = os.path.join(eff_simpai, "hash_cache.txt")
+            if os.path.isfile(hash_cache):
+                dst_hc = os.path.join(stage_dir, "repo", "hash_cache.txt")
+                os.makedirs(os.path.dirname(dst_hc), exist_ok=True)
+                shutil.copy2(hash_cache, dst_hc)
+
+            # 4) SimpleModels/models_info.json 与 SimpleModels/.model_browser/
+            models_info_p = os.path.join(eff_models, "models_info.json")
+            if os.path.isfile(models_info_p):
+                dst_mi = os.path.join(stage_dir, "models_meta", "models_info.json")
+                os.makedirs(os.path.dirname(dst_mi), exist_ok=True)
+                shutil.copy2(models_info_p, dst_mi)
+            mb_dir = os.path.join(eff_models, ".model_browser")
+            if os.path.isdir(mb_dir):
+                shutil.copytree(
+                    mb_dir,
+                    os.path.join(stage_dir, "models_meta", ".model_browser"),
+                    dirs_exist_ok=True,
+                )
+
+            entries: List[Tuple[str, str]] = []
+            for root_d, dirnames, filenames in os.walk(stage_dir):
+                dirnames[:] = sorted(dirnames)
+                for fn in sorted(filenames):
+                    fp = os.path.join(root_d, fn)
+                    arc = os.path.relpath(fp, stage_dir)
+                    entries.append((fp, arc))
+
+            tmp_tar = f"/tmp/easycolab_simpai_state_v1_{os.getpid()}_{uuid.uuid4().hex[:6]}{ext}"
+            if os.path.exists(tmp_tar):
+                os.remove(tmp_tar)
+            try:
+                pack_fn = globals().get("_pack_tar_entries")
+                if callable(pack_fn):
+                    pack_fn(entries, tmp_tar, zstd_level=3)
+                else:
+                    with open(tmp_tar, "wb") as raw_f:
+                        with gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, mtime=0) as gz_f:
+                            with tarfile.open(fileobj=gz_f, mode="w") as tf:
+                                for fp, arc in entries:
+                                    tf.add(fp, arcname=arc, recursive=False)
+                        raw_f.flush()
+                        os.fsync(raw_f.fileno())
+                if deadline_ts is not None:
+                    pub_rem = max(2.0, deadline_ts - time.time())
+                    try:
+                        _publish_runtime_cache_artifact(tmp_tar, state_dir, state_name, timeout_s=pub_rem)
+                    except TypeError:
+                        _publish_runtime_cache_artifact(tmp_tar, state_dir, state_name)
+                else:
+                    _publish_runtime_cache_artifact(tmp_tar, state_dir, state_name)
+                if ext == ".tar.zst":
+                    stale_gz = os.path.join(state_dir, "simpai_state_v1.tar.gz")
+                    if os.path.isfile(stale_gz):
+                        try:
+                            os.remove(stale_gz)
+                        except OSError:
+                            pass
+            finally:
+                if os.path.exists(tmp_tar):
+                    try:
+                        os.remove(tmp_tar)
+                    except OSError:
+                        pass
+
+        if _is_rclone_fuse_mount():
+            effective_wait = (0.0 if quiet else 15.0) if flush_wait_s is None else max(0.0, float(flush_wait_s))
+            if deadline_ts is not None:
+                effective_wait = min(effective_wait, max(0.0, deadline_ts - time.time()))
+            _flush_rclone_vfs_writeback(wait_s=effective_wait)
+            try:
+                _refresh_rclone_vfs_cache(dirs=("EasyColab_SimpAI",), timeout_s=4.0)
+            except TypeError:
+                _refresh_rclone_vfs_cache()
+
+        now_ts = time.time()
+        SIMPAI_STATE["last_sync_ts"] = now_ts
+        SIMPAI_STATE["last_state_sig"] = _compute_simpai_state_sig(paths)
+        COMFYUI_STATE["last_sync_ts"] = now_ts
+        msg = "已同步 SimpAI 状态快照（身份凭证 / 图库画布数据库 / 工作流 / 模型索引）至 Google Drive"
+        if not quiet:
+            COMFYUI_STATE["status_message"] = msg
+            print(f"[SimpAI] {msg}")
+        return True, msg
+    except Exception as ex:
+        err = f"SimpAI 状态同步异常: {ex}"
+        if not quiet:
+            print(f"[SimpAI] {err}")
+        return False, err
+    finally:
+        if acquired:
+            if sync_lock is not None:
+                with sync_lock:
+                    COMFYUI_STATE["is_syncing_drive"] = False
+                    if done_ev is not None:
+                        done_ev.set()
+            else:
+                COMFYUI_STATE["is_syncing_drive"] = False
+                if done_ev is not None:
+                    done_ev.set()
+
+
+def _restore_simpai_state_from_drive(
+    simpai_root: Optional[str] = None,
+    persist_root: Optional[str] = None,
+    state_root: Optional[str] = None,
+    models_root: Optional[str] = None,
+    simpleai_vip_dir: Optional[str] = None,
+    *,
+    prepulled_state_tar: str = "",
+) -> bool:
+    """从 Drive state/simpai_state_v1.tar.gz 恢复 SimpAI 用户状态、SQLite 库与模型索引。"""
+    paths = _simpai_effective_paths(
+        comfy_root=simpai_root,
+        persist_root=persist_root,
+        state_root=state_root,
+        models_root=models_root,
+        simpleai_vip_dir=simpleai_vip_dir,
+    )
+    eff_simpai = paths["simpai_root"]
+    eff_persist = paths["persist_root"]
+    eff_state = paths["state_root"]
+    eff_models = paths["models_root"]
+    eff_vip = paths["simpleai_vip_dir"]
+
+    state_dir = os.path.join(eff_persist, "state")
+    resolve_arc_fn = globals().get("_resolve_archive_path")
+    state_tar = (
+        resolve_arc_fn(state_dir, "simpai_state_v1")
+        if callable(resolve_arc_fn)
+        else os.path.join(state_dir, "simpai_state_v1.tar.gz")
+    )
+    if not (prepulled_state_tar and os.path.isfile(prepulled_state_tar)) and not os.path.isfile(state_tar):
+        return False
+
+    import uuid
+    tmp_pull = f"/tmp/easycolab_pull_simpai_state_{os.getpid()}_{uuid.uuid4().hex[:6]}_{os.path.basename(state_tar)}"
+    src_tar = prepulled_state_tar if (prepulled_state_tar and os.path.isfile(prepulled_state_tar)) else _pull_runtime_cache_tar_to_tmp(state_tar, tmp_pull)
+    in_prog_marker = os.path.join(eff_state, ".easycolab_state_restoring")
+    done_marker = os.path.join(eff_state, ".easycolab_state_restored")
+    try:
+        os.makedirs(eff_state, exist_ok=True)
+        try:
+            with open(in_prog_marker, "w", encoding="utf-8") as mf:
+                mf.write("1")
+        except OSError:
+            pass
+        with tempfile.TemporaryDirectory(prefix="simpai_state_restore_") as unpack_dir:
+            _safe_extract_tar_to_dir(src_tar, unpack_dir)
+            st_vip = os.path.join(unpack_dir, "home_simpleai_vip")
+            if os.path.isdir(st_vip):
+                os.makedirs(eff_vip, exist_ok=True)
+                shutil.copytree(
+                    st_vip,
+                    eff_vip,
+                    dirs_exist_ok=True,
+                    ignore=lambda _d, names: [
+                        n for n in names
+                        if n.startswith((".token_system_", ".token_device_")) and n.endswith(".pem")
+                    ],
+                )
+            st_xdg = os.path.join(unpack_dir, "state", "xdg_data")
+            if os.path.isdir(st_xdg):
+                shutil.copytree(st_xdg, os.path.join(eff_state, "xdg_data"), dirs_exist_ok=True)
+            st_users = os.path.join(unpack_dir, "state", "users")
+            if os.path.isdir(st_users):
+                shutil.copytree(st_users, os.path.join(eff_state, "users"), dirs_exist_ok=True)
+            rp_comfy_user = os.path.join(unpack_dir, "repo", "comfy", "user")
+            if os.path.isdir(rp_comfy_user):
+                shutil.copytree(rp_comfy_user, os.path.join(eff_simpai, "comfy", "user"), dirs_exist_ok=True)
+            rp_hc = os.path.join(unpack_dir, "repo", "hash_cache.txt")
+            if os.path.isfile(rp_hc):
+                os.makedirs(eff_simpai, exist_ok=True)
+                shutil.copy2(rp_hc, os.path.join(eff_simpai, "hash_cache.txt"))
+            mm_dir = os.path.join(unpack_dir, "models_meta")
+            if os.path.isdir(mm_dir):
+                os.makedirs(eff_models, exist_ok=True)
+                shutil.copytree(mm_dir, eff_models, dirs_exist_ok=True)
+        try:
+            with open(done_marker, "w", encoding="utf-8") as df:
+                df.write(str(int(time.time())))
+            if os.path.exists(in_prog_marker):
+                os.remove(in_prog_marker)
+        except OSError:
+            pass
+        return True
+    except Exception as ex:
+        print(f"[SimpAI] ⚠️ 恢复 simpai_state_v1.tar.gz 失败: {ex}")
+        return False
+    finally:
+        if src_tar != state_tar and os.path.exists(src_tar):
+            try:
+                os.remove(src_tar)
+            except OSError:
+                pass
+
+
+def _ensure_simpai_apt_deps():
+    """在 Linux Colab 环境按需安装 SimpAI 所需的系统库 (libzbar0 / libportaudio2 / libegl1 / libgl1)，已存在对应动态库或 t64 变体时跳过。"""
+    if not sys.platform.startswith("linux") or not shutil.which("apt-get"):
+        return
+    import ctypes.util
+
+    # (apt_pkg, alt_dpkg_pkgs, ctypes_lib_name, so_filenames)
+    dep_specs = (
+        ("libzbar0", ("libzbar0", "libzbar0t64"), "zbar", ("libzbar.so.0", "libzbar.so")),
+        ("libportaudio2", ("libportaudio2", "libportaudio2t64"), "portaudio", ("libportaudio.so.2", "libportaudio.so")),
+        ("libegl1", ("libegl1", "libegl1-mesa"), "EGL", ("libEGL.so.1",)),
+        ("libgl1", ("libgl1", "libgl1-mesa-glx"), "GL", ("libGL.so.1",)),
+    )
+    so_search_dirs = (
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+        "/usr/lib",
+        "/lib/x86_64-linux-gnu",
+        "/lib",
+    )
+
+    def _has_shared_lib(ctypes_name: str, so_names: Tuple[str, ...]) -> bool:
+        try:
+            if ctypes_name and ctypes.util.find_library(ctypes_name):
+                return True
+        except Exception:
+            pass
+        for sd in so_search_dirs:
+            for so_fn in so_names:
+                if os.path.exists(os.path.join(sd, so_fn)):
+                    return True
+        return False
+
+    unresolved = []
+    for apt_pkg, alt_pkgs, c_name, so_names in dep_specs:
+        if _has_shared_lib(c_name, so_names):
+            continue
+        unresolved.append((apt_pkg, alt_pkgs))
+    if not unresolved:
+        return
+
+    all_query_pkgs = []
+    for _, alt_pkgs in unresolved:
+        for p in alt_pkgs:
+            if p not in all_query_pkgs:
+                all_query_pkgs.append(p)
+
+    missing: List[str] = []
+    used_batch = False
+    if shutil.which("dpkg-query"):
+        try:
+            q_res = subprocess.run(
+                ["dpkg-query", "-W", "-f=${Package}\t${Status}\n", *all_query_pkgs],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if q_res.stdout is not None and (q_res.returncode == 0 or q_res.stdout.strip()):
+                installed = set()
+                for ln in q_res.stdout.splitlines():
+                    parts = ln.split("\t", 1)
+                    if len(parts) == 2 and "install ok installed" in parts[1]:
+                        installed.add(parts[0].strip())
+                missing = [apt_pkg for apt_pkg, alt_pkgs in unresolved if not any(p in installed for p in alt_pkgs)]
+                used_batch = True
+        except Exception:
+            used_batch = False
+    if not used_batch:
+        for apt_pkg, alt_pkgs in unresolved:
+            if not any(
+                subprocess.run(["dpkg", "-s", p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode == 0
+                for p in alt_pkgs
+            ):
+                missing.append(apt_pkg)
+    if not missing:
+        return
+    print(f"[SimpAI] 正在安装系统动态库依赖: {', '.join(missing)}...")
+    subprocess.run(["apt-get", "update", "-qq"], check=False, timeout=120)
+    subprocess.run(["apt-get", "install", "-y", "--no-install-recommends", "-qq", *missing], check=False, timeout=180)
+
+
+def _merge_allinone_unique_nodes_into_simpai(simpai_root: str, drive_parent: str) -> int:
+    """若当前 SimpAI 尚未合并 AllInOne 独有的 15 个插件，从 EasyColab_AllInOne 快照安全补齐（不覆盖已有目录）。"""
+    import tarfile
+    import uuid
+    cn_dst = os.path.join(simpai_root, "comfy", "custom_nodes")
+    os.makedirs(cn_dst, exist_ok=True)
+    missing_nodes = {n for n in SIMPAI_ALLINONE_EXTRA_NODES if not os.path.isdir(os.path.join(cn_dst, n))}
+    if not missing_nodes:
+        return 0
+    aio_cache_dir = os.path.join(drive_parent, "EasyColab_AllInOne", ".runtime_cache")
+    resolve_arc_fn = globals().get("_resolve_archive_path")
+    aio_bundle = (
+        resolve_arc_fn(aio_cache_dir, "comfy_bundle_v1")
+        if callable(resolve_arc_fn)
+        else os.path.join(aio_cache_dir, "comfy_bundle_v1.tar.gz")
+    )
+    if not os.path.isfile(aio_bundle):
+        return 0
+    tmp_pull = f"/tmp/easycolab_pull_aio_nodes_{os.getpid()}_{uuid.uuid4().hex[:6]}_{os.path.basename(aio_bundle)}"
+    src_bundle = _pull_runtime_cache_tar_to_tmp(aio_bundle, tmp_pull)
+    extracted_nodes: set = set()
+    try:
+        open_fn = globals().get("_open_tar_for_read")
+        ctx = open_fn(src_bundle) if callable(open_fn) else tarfile.open(src_bundle, "r:gz")
+        with ctx as tf:
+            for m in tf.getmembers():
+                raw = m.name.lstrip("./")
+                if not raw.startswith("ComfyUI_allinone/custom_nodes/"):
+                    continue
+                sub_rel = raw[len("ComfyUI_allinone/custom_nodes/"):]
+                node_name = sub_rel.split("/", 1)[0]
+                if node_name not in missing_nodes:
+                    continue
+                clean = os.path.normpath(sub_rel)
+                if clean == ".." or clean.startswith("../") or "/../" in clean or m.issym() or m.islnk() or os.path.isabs(clean):
+                    continue
+                target_fp = os.path.join(cn_dst, clean)
+                if m.isdir():
+                    os.makedirs(target_fp, exist_ok=True)
+                elif m.isfile():
+                    os.makedirs(os.path.dirname(target_fp), exist_ok=True)
+                    src_f = tf.extractfile(m)
+                    if src_f is not None:
+                        with src_f, open(target_fp, "wb") as wf:
+                            shutil.copyfileobj(src_f, wf)
+                extracted_nodes.add(node_name)
+    except Exception as ex:
+        print(f"[SimpAI] ⚠️ 从 AllInOne 快照合并插件失败: {ex}")
+    finally:
+        if src_bundle != aio_bundle and os.path.exists(src_bundle):
+            try:
+                os.remove(src_bundle)
+            except OSError:
+                pass
+    return len(extracted_nodes)
+
+
+def _simpai_venv_python(venv_dir: str) -> str:
+    cand = os.path.join(venv_dir, "bin", "python")
+    if os.path.exists(cand):
+        return cand
+    return os.path.join(venv_dir, "Scripts", "python.exe")
+
+
+def _find_cached_qwen21_llama_cpp_wheel(drive_parent: str) -> str:
+    """优先查找网盘 EasyColab_Qwen21/.runtime_cache/extra_wheels 或 /tmp 缓存的 CUDA 13 llama-cpp-python wheel。"""
+    py_tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
+    candidates = [
+        os.path.join(drive_parent, "EasyColab_Qwen21", ".runtime_cache", "extra_wheels"),
+        "/tmp/simpai_bundles",
+    ]
+    for d in candidates:
+        if not d or not os.path.isdir(d):
+            continue
+        try:
+            for fn in sorted(os.listdir(d)):
+                if fn.startswith("llama_cpp_python-") and fn.endswith(".whl") and py_tag in fn:
+                    fp = os.path.join(d, fn)
+                    if os.path.isfile(fp) and os.path.getsize(fp) > 1_000_000:
+                        return fp
+        except OSError:
+            pass
+    return ""
+
+
+def _install_simpai_fallback_requirements(simpai_root: str, venv_python: str, persist_root: str = ""):
+    """无离线 wheel 缓存时，按 Linux/Colab 兼容配方安装 SimpAI + ComfyD + 节点依赖并严格隔离 torch/protobuf。"""
+    _patch_simpai_launch_location_bug(simpai_root)
+    drive_parent = os.path.dirname(os.path.abspath(persist_root)) if persist_root else "/content/drive/MyDrive/EasyColab_Drive"
+
+    pip_env = dict(os.environ)
+    pip_env["INDEX_URL"] = "https://pypi.org/simple"
+    pip_env["EXTRA_INDEX_URL"] = ""
+    pip_env["SAM2_BUILD_CUDA"] = "0"
+    pip_env.pop("PIP_REQUIRE_VIRTUALENV", None)
+    pip_env.pop("PIP_CONSTRAINT", None)
+    uv_bin = shutil.which("uv")
+
+    def _uv_or_pip_install(args: List[str], timeout_s: int = 300):
+        if uv_bin:
+            cmd = [uv_bin, "pip", "install", "--python", venv_python, *args]
+        else:
+            cmd = [venv_python, "-m", "pip", "install", "--no-input", *args]
+        return subprocess.run(cmd, env=pip_env, timeout=timeout_s, check=False)
+
+    def _pip_only_install(args: List[str], timeout_s: int = 600):
+        cmd = [venv_python, "-m", "pip", "install", "--no-input", *args]
+        return subprocess.run(cmd, env=pip_env, timeout=timeout_s, check=False)
+
+    # 1) simpleai_base 闭源内核 + enhanced/libs/*.whl (groundingdino_py 等) + simpleai_base 依赖 (cbor2) + supervision
+    py_tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
+    base_whl = f"simpleai_base-{SIMPAI_BASE_PKG_VERSION}-{py_tag}-{py_tag}-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
+    libs_dir = os.path.join(simpai_root, "enhanced", "libs")
+    local_base_whl = os.path.join(libs_dir, base_whl)
+    if os.path.isfile(local_base_whl):
+        _uv_or_pip_install(["--no-deps", local_base_whl], timeout_s=120)
+    else:
+        base_url = f"https://www.modelscope.cn/models/windecay/SimpAI_dev/resolve/master/libs/studio/{base_whl}"
+        _uv_or_pip_install(["--no-deps", base_url], timeout_s=180)
+    if os.path.isdir(libs_dir):
+        for fn in sorted(os.listdir(libs_dir)):
+            fp = os.path.join(libs_dir, fn)
+            if fn.endswith(".whl") and os.path.isfile(fp) and not fn.startswith("simpleai_base-"):
+                _uv_or_pip_install(["--no-deps", fp], timeout_s=120)
+    _uv_or_pip_install(["--index-url", "https://pypi.org/simple", "--no-deps", "cbor2", "supervision==0.6.0"], timeout_s=120)
+
+    # 2) CUDA 13 ONNX Runtime GPU + JamePeng CUDA 13 llama-cpp-python (优先复用 Drive 缓存)
+    _uv_or_pip_install(["--no-deps", "--pre", "--reinstall", "--index-url", SIMPAI_ORT_CUDA13_INDEX, SIMPAI_ORT_CUDA13_SPEC], timeout_s=240)
+    cached_llama = _find_cached_qwen21_llama_cpp_wheel(drive_parent)
+    if cached_llama:
+        _uv_or_pip_install(["--no-deps", cached_llama], timeout_s=180)
+    else:
+        jp_fn = globals().get("_jamepeng_llama_cpp_wheel_url")
+        jp_url = jp_fn() if callable(jp_fn) else ""
+        if jp_url:
+            _uv_or_pip_install(["--no-deps", jp_url], timeout_s=240)
+
+    # 3) 探测 Colab 系统 PyTorch / Triton / Protobuf 版本，防止重复下载 3.5 GB PyPI torch 或降级 protobuf 破坏 TF/ydf
+    sys_pins: Dict[str, str] = {}
+    try:
+        probe = subprocess.run(
+            [
+                sys.executable, "-s", "-c",
+                "import importlib.metadata as im, json; "
+                "want = {'torch','torchvision','torchaudio','triton','protobuf'}; "
+                "out = {}; "
+                "[out.setdefault((d.metadata.get('Name') or '').strip().lower(), d.version) "
+                "for d in im.distributions() if (d.metadata.get('Name') or '').strip().lower() in want]; "
+                "print(json.dumps(out))",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if probe.returncode == 0 and probe.stdout.strip():
+            sys_pins = json.loads(probe.stdout.strip().splitlines()[-1])
+    except Exception:
+        sys_pins = {}
+
+    import uuid
+    run_uid = uuid.uuid4().hex[:8]
+    sys_constraints_file = f"/tmp/easycolab_simpai_sys_constraints_{os.getpid()}_{run_uid}.txt"
+    with open(sys_constraints_file, "w", encoding="utf-8") as scf:
+        for pk, pv in sorted(sys_pins.items()):
+            scf.write(f"{pk}=={pv}\n")
+
+    # 4) 合并解析 SimpAI requirements.txt + comfy/requirements.txt 并隔离冲突项
+    skip_re = re.compile(
+        r"^\s*(facenet[-_]pytorch|insightface|groundingdino[-_]py|opencv[-_]python(?:[-_]headless)?|"
+        r"opencv[-_]contrib[-_]python[-_]headless|torch|torchvision|torchaudio|triton|xformers|"
+        r"onnxruntime(?:[-_]gpu)?|llama[-_.]cpp[-_.]python|protobuf|kornia|nvidia-vfx)($|[<>=!~;\s\[@])",
+        re.IGNORECASE,
+    )
+    safe_reqs: List[str] = []
+    seen_reqs: set = set()
+
+    def _add_req(spec: str):
+        sp_clean = (spec or "").strip()
+        if sp_clean and sp_clean not in seen_reqs:
+            seen_reqs.add(sp_clean)
+            safe_reqs.append(sp_clean)
+
+    for req_file in (
+        os.path.join(simpai_root, "requirements.txt"),
+        os.path.join(simpai_root, "comfy", "requirements.txt"),
+    ):
+        if not os.path.isfile(req_file):
+            continue
+        with open(req_file, "r", encoding="utf-8", errors="ignore") as rf:
+            for raw_ln in rf:
+                ln = re.sub(r"(?:^|\s+)#.*$", "", raw_ln).strip()
+                ln = _strip_requirement_index_options(ln)
+                if not ln or ln.startswith("-") or skip_re.match(ln):
+                    continue
+                if re.match(r"^\s*diffusers\b", ln, flags=re.IGNORECASE):
+                    _add_req("diffusers>=0.36.0,<0.40.0")
+                    continue
+                _add_req(ln)
+
+    for extra_sp in (
+        "cbor2",
+        "diskcache>=5.6.2",
+        "lmdb==2.2.1",
+        "shtab==1.8.0",
+        "tyro==0.8.5",
+        "av==17.0.0",
+        "lark>=1.1.9",
+        "easydict",
+        "prettytable",
+        "scikit-image",
+        "scikit-learn",
+        "python-socketio",
+        "iopath",
+        "argbind",
+        "importlib-resources",
+        "addict",
+        "yapf",
+    ):
+        _add_req(extra_sp)
+
+    req_tmp = f"/tmp/easycolab_simpai_safe_reqs_{os.getpid()}_{run_uid}.txt"
+    nm_file = f"/tmp/easycolab_simpai_node_missing_{os.getpid()}_{run_uid}.txt"
+    node_constraints_path = f"/tmp/easycolab_simpai_fallback_constraints_{os.getpid()}_{run_uid}.txt"
+    try:
+        if safe_reqs:
+            with open(req_tmp, "w", encoding="utf-8") as wf:
+                wf.write("\n".join(safe_reqs) + "\n")
+            res = _pip_only_install(["--index-url", "https://pypi.org/simple", "-c", sys_constraints_file, "-r", req_tmp], timeout_s=900)
+            if res.returncode != 0:
+                for sp in safe_reqs:
+                    _pip_only_install(["--index-url", "https://pypi.org/simple", "-c", sys_constraints_file, sp], timeout_s=180)
+
+        # 5) 冲突特例包统一 --no-deps 精准安装 (含 LTXVideo/Impact-Pack/HunyuanFoley/SDPose/RTX 节点修复包)
+        _uv_or_pip_install(
+            [
+                "--index-url", "https://pypi.org/simple", "--no-deps", "--reinstall",
+                "kornia==0.8.2",
+                "facenet-pytorch==2.6.0",
+                "insightface==2.1",
+                "bitsandbytes==0.45.5",
+                "descript-audiotools==0.7.2",
+                "mmcv-lite==2.1.0",
+                "lark>=1.1.9",
+            ],
+            timeout_s=240,
+        )
+        _pip_only_install(["--index-url", "https://pypi.org/simple", "--no-deps", "--no-build-isolation", "sam2==1.1.0"], timeout_s=240)
+        _uv_or_pip_install(
+            ["--index-url", "https://pypi.org/simple", "--extra-index-url", "https://pypi.nvidia.com/", "--no-deps", "nvidia-vfx==0.2.0.0"],
+            timeout_s=180,
+        )
+
+        # 6) 补充 custom_nodes/*/requirements.txt 缺失或版本过低依赖与 --no-deps 隔离项
+        node_constraints = _ensure_simpai_pip_constraints_file(venv_python, node_constraints_path)
+        cn_root = os.path.join(simpai_root, "comfy", "custom_nodes")
+        if os.path.isdir(cn_root):
+            try:
+                from packaging.requirements import Requirement as _PkgReq
+                from packaging.version import Version as _PkgVer
+            except Exception:
+                _PkgReq = None
+                _PkgVer = None
+
+            no_deps_nodes = {
+                "decord", "pyloudnorm", "mediapipe", "fairscale",
+                "google-generativeai", "zhipuai", "groundingdino-py",
+            }
+            protected_node_re = re.compile(
+                r"^\s*(torch|torchvision|torchaudio|xformers|triton|numpy|bitsandbytes|protobuf|"
+                r"llama[-_.]cpp[-_.]python|onnxruntime(?:[-_]gpu)?|opencv[-_]python(?:[-_]headless)?|"
+                r"opencv[-_]contrib[-_]python[-_]headless|nvidia-[a-z0-9_-]+)($|[<>=!~;\s\[@])",
+                re.IGNORECASE,
+            )
+            skip_broken = ("github.com/facebookresearch/sam2", "archive1.piwheels.org", "piwheels.org/", "descript-audiotools")
+            installed_versions: Dict[str, str] = {}
+            try:
+                d_res = subprocess.run(
+                    [
+                        venv_python, "-s", "-c",
+                        "import importlib.metadata as im, json, re\n"
+                        "out = {}\n"
+                        "for d in im.distributions():\n"
+                        "    nm = (d.metadata.get('Name') or '').strip()\n"
+                        "    if nm and d.version:\n"
+                        "        out.setdefault(re.sub(r'[-_.]+','-',nm).lower(), d.version)\n"
+                        "print(json.dumps(out))\n",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                if d_res.returncode == 0 and d_res.stdout.strip():
+                    loaded_v = json.loads(d_res.stdout.strip().splitlines()[-1])
+                    if isinstance(loaded_v, dict):
+                        installed_versions = {str(k): str(v) for k, v in loaded_v.items()}
+            except Exception:
+                installed_versions = {}
+
+            def _dist_satisfies(norm_name: str, req_line: str) -> bool:
+                inst_v = installed_versions.get(norm_name)
+                if not inst_v:
+                    return False
+                if _PkgReq is None or _PkgVer is None:
+                    return True
+                try:
+                    rq = _PkgReq(req_line)
+                    if not rq.specifier:
+                        return True
+                    pv = _PkgVer(inst_v)
+                    for sp in rq.specifier:
+                        if sp.operator in (">=", "~=") and pv < _PkgVer(sp.version):
+                            return False
+                        if sp.operator == ">" and pv <= _PkgVer(sp.version):
+                            return False
+                    return True
+                except Exception:
+                    return True
+
+            node_missing: List[str] = []
+            node_missing_nodeps: List[str] = []
+            node_vcs: List[str] = []
+            seen_n: set = set()
+            for dn in sorted(os.listdir(cn_root)):
+                rp = os.path.join(cn_root, dn, "requirements.txt")
+                if not os.path.isfile(rp):
+                    continue
+                with open(rp, "r", encoding="utf-8", errors="ignore") as nrf:
+                    for raw_ln in nrf:
+                        ln = re.sub(r"(?:^|\s+)#.*$", "", raw_ln).strip()
+                        ln = _strip_requirement_index_options(ln)
+                        if not ln or ln.startswith("-") or protected_node_re.match(ln):
+                            continue
+                        low_ln = ln.lower()
+                        if low_ln == "asyncio" or any(tok in low_ln for tok in skip_broken):
+                            continue
+                        if re.match(r"^\s*mediapipe\s*<=\s*0\.10\.", low_ln) or re.match(r"^\s*pynini\s*==\s*2\.1\.6", low_ln):
+                            continue
+                        if ln in seen_n:
+                            continue
+                        seen_n.add(ln)
+                        if "git+" in ln or "://" in ln:
+                            cand = re.sub(r"\.git$", "", ln.rstrip("/").split("/")[-1].split("@")[0].split("#")[0]).lower()
+                            cand_n = re.sub(r"[-_.]+", "-", cand)
+                            if cand_n and cand_n in installed_versions:
+                                continue
+                            node_vcs.append(ln)
+                            continue
+                        norm_nm = re.sub(r"[-_.]+", "-", re.split(r"[<>=!~;\s\[]", ln, 1)[0].strip()).lower()
+                        if norm_nm and _dist_satisfies(norm_nm, ln):
+                            continue
+                        if norm_nm in no_deps_nodes:
+                            node_missing_nodeps.append(ln)
+                        else:
+                            node_missing.append(ln)
+
+            c_args = ["-c", sys_constraints_file] + (["-c", node_constraints] if node_constraints else [])
+            if node_missing:
+                with open(nm_file, "w", encoding="utf-8") as nmf:
+                    nmf.write("\n".join(node_missing) + "\n")
+                if _pip_only_install(["--index-url", "https://pypi.org/simple", *c_args, "-r", nm_file], timeout_s=600).returncode != 0:
+                    for sp in node_missing:
+                        _pip_only_install(["--index-url", "https://pypi.org/simple", *c_args, sp], timeout_s=120)
+            if node_missing_nodeps:
+                _pip_only_install(["--index-url", "https://pypi.org/simple", *c_args, "cachetools"], timeout_s=90)
+                for sp in node_missing_nodeps:
+                    _uv_or_pip_install(["--index-url", "https://pypi.org/simple", "--no-deps", sp], timeout_s=120)
+            for vcs in node_vcs:
+                _uv_or_pip_install(["--no-deps", vcs], timeout_s=180)
+
+        # 7) 锁定系统匹配的 protobuf + Google 命名空间依赖，清理 venv 内 shadow 冲突包与非 PEP420 stub
+        if "protobuf" in sys_pins:
+            _uv_or_pip_install(["--index-url", "https://pypi.org/simple", "--no-deps", "--reinstall", f"protobuf=={sys_pins['protobuf']}"], timeout_s=120)
+        _uv_or_pip_install(["--index-url", "https://pypi.org/simple", "--no-deps", "--reinstall", "google-ai-generativelanguage==0.6.15"], timeout_s=120)
+        _pip_only_install(
+            ["--index-url", "https://pypi.org/simple", "-c", sys_constraints_file, "google-genai==2.0.0", "google-api-python-client", "opentelemetry-api", "pyasn1-modules", "tenacity", "websockets", "distro"],
+            timeout_s=180,
+        )
+        prune_shadow_fn = globals().get("_prune_simpai_venv_system_shadow_conflicts")
+        if callable(prune_shadow_fn):
+            prune_shadow_fn(venv_python)
+        else:
+            for bad_pkg in ("onnxruntime", "opencv-python", "opencv-python-headless", "opencv-contrib-python-headless", "torch", "torchvision", "torchaudio", "triton", "xformers"):
+                subprocess.run([venv_python, "-m", "pip", "uninstall", "-y", bad_pkg], env=pip_env, capture_output=True, check=False)
+
+        _cleanup_simpai_venv_google_init(venv_python)
+
+        _uv_or_pip_install(["--pre", "--no-deps", "--reinstall", "--index-url", SIMPAI_ORT_CUDA13_INDEX, SIMPAI_ORT_CUDA13_SPEC], timeout_s=240)
+        _uv_or_pip_install(["--index-url", "https://pypi.org/simple", "--no-deps", "--reinstall", "opencv-contrib-python>=4.13.0.92"], timeout_s=120)
+    finally:
+        for tp in (sys_constraints_file, req_tmp, nm_file, node_constraints_path):
+            if tp and os.path.exists(tp):
+                try:
+                    os.remove(tp)
+                except OSError:
+                    pass
+
+
+def _prune_simpai_venv_system_shadow_conflicts(venv_python: str) -> int:
+    """移除意外安装到 simpai_venv 自身 site-packages 中、会覆盖系统 CUDA PyTorch 或冲突 OpenCV/CPU ORT 的 shadow 副本（绝不触碰系统包）。"""
+    if not venv_python or not os.path.isfile(venv_python):
+        return 0
+    bad_dists = (
+        "torch", "torchvision", "torchaudio", "triton", "xformers",
+        "onnxruntime", "opencv-python", "opencv-python-headless", "opencv-contrib-python-headless",
+    )
+    code = (
+        "import importlib.metadata as im, json, os, re, shutil, site, sys\n"
+        "pref = os.path.realpath(sys.prefix)\n"
+        "sp_roots = [os.path.realpath(p) for p in site.getsitepackages() if os.path.realpath(p) == pref or os.path.realpath(p).startswith(pref + os.sep)]\n"
+        f"bad = set({sorted(bad_dists)!r})\n"
+        "removed = 0\n"
+        "for d in list(im.distributions()):\n"
+        "    loc = os.path.realpath(str(d.locate_file('')))\n"
+        "    if not any(loc == r or loc.startswith(r + os.sep) for r in sp_roots):\n"
+        "        continue\n"
+        "    nm = re.sub(r'[-_.]+', '-', (d.metadata.get('Name') or '').strip()).lower()\n"
+        "    if nm not in bad:\n"
+        "        continue\n"
+        "    for f in (d.files or []):\n"
+        "        fp = os.path.realpath(str(d.locate_file(f)))\n"
+        "        if any(fp.startswith(r + os.sep) for r in sp_roots) and os.path.lexists(fp):\n"
+        "            try:\n"
+        "                if os.path.isdir(fp) and not os.path.islink(fp):\n"
+        "                    shutil.rmtree(fp, ignore_errors=True)\n"
+        "                else:\n"
+        "                    os.unlink(fp)\n"
+        "            except OSError:\n"
+        "                pass\n"
+        "    dist_dir = getattr(d, '_path', None)\n"
+        "    if dist_dir:\n"
+        "        dp = os.path.realpath(str(dist_dir))\n"
+        "        if any(dp.startswith(r + os.sep) for r in sp_roots) and os.path.exists(dp):\n"
+        "            shutil.rmtree(dp, ignore_errors=True)\n"
+        "    removed += 1\n"
+        "print(removed)\n"
+    )
+    try:
+        res = subprocess.run([venv_python, "-s", "-c", code], capture_output=True, text=True, timeout=20, check=False)
+        if res.returncode == 0 and res.stdout.strip():
+            return int(res.stdout.strip().splitlines()[-1])
+    except Exception:
+        pass
+    return 0
+
+
+def _cleanup_simpai_venv_google_init(venv_python: str) -> int:
+    """移除可能阻塞 google.protobuf / google.genai 的非 PEP420 venv/site-packages/google/__init__.py。"""
+    removed = 0
+    if not venv_python or not os.path.isfile(venv_python):
+        return 0
+    try:
+        sp_probe = subprocess.run(
+            [venv_python, "-s", "-c", "import json, site; print(json.dumps(site.getsitepackages()))"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if sp_probe.returncode == 0 and sp_probe.stdout.strip():
+            venv_abs = os.path.realpath(os.path.dirname(os.path.dirname(venv_python)))
+            for sp_dir in json.loads(sp_probe.stdout.strip().splitlines()[-1]):
+                sp_real = os.path.realpath(sp_dir)
+                if sp_real != venv_abs and not sp_real.startswith(venv_abs + os.sep):
+                    continue
+                g_init = os.path.join(sp_real, "google", "__init__.py")
+                if os.path.isfile(g_init):
+                    with open(g_init, "r", encoding="utf-8", errors="ignore") as gf:
+                        gt = gf.read()
+                    if not gt.strip() or "declare_namespace" in gt or "extend_path" in gt:
+                        os.unlink(g_init)
+                        removed += 1
+    except Exception:
+        pass
+    return removed
+
+
+def _is_simpai_venv_healthy(venv_python: str) -> bool:
+    """探测现存 /content/simpai_venv 是否已具备完整且版本兼容的 SimpAI + ComfyD 运行时依赖。"""
+    if not venv_python or not os.path.isfile(venv_python):
+        return False
+    probe_code = (
+        "import importlib, importlib.metadata as im, os, site, sys\n"
+        "import simpleai_base, simpleai_base.p2p_task, cbor2, supervision, gradio, "
+        "onnxruntime, llama_cpp, google.protobuf.runtime_version, diffusers, transformers, pydantic, torch\n"
+        "assert hasattr(google.protobuf, 'runtime_version')\n"
+        "assert hasattr(gradio, 'Blocks')\n"
+        "pyd_v = (im.version('pydantic') or '0').split('.')[0]\n"
+        "assert pyd_v.isdigit() and int(pyd_v) >= 2\n"
+        "pref = os.path.realpath(sys.prefix)\n"
+        "sp_roots = [os.path.realpath(p) for p in site.getsitepackages() if os.path.realpath(p) == pref or os.path.realpath(p).startswith(pref + os.sep)]\n"
+        "torch_fp = os.path.realpath(getattr(torch, '__file__', '') or '')\n"
+        "assert not any(torch_fp.startswith(r + os.sep) for r in sp_roots), 'venv shadows system torch'\n"
+        "try:\n"
+        "    import simpleai_base.comfyd  # noqa: F401\n"
+        "except ModuleNotFoundError:\n"
+        "    pass\n"
+        "try:\n"
+        "    lv = im.version('lark')\n"
+        "    lmaj = int(str(lv).split('.')[0])\n"
+        "    assert lmaj >= 1, f'stale lark={lv}'\n"
+        "except im.PackageNotFoundError:\n"
+        "    pass\n"
+    )
+    try:
+        res = subprocess.run([venv_python, "-s", "-c", probe_code], capture_output=True, timeout=30, check=False)
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def _ensure_simpai_venv_and_deps(
+    simpai_root: str,
+    persist_root: str,
+    venv_dir: str,
+    *,
+    prepulled_wheels_tar: str = "",
+    prepulled_wheels_dir: str = "",
+) -> str:
+    """构建 /content/simpai_venv (--system-site-packages --seed) 并优先从离线 wheelhouse 恢复全部依赖。"""
+    def _cleanup_prepulled():
+        if prepulled_wheels_tar and os.path.exists(prepulled_wheels_tar):
+            try:
+                os.remove(prepulled_wheels_tar)
+            except OSError:
+                pass
+        if prepulled_wheels_dir and os.path.isdir(prepulled_wheels_dir):
+            shutil.rmtree(prepulled_wheels_dir, ignore_errors=True)
+
+    venv_python = _simpai_venv_python(venv_dir)
+    py_tag = f"py{sys.version_info.major}{sys.version_info.minor}"
+    cache_dir = os.path.join(persist_root, ".runtime_cache")
+    resolve_arc_fn = globals().get("_resolve_archive_path")
+    wheels_tar = (
+        resolve_arc_fn(cache_dir, f"simpai_wheels_{py_tag}_v1")
+        if callable(resolve_arc_fn)
+        else os.path.join(cache_dir, f"simpai_wheels_{py_tag}_v1.tar.gz")
+    )
+    wheels_sig = os.path.join(cache_dir, f"simpai_wheels_{py_tag}_v1.sha256")
+    stamp_file = os.path.join(venv_dir, ".easycolab_simpai_wheels.sha256")
+
+    expected_sig = ""
+    if os.path.isfile(wheels_sig):
+        try:
+            with open(wheels_sig, "r", encoding="utf-8") as sf:
+                expected_sig = sf.read().strip()
+        except Exception:
+            expected_sig = ""
+
+    if os.path.isfile(venv_python) and expected_sig and os.path.isfile(stamp_file):
+        try:
+            with open(stamp_file, "r", encoding="utf-8") as vf:
+                if vf.read().strip() == expected_sig:
+                    if _is_simpai_venv_healthy(venv_python):
+                        _cleanup_prepulled()
+                        return venv_python
+                    print("[SimpAI] ⚠️ 虚拟环境签名匹配但健康检查未通过（系统包可能已被其他工作区变更），重新校验恢复...")
+        except Exception:
+            pass
+
+    has_preunpacked_wheels = bool(prepulled_wheels_dir) and os.path.isdir(prepulled_wheels_dir) and any(
+        fn.endswith(".whl")
+        and not os.path.islink(os.path.join(prepulled_wheels_dir, fn))
+        and os.path.isfile(os.path.join(prepulled_wheels_dir, fn))
+        for fn in os.listdir(prepulled_wheels_dir)
+    )
+    has_wheels_archive = (
+        has_preunpacked_wheels
+        or (bool(prepulled_wheels_tar) and os.path.isfile(prepulled_wheels_tar))
+        or os.path.isfile(wheels_tar)
+    )
+    if not has_wheels_archive and _is_simpai_venv_healthy(venv_python):
+        print("[SimpAI] ✅ 检测到预构建健康的 /content/simpai_venv，直接复用（跳过在线回退重装）。")
+        _cleanup_prepulled()
+        return venv_python
+
+    if not os.path.isfile(venv_python):
+        uv_bin = shutil.which("uv")
+        if uv_bin:
+            subprocess.run([uv_bin, "venv", "--system-site-packages", "--seed", venv_dir], check=True, timeout=90)
+        else:
+            subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", venv_dir], check=True, timeout=120)
+        venv_python = _simpai_venv_python(venv_dir)
+
+    import uuid
+    run_uid = uuid.uuid4().hex[:8]
+    if has_wheels_archive:
+        COMFYUI_STATE["status_message"] = "正在从云盘离线 wheel 仓库秒级恢复 SimpAI 虚拟环境..."
+        tmp_pull = f"/tmp/easycolab_pull_simpai_wheels_{os.getpid()}_{run_uid}_{os.path.basename(wheels_tar)}"
+        src_tar = (
+            prepulled_wheels_tar
+            if (prepulled_wheels_tar and os.path.isfile(prepulled_wheels_tar))
+            else wheels_tar
+        )
+        wheel_unpack_dir = (
+            prepulled_wheels_dir
+            if has_preunpacked_wheels
+            else f"/tmp/easycolab_simpai_wheels_unpack_{os.getpid()}_{run_uid}"
+        )
+        if not has_preunpacked_wheels:
+            shutil.rmtree(wheel_unpack_dir, ignore_errors=True)
+            os.makedirs(wheel_unpack_dir, exist_ok=True)
+            src_tar = (
+                prepulled_wheels_tar
+                if (prepulled_wheels_tar and os.path.isfile(prepulled_wheels_tar))
+                else _pull_runtime_cache_tar_to_tmp(wheels_tar, tmp_pull)
+            )
+        try:
+            if not has_preunpacked_wheels:
+                is_zst_src = False
+                try:
+                    with open(src_tar, "rb") as _hf:
+                        is_zst_src = _hf.read(4) == b"\x28\xb5\x2f\xfd"
+                except OSError:
+                    pass
+                is_zst_fn = globals().get("_is_zst_path")
+                is_zst_src = bool(is_zst_src or (is_zst_fn(src_tar) if callable(is_zst_fn) else str(src_tar).lower().endswith((".tar.zst", ".tzst", ".zst"))))
+                fast_ext_fn = globals().get("_fast_extract_archive")
+                ext_ok = False
+                if is_zst_src and callable(fast_ext_fn):
+                    try:
+                        if int(fast_ext_fn(src_tar, wheel_unpack_dir) or 0) == 0:
+                            ext_ok = True
+                    except Exception:
+                        ext_ok = False
+                if not ext_ok:
+                    _safe_extract_tar_to_dir(src_tar, wheel_unpack_dir)
+            wheel_files = sorted(
+                os.path.join(wheel_unpack_dir, fn)
+                for fn in os.listdir(wheel_unpack_dir)
+                if fn.endswith(".whl")
+                and not os.path.islink(os.path.join(wheel_unpack_dir, fn))
+                and os.path.isfile(os.path.join(wheel_unpack_dir, fn))
+            )
+            if wheel_files:
+                uv_bin = shutil.which("uv")
+                pip_env = dict(os.environ)
+                pip_env.pop("PIP_REQUIRE_VIRTUALENV", None)
+                pip_env.pop("PIP_CONSTRAINT", None)
+                if uv_bin:
+                    install_rc = _run_pip_quiet_with_timeout(
+                        [uv_bin, "pip", "install", "--python", venv_python, "--no-index", "--no-deps", "--reinstall", *wheel_files],
+                        env=pip_env,
+                        timeout_s=300,
+                    )
+                else:
+                    install_rc = _run_pip_quiet_with_timeout(
+                        [venv_python, "-m", "pip", "install", "--no-input", "--no-index", "--no-deps", "--ignore-installed", *wheel_files],
+                        env=pip_env,
+                        timeout_s=300,
+                    )
+                if install_rc == 0:
+                    _cleanup_simpai_venv_google_init(venv_python)
+                    if _is_simpai_venv_healthy(venv_python):
+                        if expected_sig:
+                            with open(stamp_file, "w", encoding="utf-8") as sf:
+                                sf.write(expected_sig)
+                        return venv_python
+                    print("[SimpAI] ⚠️ 离线 wheel 恢复后健康检查未通过，自动回退增量依赖补齐...")
+                else:
+                    print(f"[SimpAI] ⚠️ 离线 wheel 批量安装返回 rc={install_rc}，回退在线依赖补齐...")
+        finally:
+            shutil.rmtree(wheel_unpack_dir, ignore_errors=True)
+            if src_tar != wheels_tar and os.path.exists(src_tar):
+                try:
+                    os.remove(src_tar)
+                except OSError:
+                    pass
+            _cleanup_prepulled()
+    _cleanup_prepulled()
+
+    _install_simpai_fallback_requirements(simpai_root, venv_python, persist_root=persist_root)
+    _cleanup_simpai_venv_google_init(venv_python)
+    if not _is_simpai_venv_healthy(venv_python):
+        raise RuntimeError("SimpAI 虚拟环境依赖校验未通过（在线补齐后健康检查仍失败），已跳过写入健康标记，请重试启动。")
+    if expected_sig:
+        try:
+            with open(stamp_file, "w", encoding="utf-8") as sf:
+                sf.write(expected_sig)
+        except OSError:
+            pass
+    return venv_python
+
+
+def _run_pip_quiet_with_timeout(
+    cmd: List[str],
+    *,
+    env: Dict[str, str],
+    timeout_s: int,
+) -> int:
+    """执行 pip 子命令并在超时时返回 124 而非抛 TimeoutExpired 中断缓存构建。"""
+    try:
+        res = subprocess.run(cmd, env=env, timeout=timeout_s, check=False)
+        return int(getattr(res, "returncode", 0) or 0)
+    except subprocess.TimeoutExpired:
+        return 124
+
+
+def _simpai_venv_sp_filter_snippet() -> str:
+    """仅筛选属于 venv 自身 sys.prefix 的 site-packages 根目录，排除 --system-site-packages 引入的 Colab 系统包。"""
+    return (
+        "pref = os.path.realpath(sys.prefix)\n"
+        "sp_roots = [\n"
+        "    os.path.realpath(p)\n"
+        "    for p in site.getsitepackages()\n"
+        "    if os.path.realpath(p) == pref or os.path.realpath(p).startswith(pref + os.sep)\n"
+        "]\n"
+    )
+
+
+def _collect_simpai_venv_specs(venv_dir: str) -> List[str]:
+    """收集 /content/simpai_venv 独有的安装包清单（保留 gradio/numpy/pydantic/httpx/bitsandbytes，仅排除底层 Torch/CUDA 与包管理器）。"""
+    venv_python = _simpai_venv_python(venv_dir)
+    if not os.path.isfile(venv_python):
+        return []
+    probe_code = (
+        "import importlib.metadata, json, os, site, sys\n"
+        + _simpai_venv_sp_filter_snippet()
+        + "out = []\n"
+        "for d in importlib.metadata.distributions():\n"
+        "    loc = os.path.realpath(str(d.locate_file('')))\n"
+        "    if any(loc == r or loc.startswith(r + os.sep) for r in sp_roots):\n"
+        "        nm = (d.metadata.get('Name') or '').strip()\n"
+        "        ver = (d.version or '').strip()\n"
+        "        if nm and ver:\n"
+        "            out.append([nm, ver])\n"
+        "print(json.dumps(out))\n"
+    )
+    res = subprocess.run([venv_python, "-s", "-c", probe_code], capture_output=True, text=True, check=False)
+    if res.returncode != 0 or not res.stdout.strip():
+        return []
+    try:
+        items = json.loads(res.stdout.strip())
+    except Exception:
+        return []
+    specs: List[str] = []
+    seen: set = set()
+    allowed_nv = globals().get("_SIMPAI_ALLOWED_NVIDIA_PKGS") or {"nvidia-vfx"}
+    for nm, ver in items:
+        nd = re.sub(r"[-_.]+", "-", str(nm)).lower()
+        if nd in seen or nd in _SIMPAI_PROTECTED_WHEEL_DISTS or (nd.startswith("nvidia-") and nd not in allowed_nv):
+            continue
+        seen.add(nd)
+        specs.append(f"{nm}=={ver}")
+    return sorted(specs)
+
+
+def _collect_simpai_direct_urls(venv_dir: str) -> Dict[str, str]:
+    """探测 /content/simpai_venv 中通过 git VCS 或直链安装包的 PEP 610 direct_url.json（如 img2texture/cstr/ffmpy）。"""
+    venv_python = _simpai_venv_python(venv_dir)
+    if not os.path.isfile(venv_python):
+        return {}
+    probe_code = (
+        "import importlib.metadata, json, os, re, site, sys\n"
+        + _simpai_venv_sp_filter_snippet()
+        + "out = {}\n"
+        "for d in importlib.metadata.distributions():\n"
+        "    loc = os.path.realpath(str(d.locate_file('')))\n"
+        "    if not any(loc == r or loc.startswith(r + os.sep) for r in sp_roots):\n"
+        "        continue\n"
+        "    nm = re.sub(r'[-_.]+', '-', (d.metadata.get('Name') or '').strip()).lower()\n"
+        "    if not nm:\n"
+        "        continue\n"
+        "    try:\n"
+        "        raw = d.read_text('direct_url.json')\n"
+        "    except Exception:\n"
+        "        raw = None\n"
+        "    if not raw:\n"
+        "        continue\n"
+        "    try:\n"
+        "        du = json.loads(raw)\n"
+        "    except Exception:\n"
+        "        continue\n"
+        "    u = str(du.get('url') or '').strip()\n"
+        "    if not u:\n"
+        "        continue\n"
+        "    vcs = du.get('vcs_info') or {}\n"
+        "    if isinstance(vcs, dict) and vcs.get('vcs'):\n"
+        "        vtype = str(vcs.get('vcs')).strip()\n"
+        "        cid = str(vcs.get('commit_id') or '').strip()\n"
+        "        prefix = '' if u.startswith(f'{vtype}+') else f'{vtype}+'\n"
+        "        spec = f'{prefix}{u}@{cid}' if cid else f'{prefix}{u}'\n"
+        "        out[nm] = spec\n"
+        "    else:\n"
+        "        out[nm] = u\n"
+        "print(json.dumps(out))\n"
+    )
+    res = subprocess.run([venv_python, "-s", "-c", probe_code], capture_output=True, text=True, check=False)
+    if res.returncode != 0 or not res.stdout.strip():
+        return {}
+    try:
+        loaded = json.loads(res.stdout.strip())
+        return {str(k): str(v) for k, v in loaded.items()} if isinstance(loaded, dict) else {}
+    except Exception:
+        return {}
+
+
+def _recover_missing_simpai_wheels(
+    wheel_build_dir: str,
+    pypi_specs: List[str],
+    eff_venv: str,
+    venv_python: str,
+    pip_env: Dict[str, str],
+    drive_parent: str,
+    py_tag: str,
+) -> List[str]:
+    """为 PyPI pip download 遗漏的 VCS/非 PyPI 包（如 was-node-suite-comfyui 的 img2texture/cstr/ffmpy）补齐 .whl。"""
+    import tarfile
+
+    present_dists = {
+        _parse_wheel_dist_and_version(fn)[0]
+        for fn in os.listdir(wheel_build_dir)
+        if fn.endswith(".whl") and os.path.isfile(os.path.join(wheel_build_dir, fn))
+    }
+    missing: Dict[str, str] = {}
+    for sp in pypi_specs:
+        raw_nm = sp.split("==", 1)[0].strip()
+        nd = re.sub(r"[-_.]+", "-", raw_nm).lower()
+        if nd and nd not in present_dists:
+            missing[nd] = sp
+    if not missing:
+        return []
+
+    # 1) 优先从同网盘 EasyColab_AllInOne / EasyColab_ComfyUI 的离线 wheelhouse 中高速提取已预置 VCS/定制 .whl
+    resolve_arc_fn = globals().get("_resolve_archive_path")
+    aio_cache = os.path.join(drive_parent, "EasyColab_AllInOne", ".runtime_cache")
+    comfy_cache = os.path.join(drive_parent, "EasyColab_ComfyUI", ".runtime_cache")
+    fallback_tars = [
+        resolve_arc_fn(aio_cache, f"comfy_wheels_{py_tag}_v1") if callable(resolve_arc_fn) else os.path.join(aio_cache, f"comfy_wheels_{py_tag}_v1.tar.gz"),
+        resolve_arc_fn(comfy_cache, f"comfy_wheels_{py_tag}_v1") if callable(resolve_arc_fn) else os.path.join(comfy_cache, f"comfy_wheels_{py_tag}_v1.tar.gz"),
+    ]
+    open_fn = globals().get("_open_tar_for_read")
+    for cand_tar in fallback_tars:
+        if not missing or not os.path.isfile(cand_tar):
+            continue
+        tmp_pull = f"/tmp/easycolab_pull_fallback_{os.path.basename(cand_tar)}"
+        src_tar = cand_tar
+        try:
+            src_tar = _pull_runtime_cache_tar_to_tmp(cand_tar, tmp_pull)
+            recovered_now: set = set()
+            ctx = open_fn(src_tar) if callable(open_fn) else tarfile.open(src_tar, "r:gz")
+            with ctx as tf:
+                for m in tf.getmembers():
+                    if not m.isfile():
+                        continue
+                    bn = os.path.basename(m.name)
+                    if not bn.endswith(".whl"):
+                        continue
+                    w_dist, _ = _parse_wheel_dist_and_version(bn)
+                    if w_dist in missing:
+                        src_f = tf.extractfile(m)
+                        if src_f is not None:
+                            with src_f, open(os.path.join(wheel_build_dir, bn), "wb") as dst_f:
+                                shutil.copyfileobj(src_f, dst_f)
+                            recovered_now.add(w_dist)
+            for k in recovered_now:
+                missing.pop(k, None)
+        except Exception as ex:
+            print(f"[SimpAI] ⚠️ 从 {cand_tar} 补齐缺失 wheel 失败（已跳过）: {ex}")
+        finally:
+            if src_tar != cand_tar and os.path.exists(src_tar):
+                try:
+                    os.remove(src_tar)
+                except OSError:
+                    pass
+
+    # 2) 若仍缺失，检索本地 pip / uv wheel 缓存目录
+    if missing:
+        for cache_root in (
+            os.path.expanduser("~/.cache/pip/wheels"),
+            os.path.expanduser("~/.cache/uv"),
+        ):
+            if not missing or not os.path.isdir(cache_root):
+                continue
+            for r_dir, _, fnames in os.walk(cache_root):
+                for fn in sorted(fnames):
+                    if not fn.endswith(".whl"):
+                        continue
+                    w_dist, _ = _parse_wheel_dist_and_version(fn)
+                    if w_dist in missing:
+                        shutil.copy2(os.path.join(r_dir, fn), os.path.join(wheel_build_dir, fn))
+                        missing.pop(w_dist, None)
+
+    # 3) 若仍缺失，若记录了 direct_url.json 则现场打包，再兜底 pip wheel 编译剩余 sdist / 特殊源包 (如 sam2==1.1.0, nvidia-vfx)
+    build_env = dict(pip_env)
+    build_env.setdefault("SAM2_BUILD_CUDA", "0")
+    if missing:
+        direct_urls = _collect_simpai_direct_urls(eff_venv)
+        for dist_name in list(missing.keys()):
+            du_spec = direct_urls.get(dist_name)
+            if not du_spec:
+                continue
+            url_no_q = du_spec.split("#", 1)[0].split("?", 1)[0].lower()
+            if url_no_q.endswith(".whl"):
+                _run_pip_quiet_with_timeout(
+                    [venv_python, "-m", "pip", "download", "-q", "--no-deps", "--dest", wheel_build_dir, du_spec],
+                    env=build_env,
+                    timeout_s=180,
+                )
+            else:
+                _run_pip_quiet_with_timeout(
+                    [venv_python, "-m", "pip", "wheel", "-q", "--no-deps", "--no-build-isolation", "--wheel-dir", wheel_build_dir, du_spec],
+                    env=build_env,
+                    timeout_s=240,
+                )
+            now_present = {
+                _parse_wheel_dist_and_version(fn)[0]
+                for fn in os.listdir(wheel_build_dir)
+                if fn.endswith(".whl") and os.path.isfile(os.path.join(wheel_build_dir, fn))
+            }
+            if dist_name in now_present:
+                missing.pop(dist_name, None)
+
+    if missing:
+        for dist_name in list(missing.keys()):
+            sp_val = missing[dist_name]
+            wheel_cmd = [
+                venv_python, "-m", "pip", "wheel", "-q", "--no-deps", "--no-build-isolation",
+                "--index-url", "https://pypi.org/simple",
+                "--extra-index-url", "https://pypi.nvidia.com/",
+                "--wheel-dir", wheel_build_dir,
+                sp_val,
+            ]
+            _run_pip_quiet_with_timeout(wheel_cmd, env=build_env, timeout_s=240)
+            now_present = {
+                _parse_wheel_dist_and_version(fn)[0]
+                for fn in os.listdir(wheel_build_dir)
+                if fn.endswith(".whl") and os.path.isfile(os.path.join(wheel_build_dir, fn))
+            }
+            if dist_name in now_present:
+                missing.pop(dist_name, None)
+
+    return sorted(missing.values())
+
+
+def _build_simpai_runtime_cache_core(
+    simpai_root: Optional[str] = None,
+    persist_root: Optional[str] = None,
+    force: bool = False,
+    venv_dir: Optional[str] = None,
+) -> Dict[str, Any]:
+    """构建并发布 SimpAI 运行时快照 (simpai_bundle_v1) 与离线 wheel 仓库 (simpai_wheels_<py>_v1 + .sha256)。"""
+    import gzip
+    import hashlib
+    import tarfile
+
+    paths = _simpai_effective_paths(comfy_root=simpai_root, persist_root=persist_root, venv_dir=venv_dir)
+    eff_simpai = paths["simpai_root"]
+    eff_persist = paths["persist_root"]
+    eff_venv = paths["venv_dir"]
+    drive_parent = paths["drive_parent"]
+    if not os.path.isdir(eff_simpai) or not os.path.isfile(os.path.join(eff_simpai, "entry_without_update.py")):
+        return {"ok": False, "error": "SimpAI Studio 尚未初始化或 entry_without_update.py 不存在"}
+
+    ta = globals().get("touch_activity")
+    if callable(ta):
+        ta()
+
+    cache_dir = os.path.join(eff_persist, ".runtime_cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    py_tag = f"py{sys.version_info.major}{sys.version_info.minor}"
+    pref_fn = globals().get("_preferred_archive_ext")
+    ext = pref_fn() if callable(pref_fn) else ".tar.gz"
+    wheel_tar_name = f"simpai_wheels_{py_tag}_v1{ext}"
+    wheel_sig_name = f"simpai_wheels_{py_tag}_v1.sha256"
+    bundle_name = f"simpai_bundle_v1{ext}"
+    wheel_build_dir = "/tmp/easycolab_simpai_wheelbuild"
+    tmp_wheel_tar = os.path.join("/tmp", wheel_tar_name)
+    tmp_wheel_sig = os.path.join("/tmp", wheel_sig_name)
+    tmp_bundle_tar = os.path.join("/tmp", bundle_name)
+    files_info: Dict[str, int] = {}
+    used_direct_rclone = False
+
+    try:
+        specs = _collect_simpai_venv_specs(eff_venv)
+        digest = hashlib.sha256("\n".join(specs).encode("utf-8")).hexdigest() if specs else ""
+        wheel_tar_dst = os.path.join(cache_dir, wheel_tar_name)
+        wheel_sig_dst = os.path.join(cache_dir, wheel_sig_name)
+        reuse_wheels = False
+        if (not force) and digest and os.path.isfile(wheel_tar_dst) and os.path.isfile(wheel_sig_dst):
+            try:
+                with open(wheel_sig_dst, "r", encoding="utf-8") as wsf:
+                    if os.path.getsize(wheel_tar_dst) > 0 and wsf.read().strip() == digest:
+                        reuse_wheels = True
+                        files_info[wheel_tar_name] = os.path.getsize(wheel_tar_dst)
+                        files_info[wheel_sig_name] = os.path.getsize(wheel_sig_dst)
+            except Exception:
+                reuse_wheels = False
+
+        if not reuse_wheels and specs:
+            COMFYUI_STATE["status_message"] = f"正在构建 SimpAI 离线 wheel 仓库 ({wheel_tar_name})..."
+            shutil.rmtree(wheel_build_dir, ignore_errors=True)
+            os.makedirs(wheel_build_dir, exist_ok=True)
+            venv_python = _simpai_venv_python(eff_venv)
+            pip_env = dict(os.environ)
+            pip_env["INDEX_URL"] = "https://pypi.org/simple"
+            pip_env["EXTRA_INDEX_URL"] = ""
+            pip_env["SAM2_BUILD_CUDA"] = "0"
+            pip_env.pop("PIP_REQUIRE_VIRTUALENV", None)
+            pip_env.pop("PIP_CONSTRAINT", None)
+
+            # 复制本地 bundled wheels (simpleai_base, groundingdino-py 等)
+            libs_dir = os.path.join(eff_simpai, "enhanced", "libs")
+            if os.path.isdir(libs_dir):
+                for fn in os.listdir(libs_dir):
+                    if fn.endswith(".whl") and os.path.isfile(os.path.join(libs_dir, fn)):
+                        shutil.copy2(os.path.join(libs_dir, fn), os.path.join(wheel_build_dir, fn))
+
+            pre_bundled_dists = {
+                _parse_wheel_dist_and_version(fn)[0]
+                for fn in os.listdir(wheel_build_dir)
+                if fn.endswith(".whl") and os.path.isfile(os.path.join(wheel_build_dir, fn))
+            }
+
+            pypi_specs: List[str] = []
+            for sp in specs:
+                pkg_low = sp.split("==", 1)[0].strip().lower().replace("_", "-")
+                if pkg_low in pre_bundled_dists:
+                    continue
+                if pkg_low == "simpleai-base":
+                    ver_s = sp.split("==", 1)[1]
+                    cp_tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
+                    sb_fn = f"simpleai_base-{ver_s}-{cp_tag}-{cp_tag}-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
+                    sb_dst = os.path.join(wheel_build_dir, sb_fn)
+                    if not os.path.isfile(sb_dst):
+                        sb_url = f"https://www.modelscope.cn/models/windecay/SimpAI_dev/resolve/master/libs/studio/{sb_fn}"
+                        try:
+                            urllib.request.urlretrieve(sb_url, sb_dst)
+                        except Exception:
+                            pass
+                    continue
+                if pkg_low == "onnxruntime-gpu":
+                    _run_pip_quiet_with_timeout(
+                        [venv_python, "-m", "pip", "download", "-q", "--no-deps", "--pre", "--index-url", SIMPAI_ORT_CUDA13_INDEX, "--dest", wheel_build_dir, sp],
+                        env=pip_env,
+                        timeout_s=240,
+                    )
+                    continue
+                if pkg_low == "nvidia-vfx":
+                    _run_pip_quiet_with_timeout(
+                        [venv_python, "-m", "pip", "download", "-q", "--no-deps", "--prefer-binary", "--index-url", "https://pypi.org/simple", "--extra-index-url", "https://pypi.nvidia.com/", "--dest", wheel_build_dir, sp],
+                        env=pip_env,
+                        timeout_s=240,
+                    )
+                    continue
+                if pkg_low == "sam2":
+                    _run_pip_quiet_with_timeout(
+                        [venv_python, "-m", "pip", "download", "-q", "--no-deps", "--prefer-binary", "--index-url", "https://pypi.org/simple", "--dest", wheel_build_dir, sp],
+                        env=pip_env,
+                        timeout_s=240,
+                    )
+                    has_sam2_whl = any(
+                        fn.endswith(".whl") and _parse_wheel_dist_and_version(fn)[0] == "sam2"
+                        for fn in os.listdir(wheel_build_dir)
+                    )
+                    if not has_sam2_whl:
+                        _run_pip_quiet_with_timeout(
+                            [venv_python, "-m", "pip", "wheel", "-q", "--no-deps", "--no-build-isolation", "--index-url", "https://pypi.org/simple", "--wheel-dir", wheel_build_dir, sp],
+                            env=pip_env,
+                            timeout_s=240,
+                        )
+                    continue
+                if pkg_low == "llama-cpp-python" and "+" in sp:
+                    cached_ll = _find_cached_qwen21_llama_cpp_wheel(drive_parent)
+                    if cached_ll and os.path.isfile(cached_ll):
+                        shutil.copy2(cached_ll, os.path.join(wheel_build_dir, os.path.basename(cached_ll)))
+                        continue
+                    jp_fn = globals().get("_jamepeng_llama_cpp_wheel_url")
+                    jp_url = jp_fn() if callable(jp_fn) else ""
+                    if jp_url:
+                        _run_pip_quiet_with_timeout(
+                            [venv_python, "-m", "pip", "download", "-q", "--no-deps", "--dest", wheel_build_dir, jp_url],
+                            env=pip_env,
+                            timeout_s=240,
+                        )
+                    continue
+                pypi_specs.append(sp)
+
+            for i_c in range(0, len(pypi_specs), 25):
+                chunk = pypi_specs[i_c:i_c + 25]
+                if callable(ta):
+                    ta()
+                rc = _run_pip_quiet_with_timeout(
+                    [venv_python, "-m", "pip", "download", "-q", "--no-deps", "--prefer-binary", "--index-url", "https://pypi.org/simple", "--dest", wheel_build_dir, *chunk],
+                    env=pip_env,
+                    timeout_s=300,
+                )
+                if rc != 0:
+                    for one_sp in chunk:
+                        one_rc = _run_pip_quiet_with_timeout(
+                            [venv_python, "-m", "pip", "download", "-q", "--no-deps", "--prefer-binary", "--index-url", "https://pypi.org/simple", "--dest", wheel_build_dir, one_sp],
+                            env=pip_env,
+                            timeout_s=180,
+                        )
+                        if one_rc == 124:
+                            print(f"[SimpAI] ⚠️ 单个依赖下载超时已跳过: {one_sp}")
+
+            still_missing = _recover_missing_simpai_wheels(
+                wheel_build_dir=wheel_build_dir,
+                pypi_specs=pypi_specs,
+                eff_venv=eff_venv,
+                venv_python=venv_python,
+                pip_env=pip_env,
+                drive_parent=drive_parent,
+                py_tag=py_tag,
+            )
+            if still_missing:
+                print(f"[SimpAI] ⚠️ 以下依赖未能收集离线 wheel（冷恢复时将自动补齐）: {', '.join(still_missing)}")
+
+            kept_wheels = _select_safe_deduped_wheels(
+                wheel_build_dir,
+                protected_dists=_SIMPAI_PROTECTED_WHEEL_DISTS,
+                allowed_nvidia_pkgs=globals().get("_SIMPAI_ALLOWED_NVIDIA_PKGS") or {"nvidia-vfx"},
+            )
+            pack_fn = globals().get("_pack_tar_entries")
+            if callable(pack_fn):
+                pack_fn(kept_wheels, tmp_wheel_tar, zstd_level=1)
+            else:
+                with open(tmp_wheel_tar, "wb") as raw_f:
+                    with gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, mtime=0) as gz_f:
+                        with tarfile.open(fileobj=gz_f, mode="w") as tf:
+                            for fp, fn in kept_wheels:
+                                tf.add(fp, arcname=fn, recursive=False)
+                    raw_f.flush()
+                    os.fsync(raw_f.fileno())
+            with open(tmp_wheel_sig, "w", encoding="utf-8") as sf:
+                sf.write(digest)
+                sf.flush()
+                os.fsync(sf.fileno())
+
+            wt_sz, wt_direct = _publish_runtime_cache_artifact(tmp_wheel_tar, cache_dir, wheel_tar_name)
+            ws_sz, ws_direct = _publish_runtime_cache_artifact(tmp_wheel_sig, cache_dir, wheel_sig_name)
+            files_info[wheel_tar_name] = wt_sz
+            files_info[wheel_sig_name] = ws_sz
+            used_direct_rclone = used_direct_rclone or wt_direct or ws_direct
+            if ext == ".tar.zst":
+                stale_w_gz = os.path.join(cache_dir, f"simpai_wheels_{py_tag}_v1.tar.gz")
+                if os.path.isfile(stale_w_gz):
+                    try:
+                        os.remove(stale_w_gz)
+                    except OSError:
+                        pass
+
+        if callable(ta):
+            ta()
+        COMFYUI_STATE["status_message"] = f"正在预编译字节码并打包 SimpAI 代码快照 ({bundle_name})..."
+        venv_py_compile = _simpai_venv_python(eff_venv)
+        compile_py = venv_py_compile if os.path.isfile(venv_py_compile) else sys.executable
+        subprocess.run([compile_py, "-m", "compileall", "-q", "-j", "4", eff_simpai], timeout=120, check=False)
+
+        simpai_parent = os.path.dirname(os.path.abspath(eff_simpai)) or "/content"
+        simpai_base = os.path.basename(os.path.abspath(eff_simpai)) or "SimpAI_Studio"
+        if os.path.exists(tmp_bundle_tar):
+            os.remove(tmp_bundle_tar)
+        excludes = [
+            f"--exclude={simpai_base}/comfy/models",
+            f"--exclude={simpai_base}/comfy/models/*",
+            f"--exclude={simpai_base}/comfy/user",
+            f"--exclude={simpai_base}/comfy/user/*",
+            f"--exclude={simpai_base}/comfy/output",
+            f"--exclude={simpai_base}/comfy/output/*",
+            f"--exclude={simpai_base}/comfy/input",
+            f"--exclude={simpai_base}/comfy/input/*",
+            f"--exclude={simpai_base}/users",
+            f"--exclude={simpai_base}/users/*",
+            f"--exclude={simpai_base}/outputs",
+            f"--exclude={simpai_base}/outputs/*",
+        ]
+        pack_dir_fn = globals().get("_pack_tar_dir_fast")
+        if callable(pack_dir_fn):
+            b_rc, b_err = pack_dir_fn(simpai_parent, simpai_base, tmp_bundle_tar, excludes=excludes, zstd_level=3)
+        else:
+            b_res = subprocess.run(
+                ["tar", *excludes, "-czf", tmp_bundle_tar, "-C", simpai_parent, simpai_base],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            b_rc = int(b_res.returncode or 0)
+            b_err = (b_res.stderr or "")[-400:]
+        if b_rc != 0 or not os.path.isfile(tmp_bundle_tar):
+            return {"ok": False, "error": f"打包 {bundle_name} 失败 (rc={b_rc}): {b_err}"}
+        b_sz, b_direct = _publish_runtime_cache_artifact(tmp_bundle_tar, cache_dir, bundle_name)
+        files_info[bundle_name] = b_sz
+        if ext == ".tar.zst":
+            stale_b_gz = os.path.join(cache_dir, "simpai_bundle_v1.tar.gz")
+            if os.path.isfile(stale_b_gz):
+                try:
+                    os.remove(stale_b_gz)
+                except OSError:
+                    pass
+        used_direct_rclone = used_direct_rclone or b_direct
+        if used_direct_rclone:
+            _refresh_rclone_vfs_cache()
+        if callable(ta):
+            ta()
+        return {"ok": True, "files": files_info, "digest": digest}
+    finally:
+        shutil.rmtree(wheel_build_dir, ignore_errors=True)
+        for tmp_p in (tmp_wheel_tar, tmp_wheel_sig, tmp_bundle_tar):
+            if os.path.exists(tmp_p):
+                try:
+                    os.remove(tmp_p)
+                except OSError:
+                    pass
+
+
+def _is_port_bindable(port: int, hosts: Tuple[str, ...] = ("127.0.0.1", "0.0.0.0")) -> bool:
+    """使用 SO_REUSEADDR=1 验证端口在 127.0.0.1 与 0.0.0.0 上均未被占用且可立即 bind。"""
+    for bind_host in dict.fromkeys(hosts):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.bind((bind_host, int(port)))
+        except OSError:
+            return False
+    return True
+
+
+def _terminate_proc_group(proc: Any, wait_s: float = 5.0) -> None:
+    """安全终止后台子进程及其完整进程组（绝不向 EasyColab 自身进程组发送信号）。"""
+    import signal
+    if proc is None:
+        return
+    pid = getattr(proc, "pid", None)
+    own_pgid: Optional[int] = None
+    target_pgid: Optional[int] = None
+    if hasattr(os, "killpg") and isinstance(pid, int) and pid > 0:
+        try:
+            own_pgid = os.getpgrp()
+            cand_pgid = os.getpgid(pid)
+            if cand_pgid > 0 and cand_pgid != own_pgid:
+                target_pgid = cand_pgid
+        except (ProcessLookupError, PermissionError, OSError):
+            target_pgid = None
+
+    if target_pgid is not None:
+        try:
+            os.killpg(target_pgid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=wait_s)
+        return
+    except Exception:
+        pass
+
+    if target_pgid is not None:
+        try:
+            os.killpg(target_pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+
+
+def _find_pids_holding_tcp_ports(ports: Iterable[int]) -> Dict[int, List[int]]:
+    """在 Linux 上反查占用指定 TCP 本地端口的残留进程 PID（同时扫描 /proc/<pid>/fd 与 /proc/<pid>/task/<tid>/fd 以捕获 Zsl+D 态幽灵线程），严格排除当前进程、nginx 与 /content/app.py。"""
+    target_ports = sorted({int(p) for p in ports if p})
+    result: Dict[int, List[int]] = {p: [] for p in target_ports}
+    if not target_ports:
+        return result
+
+    self_pid = os.getpid()
+
+    def _read_proc_cmdline(pid_val: int) -> str:
+        try:
+            with open(f"/proc/{pid_val}/cmdline", "rb") as cf:
+                raw = cf.read()
+            return raw.replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
+        except OSError:
+            return ""
+
+    def _is_protected_pid(pid_val: int, cmd_text: Optional[str] = None) -> Tuple[bool, str]:
+        if pid_val <= 0 or pid_val == self_pid:
+            return True, ""
+        text = _read_proc_cmdline(pid_val) if cmd_text is None else cmd_text
+        low = text.lower()
+        if "nginx" in low or "/content/app.py" in low:
+            return True, text
+        return False, text
+
+    def _scan_fd_dir(fd_dir: str, inode_map: Dict[str, set]) -> set:
+        matched = set()
+        try:
+            fd_names = os.listdir(fd_dir)
+        except OSError:
+            return matched
+        for fd_name in fd_names:
+            try:
+                target = os.readlink(os.path.join(fd_dir, fd_name))
+            except OSError:
+                continue
+            if target.startswith("socket:[") and target.endswith("]"):
+                ino = target[8:-1]
+                if ino in inode_map:
+                    matched.update(inode_map[ino])
+        return matched
+
+    port_set = set(target_ports)
+    inode_to_ports: Dict[str, set] = {}
+    for tcp_path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(tcp_path, "r", encoding="utf-8", errors="ignore") as tf:
+                lines = tf.readlines()
+        except OSError:
+            continue
+        for line in lines:
+            parts = line.split()
+            if len(parts) < 10:
+                continue
+            local_addr = parts[1]
+            st = parts[3].upper()
+            inode = parts[9]
+            if st == "06" or ":" not in local_addr or not inode.isdigit() or int(inode) <= 0:
+                continue
+            try:
+                lport = int(local_addr.rsplit(":", 1)[1], 16)
+            except ValueError:
+                continue
+            if lport in port_set:
+                inode_to_ports.setdefault(inode, set()).add(lport)
+
+    if inode_to_ports:
+        try:
+            proc_entries = os.listdir("/proc")
+        except OSError:
+            proc_entries = []
+        for entry in proc_entries:
+            if not entry.isdigit():
+                continue
+            pid_val = int(entry)
+            if pid_val == self_pid:
+                continue
+            matched_ports = _scan_fd_dir(f"/proc/{pid_val}/fd", inode_to_ports)
+            if not matched_ports:
+                # Also scan /proc/<pid>/task/<tid>/fd (catches zombie leader Zsl whose sibling D-state thread still holds files_struct)
+                task_dir = f"/proc/{pid_val}/task"
+                try:
+                    tids = os.listdir(task_dir)
+                except OSError:
+                    tids = []
+                for tid in tids:
+                    if not tid.isdigit():
+                        continue
+                    matched_ports.update(_scan_fd_dir(f"{task_dir}/{tid}/fd", inode_to_ports))
+                    if matched_ports:
+                        break
+            if not matched_ports:
+                continue
+            protected, _ = _is_protected_pid(pid_val)
+            if protected:
+                continue
+            for p in matched_ports:
+                if pid_val not in result[p]:
+                    result[p].append(pid_val)
+
+    bindable_fn = globals().get("_is_port_bindable")
+    missing_ports = [
+        p for p in target_ports
+        if not result[p] and callable(bindable_fn) and not bindable_fn(p)
+    ]
+    if missing_ports and shutil.which("ss"):
+        try:
+            ss_res = subprocess.run(
+                ["ss", "-tlnp"],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            ss_out = ss_res.stdout or ""
+        except Exception:
+            ss_out = ""
+        for line in ss_out.splitlines():
+            low_line = line.lower()
+            if "nginx" in low_line or "/content/app.py" in low_line:
+                continue
+            line_ports = [p for p in missing_ports if re.search(rf":{p}(?:\s|$)", line)]
+            if not line_ports:
+                continue
+            for pid_str in re.findall(r"pid=(\d+)", line):
+                pid_val = int(pid_str)
+                protected, _ = _is_protected_pid(pid_val)
+                if protected:
+                    continue
+                for p in line_ports:
+                    if pid_val not in result[p]:
+                        result[p].append(pid_val)
+
+    for p in target_ports:
+        result[p].sort()
+    return result
+
+
+def _is_pid_stuck_in_d_state(pid_val: int) -> bool:
+    """Return True if pid_val itself or any surviving thread under /proc/<pid>/task/<tid>/status is in kernel D-state (State:\tD)."""
+    def _status_is_d(status_path: str) -> bool:
+        try:
+            with open(status_path, "r", encoding="utf-8", errors="ignore") as sf:
+                for line in sf:
+                    if line.startswith("State:"):
+                        val = line.split(":", 1)[1].strip()
+                        return val.startswith("D")
+        except OSError:
+            pass
+        return False
+
+    if _status_is_d(f"/proc/{pid_val}/status"):
+        return True
+    try:
+        tids = os.listdir(f"/proc/{pid_val}/task")
+    except OSError:
+        tids = []
+    for tid in tids:
+        if tid.isdigit() and _status_is_d(f"/proc/{pid_val}/task/{tid}/status"):
+            return True
+    return False
+
+
+def _classify_port_holders(ports: Any) -> Dict[int, Dict[str, Any]]:
+    """Classify TCP port holders into killable PIDs vs unkillable kernel D-state ghost holders."""
+    target_ports = sorted({int(p) for p in ports if p})
+    holders = _find_pids_holding_tcp_ports(target_ports)
+    out: Dict[int, Dict[str, Any]] = {}
+    for p in target_ports:
+        pids = list(holders.get(p, []))
+        d_pids: List[int] = []
+        killable: List[int] = []
+        for pid_val in pids:
+            if _is_pid_stuck_in_d_state(pid_val):
+                d_pids.append(pid_val)
+            else:
+                killable.append(pid_val)
+        out[p] = {
+            "pids": pids,
+            "d_state_pids": d_pids,
+            "killable_pids": killable,
+            "has_d_state_ghost": bool(d_pids),
+        }
+    return out
+
+
+def _ensure_simpai_ports_released(wait_s: float = 12.0, simpai_venv_dir: Optional[str] = None) -> bool:
+    t0 = time.time()
+    patterns = [
+        "entry_without_update.py",
+        "comfy/main.py",
+        "webui-forge-neo.py",
+        "source_runtime_child.py",
+        "cloudflared.*8186",
+        "cloudflared.*8191",
+        "cloudflared.*8192",
+    ]
+    venv_py_pat = (
+        os.path.join(simpai_venv_dir, "bin", "python")
+        if (simpai_venv_dir and "simpai_venv" in simpai_venv_dir)
+        else "simpai_venv/bin/python"
+    )
+    term_patterns = list(patterns)
+    if venv_py_pat not in term_patterns:
+        term_patterns.append(venv_py_pat)
+    for pat in term_patterns:
+        subprocess.run(["pkill", "-f", pat], check=False)
+    kill_frpc_fn = globals().get("_kill_orphaned_frpc_for_ports")
+    if callable(kill_frpc_fn):
+        kill_frpc_fn((
+            int(globals().get("SIMPAI_INGRESS") or 8186),
+            int(globals().get("SIMPAI_COMFY_INGRESS") or 8191),
+            int(globals().get("FORGE_INGRESS") or 8192),
+        ))
+
+    port_cands = {
+        int(globals().get("SIMPAI_BACKEND") or 28186),
+        int(globals().get("SIMPAI_COMFY_BACKEND") or 8187),
+        int(globals().get("FORGE_BACKEND") or 27861),
+    }
+    act_c = COMFYUI_STATE.get("actual_simpai_comfy_port")
+    act_f = COMFYUI_STATE.get("actual_forge_port")
+    act_m = COMFYUI_STATE.get("local_port")
+    act_sp_m = COMFYUI_STATE.get("actual_simpai_main_port")
+    if act_c:
+        port_cands.add(int(act_c))
+    if act_f:
+        port_cands.add(int(act_f))
+    if act_sp_m:
+        port_cands.add(int(act_sp_m))
+    if act_m and int(act_m) != int(globals().get("COMFY_BACKEND") or 28188):
+        port_cands.add(int(act_m))
+    ports = tuple(sorted(port_cands))
+    bindable_fn = globals().get("_is_port_bindable")
+
+    def _finish(ok: bool) -> bool:
+        print(f"[SimpAI] 端口清理完成: clear={ok} elapsed={time.time() - t0:.2f}s")
+        return ok
+
+    def _read_cmd_for_log(pid_val: int) -> str:
+        try:
+            with open(f"/proc/{pid_val}/cmdline", "rb") as cf:
+                return cf.read().replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
+        except OSError:
+            return ""
+
+    def _safe_classify(ps):
+        cls_fn = globals().get("_classify_port_holders")
+        if callable(cls_fn):
+            return cls_fn(ps)
+        raw_h = _find_pids_holding_tcp_ports(ps)
+        return {p: {"pids": list(raw_h.get(p, [])), "d_state_pids": [], "killable_pids": list(raw_h.get(p, [])), "has_d_state_ghost": False} for p in ps}
+
+    def _kill_port_holders(sig: int) -> bool:
+        classified = _safe_classify(ports)
+        signaled = set()
+        any_d_only = False
+        for p in ports:
+            info = classified.get(p, {})
+            d_pids = info.get("d_state_pids") or []
+            k_pids = info.get("killable_pids") or []
+            if d_pids and not k_pids:
+                any_d_only = True
+            for pid_val in info.get("pids") or []:
+                cmd = _read_cmd_for_log(pid_val)
+                d_tag = " [D-state ghost]" if pid_val in d_pids else ""
+                print(f"[SimpAI] 清理占用端口 {p} 的残留进程 PID={pid_val}{d_tag} cmd={cmd}")
+                if pid_val in signaled:
+                    continue
+                signaled.add(pid_val)
+                try:
+                    os.kill(pid_val, sig)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+        return any_d_only
+
+    def _ports_clear() -> bool:
+        for p in ports:
+            if _is_loopback_port_open(p):
+                return False
+            if callable(bindable_fn) and not bindable_fn(p):
+                return False
+        return True
+
+    def _kernel_socket_wait_ports() -> List[int]:
+        if any(_is_loopback_port_open(p) for p in ports):
+            return []
+        cls_map = _safe_classify(ports)
+        blocked: List[int] = []
+        for p in ports:
+            info = cls_map.get(p, {})
+            if info.get("pids") or info.get("d_state_pids"):
+                return []
+            if callable(bindable_fn) and not bindable_fn(p):
+                blocked.append(p)
+        return blocked
+
+    def _short_circuit_if_kernel_wait(blocked: List[int]) -> Optional[bool]:
+        if not blocked:
+            return None
+        time.sleep(0.25)
+        if _ports_clear():
+            return True
+        blocked2 = _kernel_socket_wait_ports()
+        if not blocked2:
+            return None
+        ports_txt = ",".join(str(p) for p in blocked2)
+        print(f"[SimpAI] 端口 {ports_txt} 监听与进程已退出（仅内核 TIME_WAIT/FIN_WAIT2 残留），跳过无效阻塞等待")
+        return False
+
+    if _ports_clear():
+        return _finish(True)
+
+    kw_res = _short_circuit_if_kernel_wait(_kernel_socket_wait_ports())
+    if kw_res is not None:
+        return _finish(kw_res)
+
+    d_only = _kill_port_holders(signal.SIGTERM)
+    if not d_only:
+        deadline = time.time() + float(wait_s)
+        while time.time() < deadline:
+            if _ports_clear():
+                return _finish(True)
+            kw_res = _short_circuit_if_kernel_wait(_kernel_socket_wait_ports())
+            if kw_res is not None:
+                return _finish(kw_res)
+            time.sleep(0.4)
+
+    for pat in term_patterns:
+        subprocess.run(["pkill", "-9", "-f", pat], check=False)
+
+    d_only_after = _kill_port_holders(signal.SIGKILL)
+    if not d_only_after and sys.platform.startswith("linux") and shutil.which("fuser"):
+        for p in ports:
+            if _is_loopback_port_open(p) or (callable(bindable_fn) and not bindable_fn(p)):
+                subprocess.run(["fuser", "-k", f"{int(p)}/tcp"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+    recheck_deadline = time.time() + (0.6 if d_only_after else 5.0)
+    while time.time() < recheck_deadline:
+        if _ports_clear():
+            return _finish(True)
+        kw_res = _short_circuit_if_kernel_wait(_kernel_socket_wait_ports())
+        if kw_res is not None:
+            return _finish(kw_res)
+        time.sleep(0.25)
+
+    remaining_cls = _safe_classify(ports)
+    for p in ports:
+        is_open = _is_loopback_port_open(p)
+        is_bind = bindable_fn(p) if callable(bindable_fn) else True
+        if is_open or not is_bind:
+            info = remaining_cls.get(p, {})
+            rem_pids = info.get("pids", [])
+            d_pids = info.get("d_state_pids", [])
+            if not is_open and not rem_pids and not d_pids:
+                print(f"[SimpAI] 端口 {p} 监听与进程已退出（仅内核 TIME_WAIT/FIN_WAIT2 残留），跳过警告")
+                continue
+            bind_errs = []
+            for bind_host in ("127.0.0.1", "0.0.0.0"):
+                try:
+                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                        s.bind((bind_host, int(p)))
+                except OSError as bind_ex:
+                    bind_errs.append(f"{bind_host}: {bind_ex!r}")
+            bind_err_txt = "; ".join(bind_errs) if bind_errs else "none"
+            print(
+                f"[SimpAI] ⚠️ 端口 {p} 仍未完全释放: open={is_open} bindable={is_bind} "
+                f"remaining_pids={rem_pids} d_state_pids={d_pids} bind_err=[{bind_err_txt}]"
+            )
+    return _finish(False)
+
+
+def _ensure_simpai_identity_ready(
+    simpai_root: str,
+    venv_python: str,
+    simpai_env: Dict[str, str],
+    users_dir: str,
+    simpleai_vip_dir: Optional[str] = None,
+) -> bool:
+    """在拉起 SimpAI 主进程前预热并自愈 simpleai_base 跨机密钥状态，避免首请求触发 src/dids/mod.rs panic (-6)。"""
+    entry_path = os.path.join(simpai_root, "entry_without_update.py") if simpai_root else ""
+    if not simpai_root or not os.path.isfile(entry_path) or not venv_python or not os.path.isfile(venv_python):
+        return False
+
+    eff_vip = os.path.abspath(simpleai_vip_dir or os.path.expanduser("~/.simpleai.vip"))
+    probe_code = (
+        "import os, sys\n"
+        "sys.argv[0] = sys.argv[1]\n"
+        "os.chdir(os.path.dirname(sys.argv[0]) or '.')\n"
+        "if os.getcwd() not in sys.path:\n"
+        "    sys.path.insert(0, os.getcwd())\n"
+        "try:\n"
+        "    from simpleai_base import simpleai_base\n"
+        "except ImportError:\n"
+        "    print('EASYCOLAB_SIMPAI_PREFLIGHT_NO_BASE')\n"
+        "    raise SystemExit(0)\n"
+        "tok = simpleai_base.init_local()\n"
+        "if len(sys.argv) > 2 and sys.argv[2] and hasattr(tok, 'set_user_base_dir'):\n"
+        "    tok.set_user_base_dir(sys.argv[2])\n"
+        "ua = 'easycolab_preflight_ua'\n"
+        "ss = tok.get_guest_sstoken(ua)\n"
+        "if hasattr(tok, 'resolve_sstoken') and ss:\n"
+        "    tok.resolve_sstoken(ss, ua)\n"
+        "print('EASYCOLAB_SIMPAI_PREFLIGHT_OK')\n"
+    )
+    probe_env = dict(simpai_env or os.environ)
+    cmd = [venv_python, "-s", "-c", probe_code, entry_path, users_dir or ""]
+
+    def _run_probe() -> Optional[subprocess.CompletedProcess]:
+        try:
+            return subprocess.run(
+                cmd,
+                cwd=simpai_root,
+                env=probe_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as ex:
+            print(f"[SimpAI] ℹ️ 身份预检跳过 ({ex})")
+            return None
+
+    res1 = _run_probe()
+    if res1 is None:
+        return False
+    out1 = (res1.stdout or "")
+    if res1.returncode == 0 and (
+        "EASYCOLAB_SIMPAI_PREFLIGHT_OK" in out1
+        or "EASYCOLAB_SIMPAI_PREFLIGHT_NO_BASE" in out1
+        or not out1.strip()
+    ):
+        return True
+
+    print(
+        f"[SimpAI] ℹ️ 检测到跨机身份密钥重生成/预检退出 (rc={res1.returncode})，"
+        "正在执行二次子进程校验以刷新内存密钥映射..."
+    )
+    res2 = _run_probe()
+    if res2 is not None and res2.returncode == 0 and "EASYCOLAB_SIMPAI_PREFLIGHT_OK" in (res2.stdout or ""):
+        print("[SimpAI] ✅ SimpAI 身份密钥跨机自适应预检通过")
+        return True
+
+    # 仅清理机器绑定的 .token_system_*.pem / .token_device_*.pem（保留 token.db、用户凭证与所有数据），再试一次
+    tok_dir = os.path.join(eff_vip, ".token")
+    removed_pems: List[str] = []
+    if os.path.isdir(tok_dir):
+        try:
+            for fn in sorted(os.listdir(tok_dir)):
+                if fn.startswith((".token_system_", ".token_device_")) and fn.endswith(".pem"):
+                    fp = os.path.join(tok_dir, fn)
+                    if os.path.isfile(fp):
+                        os.remove(fp)
+                        removed_pems.append(fn)
+        except OSError:
+            pass
+    if removed_pems:
+        print(f"[SimpAI] ℹ️ 已清理跨机失效的机器密钥文件 ({len(removed_pems)} 个)，正在重新预检...")
+        res3 = _run_probe()
+        if res3 is not None and res3.returncode == 0 and "EASYCOLAB_SIMPAI_PREFLIGHT_OK" in (res3.stdout or ""):
+            print("[SimpAI] ✅ SimpAI 身份密钥重建并预检通过")
+            return True
+
+    err_tail = ((res2.stderr if res2 is not None else res1.stderr) or "").strip()[-400:]
+    print(f"[SimpAI] ⚠️ SimpAI 身份密钥预检未通过（继续尝试启动）: {err_tail}")
+    return False
+
+
+def _stop_simpai_processes_and_ports() -> bool:
+    stop_tailers_fn = globals().get("_stop_all_log_tailers")
+    if callable(stop_tailers_fn):
+        stop_tailers_fn()
+    for st_obj, keys in (
+        (SIMPAI_STATE, ("comfy_tunnel_obj", "forge_tunnel_obj")),
+        (COMFYUI_STATE, ("tunnel_obj",)),
+    ):
+        for k in keys:
+            tun = st_obj.get(k)
+            if tun is not None:
+                try:
+                    tun.kill()
+                except Exception:
+                    pass
+                st_obj[k] = None
+    term_pg_fn = globals().get("_terminate_proc_group")
+    for st_obj, p_key in (
+        (SIMPAI_STATE, "comfy_tunnel_proc"),
+        (SIMPAI_STATE, "forge_tunnel_proc"),
+        (SIMPAI_STATE, "forge_proc"),
+        (COMFYUI_STATE, "tunnel_proc"),
+        (COMFYUI_STATE, "comfy_proc"),
+    ):
+        proc = st_obj.get(p_key)
+        if proc is not None:
+            if callable(term_pg_fn):
+                term_pg_fn(proc, wait_s=3.0)
+            else:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=3.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
+            st_obj[p_key] = None
+    SIMPAI_STATE["comfy_public_url"] = ""
+    COMFYUI_STATE["simpai_comfy_ready"] = False
+    return bool(_ensure_simpai_ports_released(wait_s=4.0))
+
+
+def _try_adopt_running_simpai() -> bool:
+    """无缝接管已在线的 SimpAI 主服务与内置 ComfyUI 进程及公网隧道。"""
+    global _COMFY_BG_SYNC_STARTED
+    simpai_port = int(COMFYUI_STATE.get("local_port") or globals().get("SIMPAI_BACKEND") or 28186)
+    simpai_comfy_port = int(COMFYUI_STATE.get("actual_simpai_comfy_port") or globals().get("SIMPAI_COMFY_BACKEND") or 8187)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    pub_url = ""
+    comfy_pub_url = ""
+    if os.path.isfile(_COMFY_STATE_FILE):
+        try:
+            with open(_COMFY_STATE_FILE, "r", encoding="utf-8") as sf:
+                st_obj = json.load(sf)
+            pub_url = str(st_obj.get("public_url") or "").strip()
+            comfy_pub_url = str(st_obj.get("simpai_comfy_url") or "").strip()
+            if st_obj.get("profile") == "simpai":
+                if st_obj.get("port"):
+                    simpai_port = int(st_obj["port"])
+                if st_obj.get("comfy_port"):
+                    simpai_comfy_port = int(st_obj["comfy_port"])
+        except Exception:
+            pass
+
+    upd_fn = globals().get("update_nginx_upstreams")
+    if callable(upd_fn):
+        overrides = {}
+        if simpai_port != int(globals().get("SIMPAI_BACKEND") or 28186):
+            overrides[int(globals().get("SIMPAI_INGRESS") or 8186)] = simpai_port
+        if simpai_comfy_port != int(globals().get("SIMPAI_COMFY_BACKEND") or 8187):
+            overrides[int(globals().get("SIMPAI_COMFY_INGRESS") or 8191)] = simpai_comfy_port
+        if overrides:
+            try:
+                upd_fn(overrides)
+            except Exception:
+                pass
+
+    def _probe_url(u: str) -> bool:
+        if not u:
+            return False
+        try:
+            with opener.open(urllib.request.Request(u, method="GET"), timeout=2.0) as pr:
+                return getattr(pr, "status", 0) in (200, 302, 307, 401)
+        except urllib.error.HTTPError as he:
+            return getattr(he, "code", 0) in (200, 302, 307, 401)
+        except Exception:
+            return False
+
+    if not _probe_url(pub_url):
+        try:
+            pub_url, t_obj, t_proc = _start_comfy_public_tunnel(SIMPAI_INGRESS)
+            COMFYUI_STATE["tunnel_obj"] = t_obj
+            COMFYUI_STATE["tunnel_proc"] = t_proc
+        except Exception:
+            pub_url = ""
+    comfyd_open = _is_loopback_port_open(simpai_comfy_port)
+    if not _probe_url(comfy_pub_url) and comfyd_open:
+        try:
+            comfy_pub_url, ct_obj, ct_proc = _start_comfy_public_tunnel(SIMPAI_COMFY_INGRESS)
+            SIMPAI_STATE["comfy_tunnel_obj"] = ct_obj
+            SIMPAI_STATE["comfy_tunnel_proc"] = ct_proc
+        except Exception:
+            comfy_pub_url = ""
+
+    set_prof = globals().get("set_comfyui_profile_core")
+    if callable(set_prof):
+        set_prof("simpai")
+    COMFYUI_STATE["local_port"] = simpai_port
+    COMFYUI_STATE["actual_simpai_comfy_port"] = simpai_comfy_port
+    COMFYUI_STATE["simpai_comfy_ready"] = bool(comfyd_open)
+    COMFYUI_STATE["is_running"] = True
+    COMFYUI_STATE["public_url"] = pub_url
+    SIMPAI_STATE["comfy_public_url"] = comfy_pub_url
+    COMFYUI_STATE["progress"] = 1.0
+    COMFYUI_STATE["status_message"] = "已无缝接管在线 SimpAI 全能工作台"
+    if pub_url:
+        try:
+            with open(_COMFY_STATE_FILE, "w", encoding="utf-8") as sf:
+                json.dump(
+                    {
+                        "public_url": pub_url,
+                        "simpai_comfy_url": comfy_pub_url,
+                        "port": simpai_port,
+                        "comfy_port": simpai_comfy_port,
+                        "profile": "simpai",
+                    },
+                    sf,
+                )
+        except Exception:
+            pass
+    if not _COMFY_BG_SYNC_STARTED:
+        _COMFY_BG_SYNC_STARTED = True
+        threading.Thread(target=_comfyui_periodic_drive_sync_loop, daemon=True).start()
+    print(f"[SimpAI] 已自动接管在线服务: main={pub_url} comfy={comfy_pub_url}")
+    return True
+
+
+def _spawn_logged_detached_proc(
+    cmd: List[str],
+    *,
+    cwd: str,
+    env: Dict[str, str],
+    log_path: str,
+    log_prefix: str,
+    stop_event=None,
+) -> subprocess.Popen:
+    """以持久化日志文件 + start_new_session 启动长期后台子进程，并绑定 stop_event 避免日志 tailer 线程泄漏重复输出。"""
+    log_dir = os.path.dirname(os.path.abspath(log_path))
+    if log_dir:
+        os.makedirs(log_dir, exist_ok=True)
+    try:
+        if os.path.isfile(log_path) and os.path.getsize(log_path) > 20 * 1024 * 1024:
+            with open(log_path, "wb"):
+                pass
+    except OSError:
+        pass
+
+    log_fh = open(log_path, "ab")
+    try:
+        tail_offset = log_fh.tell()
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    finally:
+        try:
+            log_fh.close()
+        except OSError:
+            pass
+
+    if stop_event is None:
+        reg_fn = globals().get("_register_log_tailer_stop_event")
+        tail_stop = reg_fn() if callable(reg_fn) else threading.Event()
+    else:
+        tail_stop = stop_event
+
+    def _tail_log_loop():
+        pos = tail_offset
+        try:
+            while not tail_stop.is_set():
+                exited = proc.poll() is not None
+                if os.path.isfile(log_path):
+                    try:
+                        if os.path.getsize(log_path) < pos:
+                            pos = 0
+                        with open(log_path, "rb") as rf:
+                            rf.seek(pos)
+                            while True:
+                                raw_ln = rf.readline()
+                                if not raw_ln:
+                                    break
+                                if not raw_ln.endswith(b"\n") and not exited:
+                                    rf.seek(pos)
+                                    break
+                                pos = rf.tell()
+                                ln = raw_ln.decode("utf-8", errors="replace").rstrip("\r\n")
+                                if ln:
+                                    print(f"{log_prefix} {ln}")
+                    except OSError:
+                        pass
+                if exited or tail_stop.is_set():
+                    break
+                tail_stop.wait(0.25)
+        except Exception:
+            pass
+        finally:
+            tail_stop.set()
+
+    threading.Thread(target=_tail_log_loop, daemon=True).start()
+    return proc
+
+
+def start_forge_neo_core() -> Tuple[bool, str]:
+    """按需启动 Forge Neo 传统界面并打开独立鉴权隧道 (FORGE_INGRESS=8192 -> FORGE_BACKEND=27861，支持 D 态端口冲突自动回退热重载 nginx)。"""
+    touch_activity()
+    with _SIMPAI_LOCK:
+        if SIMPAI_STATE.get("forge_neo_running") and SIMPAI_STATE.get("forge_neo_url"):
+            proc = SIMPAI_STATE.get("forge_proc")
+            if proc is None or proc.poll() is None:
+                return True, f"Forge Neo 已运行: {SIMPAI_STATE['forge_neo_url']}"
+        if SIMPAI_STATE.get("forge_neo_starting"):
+            return True, "Forge Neo 正在启动中，请稍候..."
+
+        paths = _simpai_effective_paths()
+        eff_simpai = paths["simpai_root"]
+        eff_persist = paths["persist_root"]
+        eff_state = paths["state_root"]
+        eff_models = paths["models_root"]
+        eff_venv = paths["venv_dir"]
+        forge_entry = os.path.join(eff_simpai, "webui-forge-neo.py")
+        venv_python = _simpai_venv_python(eff_venv)
+        if not os.path.isfile(forge_entry) or not os.path.isfile(venv_python):
+            return False, "请先启动 SimpAI 全能工作台后再按需启动 Forge Neo"
+
+        SIMPAI_STATE["forge_neo_starting"] = True
+        SIMPAI_STATE["forge_neo_status"] = "正在拉起 Forge Neo 传统界面..."
+    try:
+        subprocess.run(["pkill", "-f", "webui-forge-neo.py"], check=False)
+        subprocess.run(["pkill", "-f", "source_runtime_child.py"], check=False)
+        subprocess.run(["pkill", "-f", "cloudflared.*8192"], check=False)
+        kill_frpc_fn = globals().get("_kill_orphaned_frpc_for_ports")
+        if callable(kill_frpc_fn):
+            kill_frpc_fn((int(globals().get("FORGE_INGRESS") or 8192),))
+        def_forge_port = int(globals().get("FORGE_BACKEND") or 27861)
+        deadline_rel = time.time() + 6.0
+        while time.time() < deadline_rel and _is_loopback_port_open(def_forge_port):
+            time.sleep(0.3)
+
+        fb_fn = globals().get("_ensure_backend_port_with_nginx_fallback")
+        if callable(fb_fn):
+            forge_port, _ = fb_fn(
+                "Forge Neo",
+                int(globals().get("FORGE_INGRESS") or 8192),
+                def_forge_port,
+                exclude=(
+                    int(COMFYUI_STATE.get("local_port") or 0),
+                    int(COMFYUI_STATE.get("actual_simpai_comfy_port") or 0),
+                ),
+            )
+        else:
+            forge_port = def_forge_port
+        COMFYUI_STATE["actual_forge_port"] = forge_port
+
+        _patch_simpai_allowed_outputs_paths(eff_simpai)
+        env = dict(os.environ)
+        _apply_simpai_path_env(env, eff_state, eff_models, persist_root=eff_persist)
+        env["INDEX_URL"] = "https://pypi.org/simple"
+        env["EXTRA_INDEX_URL"] = ""
+        env["SIMPAI_SKIP_LLAMA_CPP_RUNTIME"] = "1"
+        env["SIMPAI_SKIP_TIPO_KGEN"] = "1"
+        env["USE_TF"] = "0"
+        env["TRANSFORMERS_NO_TF"] = "1"
+        env["PYTHONUNBUFFERED"] = "1"
+        env.pop("PIP_REQUIRE_VIRTUALENV", None)
+        forge_constraints = _ensure_simpai_pip_constraints_file(venv_python)
+        if forge_constraints:
+            env["PIP_CONSTRAINT"] = forge_constraints
+        else:
+            env.pop("PIP_CONSTRAINT", None)
+
+        cmd = [
+            venv_python, "-s", forge_entry,
+            "--listen", "127.0.0.1",
+            "--port", str(forge_port),
+            "--theme", "dark",
+            "--userhome-path", os.path.join(eff_state, "users"),
+            "--models-root", eff_models,
+            "--disable-in-browser",
+        ]
+        f_proc = _spawn_logged_detached_proc(
+            cmd,
+            cwd=eff_simpai,
+            env=env,
+            log_path=str(globals().get("FORGE_PROC_LOG") or "/tmp/easycolab_forgeneo_proc.log"),
+            log_prefix="[ForgeNeo]",
+        )
+        SIMPAI_STATE["forge_proc"] = f_proc
+
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        ready = False
+        wait_deadline = time.time() + 180.0
+        while time.time() < wait_deadline:
+            if f_proc.poll() is not None:
+                raise RuntimeError(f"Forge Neo 启动失败提前退出 (code={f_proc.returncode})")
+            for check_url in (f"http://127.0.0.1:{forge_port}/internal/ping", f"http://127.0.0.1:{forge_port}/"):
+                try:
+                    with opener.open(check_url, timeout=1.5) as r:
+                        if r.status in (200, 307, 401):
+                            ready = True
+                            break
+                except urllib.error.HTTPError as he:
+                    if he.code in (200, 307, 401):
+                        ready = True
+                        break
+                except Exception:
+                    pass
+            if ready:
                 break
             time.sleep(0.5)
 
-        if not cf_url_box[0]:
-            raise RuntimeError("未能获取 Cloudflare 公网隧道地址，请重试。")
+        if not ready:
+            raise RuntimeError("等待 Forge Neo 本地端口就绪超时")
 
-        COMFYUI_STATE["public_url"] = cf_url_box[0]
-        COMFYUI_STATE["is_running"] = True
-        COMFYUI_STATE["progress"] = 1.0
+        f_url, ft_obj, ft_proc = _start_comfy_public_tunnel(FORGE_INGRESS)
+        SIMPAI_STATE["forge_tunnel_obj"] = ft_obj
+        SIMPAI_STATE["forge_tunnel_proc"] = ft_proc
+        SIMPAI_STATE["forge_neo_url"] = f_url
+        SIMPAI_STATE["forge_neo_running"] = True
+        SIMPAI_STATE["forge_neo_status"] = "Forge Neo 已就绪"
+        return True, f"Forge Neo 已启动: {f_url}"
+    except Exception as ex:
+        stop_forge_neo_core()
+        err = f"Forge Neo 启动失败: {ex}"
+        SIMPAI_STATE["forge_neo_status"] = err
+        return False, err
+    finally:
+        SIMPAI_STATE["forge_neo_starting"] = False
+        touch_activity()
+
+
+def stop_forge_neo_core() -> Tuple[bool, str]:
+    """停止按需运行的 Forge Neo 进程与隧道并回收瞬态显存。"""
+    with _SIMPAI_LOCK:
+        tun = SIMPAI_STATE.get("forge_tunnel_obj")
+        if tun is not None:
+            try:
+                tun.kill()
+            except Exception:
+                pass
+            SIMPAI_STATE["forge_tunnel_obj"] = None
+        term_pg_fn = globals().get("_terminate_proc_group")
+        for k in ("forge_tunnel_proc", "forge_proc"):
+            proc = SIMPAI_STATE.get(k)
+            if proc is not None:
+                if callable(term_pg_fn):
+                    term_pg_fn(proc, wait_s=4.0)
+                else:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=4.0)
+                    except Exception:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=2.0)
+                        except Exception:
+                            pass
+                SIMPAI_STATE[k] = None
+        subprocess.run(["pkill", "-f", "webui-forge-neo.py"], check=False)
+        subprocess.run(["pkill", "-f", "source_runtime_child.py"], check=False)
+        subprocess.run(["pkill", "-f", "cloudflared.*8192"], check=False)
+        kill_frpc_fn = globals().get("_kill_orphaned_frpc_for_ports")
+        if callable(kill_frpc_fn):
+            kill_frpc_fn((int(globals().get("FORGE_INGRESS") or 8192),))
+        SIMPAI_STATE["forge_neo_running"] = False
+        SIMPAI_STATE["forge_neo_starting"] = False
+        SIMPAI_STATE["forge_neo_url"] = ""
+        SIMPAI_STATE["forge_neo_status"] = "Forge Neo 已停止"
+    _reclaim_transient_gpu_memory()
+    return True, "Forge Neo 已停止并释放显存"
+
+
+def _detect_port_drift_text(tail_txt: str, watched_ports: Iterable[int]) -> Optional[str]:
+    """Detect both Chinese and English SimpAI/Gradio/ComfyD port-drift log messages."""
+    if not tail_txt:
+        return None
+    for raw_p in watched_ports:
+        p = int(raw_p)
+        zh_exact = f"端口 {p} 被占用，自动切换到"
+        if zh_exact in tail_txt:
+            return zh_exact
+        m_zh = re.search(rf"端口\s*{p}\s*(?:被占用|已占用)[^\n]{{0,40}}", tail_txt)
+        if m_zh:
+            return m_zh.group(0).strip()
+        m_en = re.search(
+            rf"(?i)(?:\bport\s+{p}\s+(?:is\s+)?(?:already\s+)?(?:in\s+use|occupied|unavailable|taken)[^\n]{{0,60}}|"
+            rf"\bswitching\s+(?:from\s+)?port\s+{p}\s+to\s+\d+|"
+            rf"cannot\s+bind[^\n]{{0,40}}:{p}\b|"
+            rf"address\s+already\s+in\s+use[^\n]{{0,40}}:{p}\b)",
+            tail_txt,
+        )
+        if m_en:
+            return m_en.group(0).strip()
+    return None
+
+
+def _start_simpai_studio_core(
+    comfy_root: str,
+    persist_root: str,
+    mode: str,
+    label: str,
+    is_drive: bool,
+    prewarm_model: bool = False,
+    _start_seq: Optional[int] = None,
+) -> Tuple[bool, str]:
+    """执行 SimpAI Studio 冷启动恢复、隔离 venv 构建、工作区路径装配、双端口隧道与启动就绪探测。"""
+    global _COMFY_BG_SYNC_STARTED, _SIMPAI_COMFYD_FAIL_STREAK
+    paths = _simpai_effective_paths(comfy_root=comfy_root, persist_root=persist_root)
+    eff_simpai = paths["simpai_root"]
+    eff_persist = paths["persist_root"]
+    eff_state = paths["state_root"]
+    eff_models = paths["models_root"]
+    eff_venv = paths["venv_dir"]
+    eff_vip = paths["simpleai_vip_dir"]
+    drive_parent = paths["drive_parent"]
+
+    def _cancelled() -> bool:
+        stale_fn = globals().get("_is_start_seq_stale")
+        if callable(stale_fn):
+            return bool(stale_fn(_start_seq, expected_profile="simpai"))
+        return _get_active_comfy_profile() != "simpai"
+
+    if _cancelled():
+        return False, "已取消启动（工作区已切换）"
+
+    pull_flag = "/tmp/.easycolab_comfy_drive_pulled_simpai"
+    remote_persist = _drive_remote_target_for_path(eff_persist) or "easycolab_gdrive:EasyColab_Drive/EasyColab_SimpAI"
+    if mode == "rclone_drive_sync" and _has_rclone_drive_remote() and not os.path.exists(pull_flag):
+        COMFYUI_STATE["progress"] = 0.14
+        COMFYUI_STATE["status_message"] = "正在从 Google Drive 拉取 SimpAI 运行时快照与用户状态..."
+        os.makedirs(eff_persist, exist_ok=True)
+        subprocess.run(_rclone_comfy_copy_cmd(remote_persist, eff_persist), check=False)
+        with open(pull_flag, "w", encoding="utf-8") as pf:
+            pf.write("1")
+
+    fast_dirs_fn = globals().get("_ensure_comfy_fast_model_dirs")
+    resolve_fast_fn = globals().get("_resolve_comfy_fast_model_cache_root")
+    fast_root = (
+        fast_dirs_fn()
+        if callable(fast_dirs_fn)
+        else (
+            resolve_fast_fn()
+            if callable(resolve_fast_fn)
+            else str(globals().get("COMFY_FAST_MODEL_CACHE_ROOT") or "/content/easycolab_fast_models")
+        )
+    )
+    fast_yaml_fn = globals().get("_ensure_comfyui_fast_cache_extra_paths")
+    if callable(fast_yaml_fn):
+        fast_yaml_fn(fast_root)
+    if prewarm_model:
+        prewarm_fn = globals().get("_start_prewarm_profile_models_async")
+        if callable(prewarm_fn):
+            prewarm_fn("simpai", eff_persist)
+
+    import inspect
+    from concurrent.futures import ThreadPoolExecutor
+
+    COMFYUI_STATE["progress"] = 0.18
+    COMFYUI_STATE["status_message"] = "正在并行检查系统依赖与拉取云盘运行时快照..."
+    cache_dir = os.path.join(eff_persist, ".runtime_cache")
+    state_dir = os.path.join(eff_persist, "state")
+    resolve_arc_fn = globals().get("_resolve_archive_path")
+    bundle_path = (
+        resolve_arc_fn(cache_dir, "simpai_bundle_v1")
+        if callable(resolve_arc_fn)
+        else os.path.join(cache_dir, "simpai_bundle_v1.tar.gz")
+    )
+    state_tar = (
+        resolve_arc_fn(state_dir, "simpai_state_v1")
+        if callable(resolve_arc_fn)
+        else os.path.join(state_dir, "simpai_state_v1.tar.gz")
+    )
+    py_tag = f"py{sys.version_info.major}{sys.version_info.minor}"
+    wheels_tar = (
+        resolve_arc_fn(cache_dir, f"simpai_wheels_{py_tag}_v1")
+        if callable(resolve_arc_fn)
+        else os.path.join(cache_dir, f"simpai_wheels_{py_tag}_v1.tar.gz")
+    )
+    wheels_sig = os.path.join(cache_dir, f"simpai_wheels_{py_tag}_v1.sha256")
+    stamp_file = os.path.join(eff_venv, ".easycolab_simpai_wheels.sha256")
+    venv_py_cand = _simpai_venv_python(eff_venv)
+
+    bundle_in_prog = os.path.join(eff_simpai, ".easycolab_bundle_extracting")
+    bundle_ready_marker = os.path.join(eff_simpai, ".easycolab_bundle_ready")
+    repo_complete = (
+        os.path.isfile(os.path.join(eff_simpai, "entry_without_update.py"))
+        and not os.path.exists(bundle_in_prog)
+    )
+    need_bundle = (not repo_complete) and os.path.isfile(bundle_path)
+
+    state_in_prog = os.path.join(eff_state, ".easycolab_state_restoring")
+    state_done_marker = os.path.join(eff_state, ".easycolab_state_restored")
+    state_already_present = (
+        os.path.isfile(state_done_marker)
+        or (
+            not os.path.exists(state_in_prog)
+            and (
+                os.path.isdir(os.path.join(eff_vip, ".token"))
+                or os.path.isdir(os.path.join(eff_state, "xdg_data", "SimpleAI"))
+            )
+        )
+    )
+    need_state = (not state_already_present) and os.path.isfile(state_tar)
+
+    need_wheels = False
+    if os.path.isfile(wheels_tar):
+        need_wheels = True
+        if os.path.isfile(venv_py_cand) and os.path.isfile(wheels_sig) and os.path.isfile(stamp_file):
+            try:
+                with open(wheels_sig, "r", encoding="utf-8") as sf1, open(stamp_file, "r", encoding="utf-8") as sf2:
+                    sig_txt = sf1.read().strip()
+                    if sig_txt and sig_txt == sf2.read().strip():
+                        need_wheels = False
+            except OSError:
+                pass
+
+    import uuid
+    run_uid = uuid.uuid4().hex[:8]
+    tmp_bundle = f"/tmp/easycolab_pull_simpai_{os.getpid()}_{run_uid}_{os.path.basename(bundle_path)}"
+    tmp_state = f"/tmp/easycolab_pull_simpai_{os.getpid()}_{run_uid}_{os.path.basename(state_tar)}"
+    tmp_wheels = f"/tmp/easycolab_pull_simpai_{os.getpid()}_{run_uid}_{os.path.basename(wheels_tar)}"
+    prepulled_bundle = ""
+    prepulled_state = ""
+    prepulled_wheels = ""
+    preunpacked_wheels_dir = ""
+    try:
+        with ThreadPoolExecutor(max_workers=4) as cold_pool:
+            apt_fut = cold_pool.submit(_ensure_simpai_apt_deps)
+            bundle_fut = cold_pool.submit(_pull_runtime_cache_tar_to_tmp, bundle_path, tmp_bundle) if need_bundle else None
+            state_fut = cold_pool.submit(_pull_runtime_cache_tar_to_tmp, state_tar, tmp_state) if need_state else None
+            wheels_fut = cold_pool.submit(_pull_runtime_cache_tar_to_tmp, wheels_tar, tmp_wheels) if need_wheels else None
+
+            if bundle_fut is not None:
+                try:
+                    prepulled_bundle = bundle_fut.result() or ""
+                except Exception:
+                    prepulled_bundle = ""
+            if state_fut is not None:
+                try:
+                    prepulled_state = state_fut.result() or ""
+                except Exception:
+                    prepulled_state = ""
+            if wheels_fut is not None:
+                try:
+                    prepulled_wheels = wheels_fut.result() or ""
+                except Exception:
+                    prepulled_wheels = ""
+            apt_fut.result()
+
+        if _cancelled():
+            return False, "已取消启动（工作区已切换）"
+
         try:
-            with open(_COMFY_STATE_FILE, "w", encoding="utf-8") as sf:
-                json.dump({"public_url": cf_url_box[0], "port": port}, sf)
-        except Exception:
-            pass
-        _COMFY_STATUS_CACHE["ts"] = 0.0
-        (cn_count, m_count, _), _ = _scan_comfyui_counts_and_outputs()
-        ok_msg = f"ComfyUI 已就绪（{label} · 节点 {cn_count} 个 · 权重 {m_count} 个）"
-        COMFYUI_STATE["status_message"] = ok_msg
-        print(f"[ComfyUI] 画布公网隧道已开通: {cf_url_box[0]}")
+            v_params = inspect.signature(_ensure_simpai_venv_and_deps).parameters
+            v_has_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in v_params.values())
+            supports_prepulled_w = bool(prepulled_wheels and ("prepulled_wheels_tar" in v_params or v_has_kw))
+            supports_prepulled_w_dir = bool(prepulled_wheels and ("prepulled_wheels_dir" in v_params or v_has_kw))
+        except (TypeError, ValueError):
+            supports_prepulled_w = False
+            supports_prepulled_w_dir = False
 
+        fast_extract_fn = globals().get("_fast_extract_archive") or globals().get("_fast_extract_tar_gz")
+
+        def _extract_tgz(tar_p: str, dst_p: str) -> int:
+            if callable(fast_extract_fn):
+                return int(fast_extract_fn(tar_p, dst_p) or 0)
+            os.makedirs(dst_p, exist_ok=True)
+            return int(subprocess.run(["tar", "-xzf", tar_p, "-C", dst_p], check=False).returncode or 0)
+
+        if not repo_complete:
+            # Clean any half-extracted/corrupted prior directory before restoring or cloning
+            if os.path.isdir(eff_simpai):
+                shutil.rmtree(eff_simpai, ignore_errors=True)
+            restored_bundle = False
+            if os.path.isfile(bundle_path):
+                COMFYUI_STATE["progress"] = 0.28
+                COMFYUI_STATE["status_message"] = "正在从云盘快照秒级恢复 SimpAI Studio 与全套插件..."
+                simpai_parent = os.path.dirname(eff_simpai) or "/content"
+                os.makedirs(simpai_parent, exist_ok=True)
+                os.makedirs(eff_simpai, exist_ok=True)
+                try:
+                    with open(bundle_in_prog, "w", encoding="utf-8") as bf:
+                        bf.write("1")
+                except OSError:
+                    pass
+                src_bundle = (
+                    prepulled_bundle
+                    if (prepulled_bundle and os.path.isfile(prepulled_bundle))
+                    else _pull_runtime_cache_tar_to_tmp(bundle_path, tmp_bundle)
+                )
+                wheels_unpack_fut = None
+                wheels_unpack_cand = f"/tmp/easycolab_simpai_wheels_unpack_{os.getpid()}_{run_uid}"
+                try:
+                    if prepulled_wheels and os.path.isfile(prepulled_wheels) and supports_prepulled_w_dir:
+                        shutil.rmtree(wheels_unpack_cand, ignore_errors=True)
+                        os.makedirs(wheels_unpack_cand, exist_ok=True)
+                        with ThreadPoolExecutor(max_workers=2) as unpack_pool:
+                            bundle_unpack_fut = unpack_pool.submit(_extract_tgz, src_bundle, simpai_parent)
+                            wheels_unpack_fut = unpack_pool.submit(_extract_tgz, prepulled_wheels, wheels_unpack_cand)
+                            bundle_rc = int(bundle_unpack_fut.result() or 0)
+                            wheels_rc = int(wheels_unpack_fut.result() or 0)
+                        if wheels_rc == 0 and any(
+                            fn.endswith(".whl")
+                            and not os.path.islink(os.path.join(wheels_unpack_cand, fn))
+                            and os.path.isfile(os.path.join(wheels_unpack_cand, fn))
+                            for fn in os.listdir(wheels_unpack_cand)
+                        ):
+                            preunpacked_wheels_dir = wheels_unpack_cand
+                            if prepulled_wheels != wheels_tar and os.path.exists(prepulled_wheels):
+                                try:
+                                    os.remove(prepulled_wheels)
+                                except OSError:
+                                    pass
+                            prepulled_wheels = ""
+                        else:
+                            shutil.rmtree(wheels_unpack_cand, ignore_errors=True)
+                    else:
+                        bundle_rc = _extract_tgz(src_bundle, simpai_parent)
+                finally:
+                    if src_bundle != bundle_path and os.path.exists(src_bundle):
+                        try:
+                            os.remove(src_bundle)
+                        except OSError:
+                            pass
+                    prepulled_bundle = ""
+                if bundle_rc == 0 and os.path.isfile(os.path.join(eff_simpai, "entry_without_update.py")):
+                    restored_bundle = True
+                    try:
+                        with open(bundle_ready_marker, "w", encoding="utf-8") as rmf:
+                            rmf.write(str(int(time.time())))
+                        if os.path.exists(bundle_in_prog):
+                            os.remove(bundle_in_prog)
+                    except OSError:
+                        pass
+                else:
+                    shutil.rmtree(eff_simpai, ignore_errors=True)
+            if not restored_bundle:
+                if os.path.exists(eff_simpai):
+                    shutil.rmtree(eff_simpai, ignore_errors=True)
+                COMFYUI_STATE["progress"] = 0.28
+                COMFYUI_STATE["status_message"] = "正在从 GitHub 克隆 SimpAI Studio 主仓库..."
+                subprocess.run(
+                    ["git", "clone", "--depth", "1", "https://github.com/Windecay/SimpAI_Studio.git", eff_simpai],
+                    check=True,
+                )
+                _merge_allinone_unique_nodes_into_simpai(eff_simpai, drive_parent)
+                try:
+                    with open(bundle_ready_marker, "w", encoding="utf-8") as rmf:
+                        rmf.write(str(int(time.time())))
+                except OSError:
+                    pass
+
+        if _cancelled():
+            return False, "已取消启动（工作区已切换）"
+
+        COMFYUI_STATE["progress"] = 0.42
+        COMFYUI_STATE["status_message"] = "正在恢复 SimpAI 用户身份与画布/图库数据库快照..."
+        if not state_already_present:
+            restore_kwargs: Dict[str, Any] = {
+                "simpai_root": eff_simpai,
+                "persist_root": eff_persist,
+                "state_root": eff_state,
+                "models_root": eff_models,
+                "simpleai_vip_dir": eff_vip,
+            }
+            try:
+                r_params = inspect.signature(_restore_simpai_state_from_drive).parameters
+                if prepulled_state and (
+                    "prepulled_state_tar" in r_params
+                    or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in r_params.values())
+                ):
+                    restore_kwargs["prepulled_state_tar"] = prepulled_state
+                    prepulled_state = ""
+            except (TypeError, ValueError):
+                pass
+            _restore_simpai_state_from_drive(**restore_kwargs)
+
+        if _cancelled():
+            return False, "已取消启动（工作区已切换）"
+
+        COMFYUI_STATE["progress"] = 0.56
+        COMFYUI_STATE["status_message"] = "正在构建隔离运行环境 (/content/simpai_venv)..."
+        if preunpacked_wheels_dir and supports_prepulled_w_dir:
+            pw_dir_arg = preunpacked_wheels_dir
+            preunpacked_wheels_dir = ""
+            venv_python = _ensure_simpai_venv_and_deps(eff_simpai, eff_persist, eff_venv, prepulled_wheels_dir=pw_dir_arg)
+        elif supports_prepulled_w:
+            pw_arg = prepulled_wheels
+            prepulled_wheels = ""
+            venv_python = _ensure_simpai_venv_and_deps(eff_simpai, eff_persist, eff_venv, prepulled_wheels_tar=pw_arg)
+        else:
+            venv_python = _ensure_simpai_venv_and_deps(eff_simpai, eff_persist, eff_venv)
+    finally:
+        for leftover, orig_p in (
+            (prepulled_bundle, bundle_path),
+            (prepulled_state, state_tar),
+            (prepulled_wheels, wheels_tar),
+        ):
+            if leftover and leftover != orig_p and os.path.exists(leftover):
+                try:
+                    os.remove(leftover)
+                except OSError:
+                    pass
+        if preunpacked_wheels_dir and os.path.isdir(preunpacked_wheels_dir):
+            shutil.rmtree(preunpacked_wheels_dir, ignore_errors=True)
+
+    if _cancelled():
+        return False, "已取消启动（工作区已切换）"
+
+    COMFYUI_STATE["progress"] = 0.68
+    COMFYUI_STATE["status_message"] = "正在挂载共享云盘权重、同步 89 套工作流并配置 SimpleModels..."
+    _prepare_simpai_workspace(
+        simpai_root=eff_simpai,
+        persist_root=eff_persist,
+        state_root=eff_state,
+        models_root=eff_models,
+        fast_models_root=fast_root,
+    )
+
+    COMFYUI_STATE["progress"] = 0.78
+    COMFYUI_STATE["status_message"] = "正在拉起 SimpAI Studio 与并行内置 ComfyUI 引擎..."
+    def_simpai_port = int(globals().get("SIMPAI_BACKEND") or 28186)
+    def_simpai_comfy_port = int(globals().get("SIMPAI_COMFY_BACKEND") or 8187)
+
+    def _call_release_ports(wait_sec: float) -> bool:
+        release_fn = _ensure_simpai_ports_released
+        try:
+            rel_params = inspect.signature(release_fn).parameters
+            if "simpai_venv_dir" in rel_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in rel_params.values()
+            ):
+                return bool(release_fn(wait_s=wait_sec, simpai_venv_dir=eff_venv))
+        except (TypeError, ValueError):
+            pass
+        return bool(release_fn(wait_s=wait_sec))
+
+    _call_release_ports(10.0)
+
+    # Resolve clean backend ports (auto-fallback + nginx reload if default port is pinned by D-state ghost thread)
+    fb_fn = globals().get("_ensure_backend_port_with_nginx_fallback")
+    if callable(fb_fn):
+        simpai_port, _ = fb_fn("SimpAI", int(globals().get("SIMPAI_INGRESS") or 8186), def_simpai_port)
+        simpai_comfy_port, _ = fb_fn(
+            "SimpAI ComfyD",
+            int(globals().get("SIMPAI_COMFY_INGRESS") or 8191),
+            def_simpai_comfy_port,
+            exclude=(simpai_port,),
+        )
+    else:
+        simpai_port = def_simpai_port
+        simpai_comfy_port = def_simpai_comfy_port
+
+    patch_fn = globals().get("_patch_simpai_launch_location_bug")
+    if callable(patch_fn):
+        patch_fn(eff_simpai)
+    patch_out_fn = globals().get("_patch_simpai_allowed_outputs_paths")
+    if callable(patch_out_fn):
+        patch_out_fn(eff_simpai)
+    patch_fast_fn = globals().get("_patch_simpai_fast_disk_detection")
+    if callable(patch_fast_fn):
+        patch_fast_fn(eff_simpai)
+    patch_promote_fn = globals().get("_patch_comfy_fast_disk_auto_promote")
+    if callable(patch_promote_fn):
+        patch_promote_fn(os.path.join(eff_simpai, "comfy"))
+    patch_input_symlink_fn = globals().get("_patch_comfy_trusted_input_symlinks")
+    if callable(patch_input_symlink_fn):
+        patch_input_symlink_fn(os.path.join(eff_simpai, "comfy"))
+    patch_pe_fn = globals().get("_patch_simpai_high_vram_pe_residency")
+    if callable(patch_pe_fn):
+        patch_pe_fn(eff_simpai)
+    patch_reuse_fn = globals().get("_patch_simpai_port_reuseaddr")
+    if callable(patch_reuse_fn):
+        patch_reuse_fn(eff_simpai)
+    patch_ui_fn = globals().get("_patch_simpai_ui_stability")
+    if callable(patch_ui_fn):
+        patch_ui_fn(eff_simpai)
+    patch_hb_fn = globals().get("_patch_simpai_progress_heartbeat")
+    if callable(patch_hb_fn):
+        patch_hb_fn(eff_simpai)
+    patch_modelinfo_fn = globals().get("_patch_simpai_modelinfo_perf")
+    if callable(patch_modelinfo_fn):
+        patch_modelinfo_fn(eff_simpai, venv_python=venv_python, simpai_venv_dir=eff_venv)
+    patch_high_ram_fn = globals().get("_patch_simpai_comfyd_high_ram")
+    if callable(patch_high_ram_fn):
+        patch_high_ram_fn(venv_python=venv_python, simpai_venv_dir=eff_venv)
+    constraints_file = _ensure_simpai_pip_constraints_file(venv_python)
+    simpai_env = dict(os.environ)
+    _apply_simpai_path_env(simpai_env, eff_state, eff_models, persist_root=eff_persist)
+    pe_policy_fn = globals().get("_should_simpai_keep_pe_resident")
+    keep_pe_loaded, always_high_vram = pe_policy_fn() if callable(pe_policy_fn) else (False, False)
+    normal_vram_fn = globals().get("_should_simpai_use_normal_vram")
+    use_normal_vram = bool(normal_vram_fn() if callable(normal_vram_fn) else False) and not always_high_vram
+    simpai_env["EASYCOLAB_SIMPAI_KEEP_PE_LOADED"] = "1" if keep_pe_loaded else "0"
+    high_ram_policy_fn = globals().get("_should_simpai_enable_high_ram")
+    simpai_env["EASYCOLAB_SIMPAI_HIGH_RAM"] = (
+        "1" if (callable(high_ram_policy_fn) and high_ram_policy_fn()) else "0"
+    )
+    if simpai_comfy_port != def_simpai_comfy_port:
+        simpai_env["EASYCOLAB_SIMPAI_COMFY_PORT"] = str(simpai_comfy_port)
+    else:
+        simpai_env.pop("EASYCOLAB_SIMPAI_COMFY_PORT", None)
+    simpai_env["EASYCOLAB_FAST_CACHE_ROOT"] = fast_root
+    simpai_env["EASYCOLAB_FAST_DISK_PREFIXES"] = f"{fast_root}{os.pathsep}/dev/shm"
+    simpai_env["INDEX_URL"] = "https://pypi.org/simple"
+    simpai_env["EXTRA_INDEX_URL"] = ""
+    simpai_env["SIMPAI_SKIP_LLAMA_CPP_RUNTIME"] = "1"
+    simpai_env["SIMPAI_SKIP_TIPO_KGEN"] = "1"
+    simpai_env["USE_TF"] = "0"
+    simpai_env["TRANSFORMERS_NO_TF"] = "1"
+    if constraints_file:
+        simpai_env["PIP_CONSTRAINT"] = constraints_file
+    else:
+        simpai_env.pop("PIP_CONSTRAINT", None)
+    simpai_env["PYTHONUNBUFFERED"] = "1"
+    simpai_env.pop("PIP_REQUIRE_VIRTUALENV", None)
+    sdxl_ann = os.path.join(drive_parent, "EasyColab_ComfyUI", "models", "annotators")
+    simpai_env["AUX_ANNOTATOR_CKPTS_PATH"] = sdxl_ann if os.path.isdir(sdxl_ann) else os.path.join(eff_persist, "models", "annotators")
+
+    def _build_simpai_cmd(bind_port: int) -> List[str]:
+        simpai_cmd = [
+            venv_python, "-s", os.path.join(eff_simpai, "entry_without_update.py"),
+            "--listen", "127.0.0.1",
+            "--port", str(bind_port),
+            "--userhome-path", os.path.join(eff_state, "users"),
+            "--models-root", eff_models,
+            "--temp-path", os.path.join(eff_state, "gradio_tmp"),
+            "--preset", "Qwen2.1-Edit",
+            "--location", "US",
+            "--language", "cn",
+            "--disable-in-browser",
+        ]
+        if always_high_vram:
+            simpai_cmd.append("--always-high-vram")
+        elif use_normal_vram:
+            simpai_cmd.append("--always-normal-vram")
+        return simpai_cmd
+
+    if _cancelled():
+        return False, "已取消启动（工作区已切换）"
+
+    preflight_id_fn = globals().get("_ensure_simpai_identity_ready")
+    if callable(preflight_id_fn):
+        preflight_id_fn(
+            eff_simpai,
+            venv_python,
+            simpai_env,
+            os.path.join(eff_state, "users"),
+            simpleai_vip_dir=eff_vip,
+        )
+
+    simpai_log_path = str(globals().get("SIMPAI_PROC_LOG") or "/tmp/easycolab_simpai_proc.log")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    drift_detect_fn = globals().get("_detect_port_drift_text")
+
+    try:
+        main_ready = False
+        comfy_ready = False
+        for _launch_attempt in range(2):
+            try:
+                log_start_offset = os.path.getsize(simpai_log_path) if os.path.isfile(simpai_log_path) else 0
+            except OSError:
+                log_start_offset = 0
+
+            COMFYUI_STATE["local_port"] = simpai_port
+            COMFYUI_STATE["actual_simpai_main_port"] = simpai_port
+            COMFYUI_STATE["actual_simpai_comfy_port"] = simpai_comfy_port
+            simpai_cmd = _build_simpai_cmd(simpai_port)
+            simpai_proc = _spawn_logged_detached_proc(
+                simpai_cmd,
+                cwd=eff_simpai,
+                env=simpai_env,
+                log_path=simpai_log_path,
+                log_prefix="[SimpAI]",
+            )
+            COMFYUI_STATE["comfy_proc"] = simpai_proc
+
+            def _detect_simpai_port_drift_in_log() -> Optional[str]:
+                nonlocal log_start_offset
+                try:
+                    if not os.path.isfile(simpai_log_path):
+                        return None
+                    cur_sz = os.path.getsize(simpai_log_path)
+                    if cur_sz < log_start_offset:
+                        log_start_offset = 0
+                    if cur_sz <= log_start_offset:
+                        return None
+                    read_from = max(log_start_offset, cur_sz - 65536)
+                    with open(simpai_log_path, "r", encoding="utf-8", errors="ignore") as lf:
+                        lf.seek(read_from)
+                        tail_txt = lf.read(65536)
+                    if callable(drift_detect_fn):
+                        return drift_detect_fn(tail_txt, (simpai_port, simpai_comfy_port))
+                    for p_chk in (simpai_port, simpai_comfy_port):
+                        tok = f"端口 {p_chk} 被占用，自动切换到"
+                        if tok in tail_txt:
+                            return tok
+                except OSError:
+                    pass
+                return None
+
+            main_ready = False
+            comfy_ready = False
+            retry_after_drift = False
+            wait_deadline = time.time() + 300.0
+            last_touch = time.time()
+            while time.time() < wait_deadline:
+                if _cancelled():
+                    _stop_simpai_processes_and_ports()
+                    return False, "已取消启动（工作区已切换）"
+                now_w = time.time()
+                if (now_w - last_touch) >= 30.0:
+                    touch_activity()
+                    last_touch = now_w
+                if simpai_proc.poll() is not None:
+                    raise RuntimeError(f"SimpAI Studio 启动失败提前退出 (code={simpai_proc.returncode})，请查看右侧运行日志。")
+                drift_hit = _detect_simpai_port_drift_in_log()
+                if drift_hit:
+                    find_pids_fn = globals().get("_find_pids_holding_tcp_ports")
+                    holders = find_pids_fn((simpai_port, simpai_comfy_port)) if callable(find_pids_fn) else {}
+                    print(
+                        f"[SimpAI] ⚠️ 第 {_launch_attempt + 1}/2 次启动检测到端口漂移 ({drift_hit})，"
+                        f"占用 PID={holders}"
+                    )
+                    if _launch_attempt == 0:
+                        COMFYUI_STATE["status_message"] = "检测到旧进程端口残留，正在强力清理并重新拉起 SimpAI..."
+                        _stop_simpai_processes_and_ports()
+                        _call_release_ports(12.0)
+                        nginx_active_fn = globals().get("is_nginx_ingress_active")
+                        if callable(nginx_active_fn) and nginx_active_fn() and callable(fb_fn):
+                            # If default port is STILL pinned (e.g. D-state ghost) after cleanup, dynamically remap via nginx reload
+                            pick_fn = globals().get("_pick_free_loopback_port")
+                            upd_fn = globals().get("update_nginx_upstreams")
+                            if callable(pick_fn) and callable(upd_fn):
+                                if str(simpai_port) in drift_hit:
+                                    alt_m = pick_fn(simpai_port, exclude=(simpai_port, simpai_comfy_port))
+                                    if alt_m != simpai_port and upd_fn({int(globals().get("SIMPAI_INGRESS") or 8186): alt_m})[0]:
+                                        simpai_port = alt_m
+                                elif str(simpai_comfy_port) in drift_hit:
+                                    alt_c = pick_fn(simpai_comfy_port, exclude=(simpai_port, simpai_comfy_port))
+                                    if alt_c != simpai_comfy_port and upd_fn({int(globals().get("SIMPAI_COMFY_INGRESS") or 8191): alt_c})[0]:
+                                        simpai_comfy_port = alt_c
+                                        simpai_env["EASYCOLAB_SIMPAI_COMFY_PORT"] = str(simpai_comfy_port)
+                        time.sleep(1.0)
+                        retry_after_drift = True
+                        break
+                    raise RuntimeError(f"检测到 SimpAI 端口漂移 ({drift_hit})，旧进程未完全释放，已中止等待并准备清理重试。")
+                if not main_ready:
+                    try:
+                        with opener.open(f"http://127.0.0.1:{simpai_port}/", timeout=1.5) as r1:
+                            if r1.status in (200, 307, 401):
+                                main_ready = True
+                    except urllib.error.HTTPError as he:
+                        if he.code in (200, 307, 401):
+                            main_ready = True
+                    except Exception:
+                        pass
+                if not comfy_ready:
+                    for probe_ep in (
+                        f"http://127.0.0.1:{simpai_comfy_port}/simpai/health",
+                        f"http://127.0.0.1:{simpai_comfy_port}/system_stats",
+                    ):
+                        try:
+                            with opener.open(probe_ep, timeout=1.5) as r2:
+                                if r2.status == 200:
+                                    comfy_ready = True
+                                    break
+                        except Exception:
+                            pass
+                if main_ready and comfy_ready:
+                    break
+                time.sleep(0.5)
+
+            if retry_after_drift:
+                continue
+            if not main_ready or not comfy_ready:
+                raise RuntimeError(f"等待 SimpAI 端口就绪超时 (main={main_ready}, comfyd={comfy_ready})，请查看运行日志。")
+            break
+
+        if _cancelled():
+            _stop_simpai_processes_and_ports()
+            return False, "已取消启动（工作区已切换）"
+
+        # 首次启动会生成 users/<did>/，在标记 is_running=True 前完成 outputs -> Drive 软链与 comfyd_inputs 同步
+        users_dir_post = os.path.join(eff_state, "users")
+        _wire_simpai_outputs_symlinks(users_dir_post, eff_persist)
+        sync_in_fn = globals().get("_sync_simpai_user_comfyd_inputs")
+        if callable(sync_in_fn):
+            local_comfy_in = os.path.join(eff_simpai, "comfy", "input")
+            has_local_in = False
+            if os.path.isdir(local_comfy_in):
+                try:
+                    has_local_in = any(not fn.startswith(".") for fn in os.listdir(local_comfy_in))
+                except OSError:
+                    has_local_in = False
+            in_src = local_comfy_in if has_local_in else os.path.join(drive_parent, "EasyColab_AllInOne", "input")
+            sync_in_fn(in_src, users_dir_post)
+
+        COMFYUI_STATE["progress"] = 0.92
+        COMFYUI_STATE["status_message"] = "SimpAI 主界面与内置 ComfyUI 均已就绪，正在并行建立双通道高速隧道..."
+
+        def _start_staggered_comfy_tunnel():
+            time.sleep(0.6)
+            return _start_comfy_public_tunnel(SIMPAI_COMFY_INGRESS)
+
+        def _kill_tunnel_tuple(t_obj: Any, t_proc: Any) -> None:
+            if t_obj is not None:
+                try:
+                    t_obj.kill()
+                except Exception:
+                    pass
+            if t_proc is not None:
+                term_pg = globals().get("_terminate_proc_group")
+                if callable(term_pg):
+                    term_pg(t_proc, wait_s=3.0)
+                else:
+                    try:
+                        t_proc.terminate()
+                        t_proc.wait(timeout=3.0)
+                    except Exception:
+                        try:
+                            t_proc.kill()
+                        except Exception:
+                            pass
+
+        def _cleanup_future_tunnel(fut):
+            try:
+                if not fut.cancelled() and fut.exception() is None:
+                    _, c_to, c_tp = fut.result()
+                    _kill_tunnel_tuple(c_to, c_tp)
+            except Exception:
+                pass
+
+        with ThreadPoolExecutor(max_workers=2) as tun_pool:
+            main_tun_fut = tun_pool.submit(_start_comfy_public_tunnel, SIMPAI_INGRESS)
+            comfy_tun_fut = tun_pool.submit(_start_staggered_comfy_tunnel)
+            try:
+                pub_url, tunnel_obj, tunnel_proc = main_tun_fut.result()
+            except BaseException:
+                # Attach done-callback so late-completing comfy_tun_fut is ALWAYS cleaned up and never leaks
+                comfy_tun_fut.add_done_callback(_cleanup_future_tunnel)
+                try:
+                    _, c_to, c_tp = comfy_tun_fut.result(timeout=2.0)
+                    _kill_tunnel_tuple(c_to, c_tp)
+                except Exception:
+                    pass
+                raise
+
+            if _cancelled():
+                _kill_tunnel_tuple(tunnel_obj, tunnel_proc)
+                comfy_tun_fut.add_done_callback(_cleanup_future_tunnel)
+                _stop_simpai_processes_and_ports()
+                return False, "已取消启动（工作区已切换）"
+
+            COMFYUI_STATE["tunnel_obj"] = tunnel_obj
+            COMFYUI_STATE["tunnel_proc"] = tunnel_proc
+            COMFYUI_STATE["public_url"] = pub_url
+
+            try:
+                comfy_pub_url, comfy_tunnel_obj, comfy_tunnel_proc = comfy_tun_fut.result()
+            except Exception as comfy_ex:
+                print(f"[SimpAI] ⚠️ 内置 ComfyUI 辅助隧道 ({SIMPAI_COMFY_INGRESS}) 建立失败，已降级保持主界面 ({SIMPAI_INGRESS}) 在线: {comfy_ex}")
+                comfy_pub_url, comfy_tunnel_obj, comfy_tunnel_proc = "", None, None
+
+            if _cancelled():
+                _kill_tunnel_tuple(tunnel_obj, tunnel_proc)
+                _kill_tunnel_tuple(comfy_tunnel_obj, comfy_tunnel_proc)
+                _stop_simpai_processes_and_ports()
+                return False, "已取消启动（工作区已切换）"
+
+            SIMPAI_STATE["comfy_tunnel_obj"] = comfy_tunnel_obj
+            SIMPAI_STATE["comfy_tunnel_proc"] = comfy_tunnel_proc
+            SIMPAI_STATE["comfy_public_url"] = comfy_pub_url
+
+        _SIMPAI_COMFYD_FAIL_STREAK = 0
+        COMFYUI_STATE["simpai_comfy_ready"] = bool(comfy_ready)
+        COMFYUI_STATE["is_running"] = True
+        COMFYUI_STATE["is_switching"] = False
+        COMFYUI_STATE["progress"] = 1.0
+        bump_st = globals().get("_bump_workspace_status_seq")
+        if callable(bump_st):
+            bump_st()
+    except BaseException:
+        _stop_simpai_processes_and_ports()
+        if not _cancelled():
+            COMFYUI_STATE["public_url"] = ""
+            COMFYUI_STATE["is_running"] = False
+            COMFYUI_STATE["simpai_comfy_ready"] = False
+        raise
+
+    try:
+        with open(_COMFY_STATE_FILE, "w", encoding="utf-8") as sf:
+            json.dump(
+                {
+                    "public_url": pub_url,
+                    "simpai_comfy_url": comfy_pub_url,
+                    "port": simpai_port,
+                    "comfy_port": simpai_comfy_port,
+                    "profile": "simpai",
+                },
+                sf,
+            )
+    except Exception:
+        pass
+
+    _COMFY_STATUS_CACHE["ts"] = 0.0
+    (cn_count, m_count, _), _ = _scan_comfyui_counts_and_outputs()
+    ok_msg = f"SimpAI 全能工作台已就绪（{label} · 节点 {cn_count} 个 · 权重 {m_count} 个）"
+    COMFYUI_STATE["status_message"] = ok_msg
+    print(f"[SimpAI] 主界面隧道: {pub_url} | 内置 ComfyUI 隧道: {comfy_pub_url}")
+
+    if os.environ.get("EASYCOLAB_DISABLE_BG_DRIVE_SYNC") != "1":
         if not _COMFY_BG_SYNC_STARTED:
             _COMFY_BG_SYNC_STARTED = True
             threading.Thread(target=_comfyui_periodic_drive_sync_loop, daemon=True).start()
+    return True, ok_msg
 
-        return True, ok_msg
+
+def start_comfyui_core(
+    unload_existing: bool = False,
+    force_restart: bool = False,
+    profile: Optional[str] = None,
+    prewarm_model: bool = False,
+    _preclaimed: bool = False,
+    prewarm_groups: Any = None,
+    _start_seq: Optional[int] = None,
+) -> Tuple[bool, str]:
+    global _COMFY_BG_SYNC_STARTED, _ACTIVE_START_SEQ
+    import contextlib
+    touch_activity()
+    cur_profile = _get_active_comfy_profile()
+    my_seq = _start_seq
+    claim_lock = globals().get("_ASYNC_CLAIM_LOCK")
+    if not _preclaimed:
+        with (claim_lock if claim_lock is not None else contextlib.nullcontext()):
+            if COMFYUI_STATE["is_starting"] and my_seq is None:
+                return True, "ComfyUI 正在部署启动中，请稍候..."
+            COMFYUI_STATE["is_starting"] = True
+        if my_seq is None:
+            bump_fn = globals().get("_bump_workspace_switch_seq")
+            t_prof = _normalize_comfy_profile(profile) if profile is not None else cur_profile
+            if callable(bump_fn):
+                my_seq = bump_fn(target_profile=t_prof, switching=(t_prof != cur_profile), claim_start=True)
+    else:
+        COMFYUI_STATE["is_starting"] = True
+
+    def _cancelled(expected_prof: Optional[str] = None) -> bool:
+        stale_fn = globals().get("_is_start_seq_stale")
+        if callable(stale_fn):
+            return bool(stale_fn(my_seq, expected_profile=expected_prof))
+        if expected_prof is not None:
+            return _get_active_comfy_profile() != expected_prof
+        return False
+
+    comfy_proc = None
+    tunnel_obj = None
+    tunnel_proc = None
+    try:
+        comfy_lock = globals().get("COMFYUI_LOCK")
+        with (comfy_lock if comfy_lock is not None else contextlib.nullcontext()):
+            if _cancelled():
+                return False, "已取消启动（工作区已切换）"
+            if not _preclaimed:
+                _try_adopt_running_comfyui()
+            cur_profile = _get_active_comfy_profile()
+            target_profile = _normalize_comfy_profile(profile) if profile is not None else cur_profile
+            profile_changed = (target_profile != cur_profile)
+            if COMFYUI_STATE["is_running"] and COMFYUI_STATE.get("public_url") and not force_restart and not profile_changed:
+                return True, f"ComfyUI 已在运行: {COMFYUI_STATE['public_url']}"
+
+            def _is_active_non_ghost_port(p: int) -> bool:
+                act_fn = globals().get("_is_loopback_port_actively_open")
+                if callable(act_fn):
+                    return bool(act_fn(p))
+                port_open_fn = globals().get("_is_loopback_port_open")
+                if not callable(port_open_fn) or not port_open_fn(p):
+                    return False
+                cls_fn = globals().get("_classify_port_holders")
+                if callable(cls_fn):
+                    try:
+                        info = cls_fn((int(p),)).get(int(p)) or {}
+                        if info.get("d_state_pids") and not info.get("killable_pids"):
+                            return False
+                    except Exception:
+                        pass
+                return True
+
+            engine_ports = {
+                int(globals().get("COMFY_BACKEND") or 28188),
+                int(globals().get("SIMPAI_BACKEND") or 28186),
+                int(globals().get("SIMPAI_COMFY_BACKEND") or 8187),
+                int(globals().get("FORGE_BACKEND") or 27861),
+            }
+            for _pk in ("local_port", "actual_simpai_main_port", "actual_simpai_comfy_port", "actual_forge_port"):
+                _pv = COMFYUI_STATE.get(_pk)
+                if _pv:
+                    engine_ports.add(int(_pv))
+            other_engine_alive = any(_is_active_non_ghost_port(p) for p in sorted(engine_ports))
+            if force_restart or profile_changed or COMFYUI_STATE["is_running"] or other_engine_alive:
+                COMFYUI_STATE["is_switching"] = True
+                bump_st = globals().get("_bump_workspace_status_seq")
+                if callable(bump_st):
+                    bump_st()
+                stop_comfyui_core(
+                    sync_before_stop=(os.environ.get("EASYCOLAB_DISABLE_BG_DRIVE_SYNC") != "1"),
+                    _clear_starting=False,
+                    sync_timeout_s=15.0,
+                    flush_wait_s=5.0,
+                    _bump_seq=False,
+                    _sync_profile=cur_profile,
+                )
+
+            if _cancelled():
+                return False, "已取消启动（工作区已切换）"
+
+            if profile_changed:
+                set_comfyui_profile_core(target_profile)
+                cur_profile = target_profile
+                _COMFY_STATUS_CACHE["ts"] = 0.0
+
+            # Transition (old workspace teardown + profile switch) complete; expose live boot progress now.
+            with (claim_lock if claim_lock is not None else contextlib.nullcontext()):
+                cur_sw_seq = int(globals().get("_WORKSPACE_SWITCH_SEQ") or 0)
+                if my_seq is None or cur_sw_seq == 0 or my_seq == cur_sw_seq:
+                    COMFYUI_STATE["is_switching"] = False
+                bump_locked = globals().get("_bump_status_seq_locked")
+                if callable(bump_locked):
+                    bump_locked()
+
+            resolved_prewarm_groups: Optional[List[str]] = None
+            if cur_profile == "allinone":
+                norm_grp_fn = globals().get("_normalize_allinone_prewarm_groups")
+                raw_pg = prewarm_groups
+                if raw_pg is None:
+                    env_pg = os.environ.get("EASYCOLAB_PREWARM_GROUPS")
+                    if env_pg is not None and env_pg.strip() != "":
+                        raw_pg = env_pg
+                if raw_pg is not None:
+                    resolved_prewarm_groups = norm_grp_fn(raw_pg) if callable(norm_grp_fn) else list(raw_pg)
+                    COMFYUI_STATE["prewarm_groups"] = list(resolved_prewarm_groups)
+                elif not isinstance(COMFYUI_STATE.get("prewarm_groups"), (list, tuple)):
+                    COMFYUI_STATE["prewarm_groups"] = ["qwen21"]
+
+            COMFYUI_STATE["progress"] = 0.06
+            COMFYUI_STATE["status_message"] = "正在初始化 ComfyUI 环境与 Google Drive 持久化目录..."
+
+            if unload_existing:
+                COMFYUI_STATE["status_message"] = "正在释放现有常驻模型显存，为 ComfyUI 腾出完整 96GB 空间..."
+                unload_model_from_vram_core("all")
+
+            comfy_root, persist_root, mode, label, is_drive = _resolve_comfyui_paths_safe(cur_profile)
+            if cur_profile == "simpai":
+                return _start_simpai_studio_core(
+                    comfy_root,
+                    persist_root,
+                    mode,
+                    label,
+                    is_drive,
+                    prewarm_model=prewarm_model,
+                    _start_seq=my_seq,
+                )
+            COMFYUI_STATE["local_port"] = COMFY_BACKEND
+            fast_paths_yaml = _ensure_comfyui_fast_cache_extra_paths()
+
+            # 1. 若为 rclone 云盘同步模式且本实例首次拉起，先从 Google Drive 高速拉取已持久化的节点、模型与工作流（包含 fast_model_mirrors.json 与 models/*）
+            pull_flag = "/tmp/.easycolab_comfy_drive_pulled" if cur_profile == "sdxl" else f"/tmp/.easycolab_comfy_drive_pulled_{cur_profile}"
+            remote_persist = _drive_remote_target_for_path(persist_root) or "easycolab_gdrive:EasyColab_Drive/EasyColab_ComfyUI"
+            if mode == "rclone_drive_sync" and _has_rclone_drive_remote() and not os.path.exists(pull_flag):
+                COMFYUI_STATE["progress"] = 0.14
+                COMFYUI_STATE["status_message"] = "正在从 Google Drive 恢复历史持久化的 ComfyUI 节点、模型与工作流..."
+                print("[ComfyUI] 正在从 Google Drive 同步已保存的节点、模型与工作流...")
+                os.makedirs(persist_root, exist_ok=True)
+                subprocess.run(
+                    _rclone_comfy_copy_cmd(
+                        remote_persist,
+                        persist_root,
+                    ),
+                    check=False,
+                )
+                with open(pull_flag, "w") as pf:
+                    pf.write("1")
+
+            def _trigger_start_prewarm():
+                if cur_profile == "allinone" and resolved_prewarm_groups is not None:
+                    _start_prewarm_profile_models_async(
+                        cur_profile,
+                        persist_root,
+                        prewarm_groups=resolved_prewarm_groups,
+                    )
+                else:
+                    _start_prewarm_profile_models_async(cur_profile, persist_root)
+
+            if prewarm_model:
+                _trigger_start_prewarm()
+
+            import inspect
+            from concurrent.futures import ThreadPoolExecutor
+
+            cache_dir = os.path.join(persist_root, ".runtime_cache")
+            resolve_arc_fn = globals().get("_resolve_archive_path")
+            bundle_path = (
+                resolve_arc_fn(cache_dir, "comfy_bundle_v1")
+                if callable(resolve_arc_fn)
+                else os.path.join(cache_dir, "comfy_bundle_v1.tar.gz")
+            )
+            py_tag = f"py{sys.version_info.major}{sys.version_info.minor}"
+            wheels_tar = (
+                resolve_arc_fn(cache_dir, f"comfy_wheels_{py_tag}_v1")
+                if callable(resolve_arc_fn)
+                else os.path.join(cache_dir, f"comfy_wheels_{py_tag}_v1.tar.gz")
+            )
+            wheels_sig = os.path.join(cache_dir, f"comfy_wheels_{py_tag}_v1.sha256")
+            stamp_file = (
+                "/tmp/.easycolab_comfy_node_reqs.sha256"
+                if cur_profile == "sdxl"
+                else f"/tmp/.easycolab_comfy_node_reqs_{cur_profile}.sha256"
+            )
+
+            need_bundle = (not os.path.exists(os.path.join(comfy_root, "main.py"))) and os.path.isfile(bundle_path)
+            need_wheels = False
+            if os.path.isfile(wheels_tar):
+                need_wheels = True
+                if os.path.isfile(wheels_sig) and os.path.isfile(stamp_file):
+                    try:
+                        with open(wheels_sig, "r", encoding="utf-8") as sf1, open(stamp_file, "r", encoding="utf-8") as sf2:
+                            sig_txt = sf1.read().strip()
+                            if sig_txt and sig_txt == sf2.read().strip():
+                                need_wheels = False
+                    except OSError:
+                        pass
+
+            import uuid
+            run_uid = uuid.uuid4().hex[:8]
+            tmp_pull_dir = f"/tmp/easycolab_pull_{cur_profile}_{os.getpid()}_{run_uid}"
+            os.makedirs(tmp_pull_dir, exist_ok=True)
+            tmp_bundle_pull = os.path.join(tmp_pull_dir, f"easycolab_pull_{os.path.basename(bundle_path)}")
+            tmp_wheels_pull = os.path.join(tmp_pull_dir, f"easycolab_pull_{os.path.basename(wheels_tar)}")
+            pull_fn = globals().get("_pull_runtime_cache_tar_to_tmp")
+            prepulled_bundle = ""
+            prepulled_wheels = ""
+            preunpacked_wheels_dir = ""
+
+            try:
+                if need_bundle and need_wheels and callable(pull_fn):
+                    with ThreadPoolExecutor(max_workers=2) as pull_pool:
+                        bundle_fut = pull_pool.submit(pull_fn, bundle_path, tmp_bundle_pull)
+                        wheels_fut = pull_pool.submit(pull_fn, wheels_tar, tmp_wheels_pull)
+                        try:
+                            prepulled_bundle = bundle_fut.result() or ""
+                        except Exception:
+                            prepulled_bundle = ""
+                        try:
+                            prepulled_wheels = wheels_fut.result() or ""
+                        except Exception:
+                            prepulled_wheels = ""
+
+                try:
+                    req_params = inspect.signature(_install_persisted_custom_node_requirements).parameters
+                    req_has_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in req_params.values())
+                    supports_prepulled_w_dir = "prepulled_wheels_dir" in req_params or req_has_kw
+                    supports_prepulled_w_tar = "prepulled_wheels_tar" in req_params or req_has_kw
+                except (TypeError, ValueError):
+                    supports_prepulled_w_dir = False
+                    supports_prepulled_w_tar = False
+
+                fast_ext_fn = globals().get("_fast_extract_archive") or globals().get("_fast_extract_tar_gz")
+
+                def _extract_bundle_fast(tar_p: str, dst_p: str) -> int:
+                    if callable(fast_ext_fn):
+                        return int(fast_ext_fn(tar_p, dst_p) or 0)
+                    os.makedirs(dst_p, exist_ok=True)
+                    return int(subprocess.run(["tar", "-xzf", tar_p, "-C", dst_p], check=False).returncode or 0)
+
+                # 2. 克隆或检查 ComfyUI 主程序 (优先从云盘极速快照秒级恢复，缺失时回退官方 git clone)
+                if not os.path.exists(os.path.join(comfy_root, "main.py")):
+                    if os.path.isdir(comfy_root):
+                        shutil.rmtree(comfy_root, ignore_errors=True)
+                    restored_from_bundle = False
+                    if os.path.isfile(bundle_path):
+                        COMFYUI_STATE["progress"] = 0.24
+                        COMFYUI_STATE["status_message"] = "正在从云盘极速快照恢复 ComfyUI 核心与全套插件..."
+                        print("[ComfyUI] 正在从云盘极速快照恢复 ComfyUI 核心与全套插件...")
+                        comfy_parent = os.path.dirname(os.path.abspath(comfy_root)) or "/content"
+                        os.makedirs(comfy_parent, exist_ok=True)
+                        src_bundle = (
+                            prepulled_bundle
+                            if (prepulled_bundle and os.path.isfile(prepulled_bundle))
+                            else (pull_fn(bundle_path, tmp_bundle_pull) if callable(pull_fn) else bundle_path)
+                        )
+                        wheels_unpack_cand = f"/tmp/easycolab_wheelhouse_{cur_profile}_{os.getpid()}_{run_uid}"
+                        bundle_rc = 1
+                        try:
+                            if prepulled_wheels and os.path.isfile(prepulled_wheels) and supports_prepulled_w_dir:
+                                shutil.rmtree(wheels_unpack_cand, ignore_errors=True)
+                                os.makedirs(wheels_unpack_cand, exist_ok=True)
+                                with ThreadPoolExecutor(max_workers=2) as unpack_pool:
+                                    bundle_unpack_fut = unpack_pool.submit(_extract_bundle_fast, src_bundle, comfy_parent)
+                                    wheels_unpack_fut = unpack_pool.submit(_extract_bundle_fast, prepulled_wheels, wheels_unpack_cand)
+                                    bundle_rc = int(bundle_unpack_fut.result() or 0)
+                                    wheels_rc = int(wheels_unpack_fut.result() or 0)
+                                if wheels_rc == 0 and any(
+                                    fn.lower().endswith(".whl")
+                                    and not os.path.islink(os.path.join(wheels_unpack_cand, fn))
+                                    and os.path.isfile(os.path.join(wheels_unpack_cand, fn))
+                                    for fn in os.listdir(wheels_unpack_cand)
+                                ):
+                                    preunpacked_wheels_dir = wheels_unpack_cand
+                                    if prepulled_wheels != wheels_tar and os.path.exists(prepulled_wheels):
+                                        try:
+                                            os.remove(prepulled_wheels)
+                                        except OSError:
+                                            pass
+                                    prepulled_wheels = ""
+                                else:
+                                    shutil.rmtree(wheels_unpack_cand, ignore_errors=True)
+                            else:
+                                bundle_rc = _extract_bundle_fast(src_bundle, comfy_parent)
+                        finally:
+                            if src_bundle != bundle_path and os.path.exists(src_bundle):
+                                try:
+                                    os.remove(src_bundle)
+                                except OSError:
+                                    pass
+                            prepulled_bundle = ""
+                        if bundle_rc == 0 and os.path.exists(os.path.join(comfy_root, "main.py")):
+                            restored_from_bundle = True
+                        else:
+                            print(f"[ComfyUI] ⚠️ 云盘快照解压未完整恢复 (rc={bundle_rc})，回退至标准克隆路径...")
+                            shutil.rmtree(comfy_root, ignore_errors=True)
+
+                    if not restored_from_bundle:
+                        if os.path.exists(comfy_root):
+                            shutil.rmtree(comfy_root, ignore_errors=True)
+                        COMFYUI_STATE["progress"] = 0.24
+                        COMFYUI_STATE["status_message"] = "正在克隆官方最新 ComfyUI 核心引擎..."
+                        print("[ComfyUI] 正在克隆官方最新 ComfyUI 仓库...")
+                        subprocess.run(
+                            ["git", "clone", "--depth", "1", "https://github.com/comfyanonymous/ComfyUI.git", comfy_root],
+                            check=True,
+                        )
+                        COMFYUI_STATE["progress"] = 0.36
+                        COMFYUI_STATE["status_message"] = "正在安装 ComfyUI 核心依赖（保留当前 G4 Blackwell CUDA PyTorch）..."
+                        _install_fresh_comfyui_core_requirements(comfy_root)
+
+                if _cancelled(cur_profile):
+                    return False, "已取消启动（工作区已切换）"
+
+                # 3. 建立目录软链：models/*（及 input）指向持久化根目录；FUSE 挂载时将 user/output 拆分至本地高速 NVMe
+                COMFYUI_STATE["progress"] = 0.48
+                COMFYUI_STATE["status_message"] = f"正在建立 {label} 目录软链 (models / workflows / output)..."
+                _setup_comfyui_state_symlinks(comfy_root, persist_root)
+                if cur_profile == "h3":
+                    _sync_h3_gpu_tier_default_workflow(comfy_root, persist_root)
+                elif cur_profile in ("qwen21", "allinone"):
+                    _sync_qwen21_gpu_tier_default_workflow(comfy_root, persist_root)
+                    if cur_profile == "allinone":
+                        aio_sync_fn = globals().get("_sync_allinone_default_workflow")
+                        if callable(aio_sync_fn):
+                            aio_sync_fn(
+                                comfy_root,
+                                persist_root,
+                                prewarm_groups=resolved_prewarm_groups,
+                                _sync_qwen21=False,
+                            )
+                _ensure_comfyui_beginner_assets(comfy_root, persist_root)
+                _ensure_comfyui_extra_model_paths(comfy_root, persist_root=persist_root, profile=cur_profile)
+                # 仅保留用户个人及已下载的工作流，不再在启动时自动生成或重新注入原 App 预置示范工作流包。
+
+                # 4. 恢复已持久化的自定义节点（自动解压 custom_nodes_archives/* 并按 custom_nodes_manifest.json --depth 1 恢复），并预装 ComfyUI-Manager 与 VideoHelperSuite 视频核心节点
+                COMFYUI_STATE["progress"] = 0.58
+                COMFYUI_STATE["status_message"] = "正在恢复已持久化的自定义节点并配置 ComfyUI-Manager..."
+                cn_local = os.path.join(comfy_root, "custom_nodes")
+                cn_persist = os.path.join(persist_root, "custom_nodes")
+                os.makedirs(cn_local, exist_ok=True)
+                os.makedirs(os.path.join(persist_root, "custom_nodes_archives"), exist_ok=True)
+
+                _restore_custom_nodes_from_archives_and_manifest(cn_local, persist_root)
+
+                if not _is_rclone_fuse_mount() and os.path.isdir(cn_persist):
+                    for entry in sorted(os.listdir(cn_persist)):
+                        if entry.startswith(".") or entry in ("__pycache__", "easycolab_preset_helper"):
+                            continue
+                        src_p = os.path.join(cn_persist, entry)
+                        dst_p = os.path.join(cn_local, entry)
+                        if os.path.isdir(src_p) and not os.path.exists(dst_p):
+                            if shutil.which("rsync"):
+                                subprocess.run(["rsync", "-a", f"{src_p}/", f"{dst_p}/"], check=False)
+                            else:
+                                shutil.copytree(src_p, dst_p, dirs_exist_ok=True)
+
+                default_nodes = [
+                    ("ComfyUI-Manager", "https://github.com/ltdrdata/ComfyUI-Manager.git"),
+                    ("ComfyUI-VideoHelperSuite", "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git"),
+                ]
+                for node_dir_name, repo_url in default_nodes:
+                    target_node_dir = os.path.join(cn_local, node_dir_name)
+                    if not os.path.exists(target_node_dir):
+                        print(f"[ComfyUI] 正在预装核心插件 {node_dir_name}...")
+                        subprocess.run(["git", "clone", "--depth", "1", repo_url, target_node_dir], check=False)
+
+                _ensure_easycolab_comfy_preset_helper(comfy_root, persist_root)
+                _prune_disabled_custom_nodes(comfy_root, persist_root)
+                _ensure_comfyui_manager_tunnel_config(comfy_root, persist_root)
+                _link_comfyui_custom_node_model_dirs(comfy_root, persist_root)
+                _patch_comfyui_custom_nodes_runtime_compat(comfy_root)
+                patch_promote_fn = globals().get("_patch_comfy_fast_disk_auto_promote")
+                if callable(patch_promote_fn):
+                    patch_promote_fn(comfy_root)
+                patch_input_symlink_fn = globals().get("_patch_comfy_trusted_input_symlinks")
+                if callable(patch_input_symlink_fn):
+                    patch_input_symlink_fn(comfy_root)
+                if os.path.isfile(os.path.join(comfy_root, "comfy", "storage.py")):
+                    patch_fast_fn = globals().get("_patch_simpai_fast_disk_detection")
+                    if callable(patch_fast_fn):
+                        patch_fast_fn(comfy_root)
+
+                COMFYUI_STATE["progress"] = 0.70
+                COMFYUI_STATE["status_message"] = "正在检查并安装已保存自定义节点的 Python 依赖包..."
+                if preunpacked_wheels_dir and supports_prepulled_w_dir:
+                    pw_dir_arg = preunpacked_wheels_dir
+                    preunpacked_wheels_dir = ""
+                    _install_persisted_custom_node_requirements(comfy_root, prepulled_wheels_dir=pw_dir_arg)
+                elif prepulled_wheels and supports_prepulled_w_tar:
+                    pw_tar_arg = prepulled_wheels
+                    prepulled_wheels = ""
+                    _install_persisted_custom_node_requirements(comfy_root, prepulled_wheels_tar=pw_tar_arg)
+                else:
+                    _install_persisted_custom_node_requirements(comfy_root)
+            finally:
+                for leftover, orig_p in (
+                    (prepulled_bundle, bundle_path),
+                    (prepulled_wheels, wheels_tar),
+                ):
+                    if leftover and leftover != orig_p and os.path.exists(leftover):
+                        try:
+                            os.remove(leftover)
+                        except OSError:
+                            pass
+                if preunpacked_wheels_dir and os.path.isdir(preunpacked_wheels_dir):
+                    shutil.rmtree(preunpacked_wheels_dir, ignore_errors=True)
+                if tmp_pull_dir and os.path.isdir(tmp_pull_dir):
+                    shutil.rmtree(tmp_pull_dir, ignore_errors=True)
+            _ensure_comfyui_core_packages(comfy_root)
+            if cur_profile in ("qwen21", "allinone"):
+                try:
+                    _ensure_qwen21_prompt_optimizer_runtime(comfy_root)
+                except Exception as q_ex:
+                    print(f"[ComfyUI Qwen2.1] ⚠️ 提示词优化运行时检查跳过: {q_ex}")
+            if not os.path.exists(os.path.join(persist_root, "custom_nodes_manifest.json")):
+                _sync_custom_nodes_manifest_and_archives(cn_local, persist_root)
+
+            # 5. 启动 ComfyUI 服务进程 (loopback, 独立进程组, D 态端口冲突自动回退并热重载 nginx)
+            COMFYUI_STATE["progress"] = 0.80
+            COMFYUI_STATE["status_message"] = "正在拉起 ComfyUI 节点推理引擎 (本地后端)..."
+            def_port = int(COMFY_BACKEND)
+            _ensure_comfyui_port_released(def_port, wait_s=8.0)
+            fb_fn = globals().get("_ensure_backend_port_with_nginx_fallback")
+            if callable(fb_fn):
+                port, _ = fb_fn("ComfyUI", int(globals().get("COMFY_INGRESS") or 8188), def_port)
+            else:
+                port = def_port
+            COMFYUI_STATE["local_port"] = port
+
+            constraints_file = _ensure_runtime_pip_constraints_file()
+            comfy_env = dict(os.environ)
+            comfy_env["PIP_CONSTRAINT"] = constraints_file
+            fast_root_env = _resolve_comfy_fast_model_cache_root()
+            comfy_env["EASYCOLAB_FAST_CACHE_ROOT"] = fast_root_env
+            comfy_env["EASYCOLAB_FAST_DISK_PREFIXES"] = f"{fast_root_env}{os.pathsep}/dev/shm"
+            comfy_env["EASYCOLAB_TRUSTED_INPUT_REAL_DIRS"] = os.path.realpath(os.path.join(persist_root, "input"))
+            if cur_profile == "allinone":
+                comfy_env["AUX_ANNOTATOR_CKPTS_PATH"] = _resolve_allinone_special_model_dir(persist_root, "annotators")
+            else:
+                comfy_env["AUX_ANNOTATOR_CKPTS_PATH"] = os.path.join(persist_root, "models", "annotators")
+            comfy_cmd = [
+                sys.executable, "-u", os.path.join(comfy_root, "main.py"),
+                "--listen", "127.0.0.1",
+                "--port", str(port),
+                "--preview-method", "auto",
+                "--extra-model-paths-config", fast_paths_yaml,
+            ]
+            if _cancelled(cur_profile):
+                return False, "已取消启动（工作区已切换）"
+
+            comfy_proc = subprocess.Popen(
+                comfy_cmd,
+                cwd=comfy_root,
+                env=comfy_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                start_new_session=True,
+            )
+            COMFYUI_STATE["comfy_proc"] = comfy_proc
+            reg_tail_fn = globals().get("_register_log_tailer_stop_event")
+            comfy_tail_stop = reg_tail_fn() if callable(reg_tail_fn) else threading.Event()
+
+            def _forward_comfy_logs(proc: subprocess.Popen, stop_ev: threading.Event):
+                try:
+                    if proc.stdout is None:
+                        return
+                    for raw_ln in proc.stdout:
+                        if stop_ev.is_set():
+                            break
+                        ln = raw_ln.rstrip()
+                        if ln:
+                            print(f"[ComfyUI] {ln}")
+                except Exception:
+                    pass
+                finally:
+                    stop_ev.set()
+
+            threading.Thread(target=_forward_comfy_logs, args=(comfy_proc, comfy_tail_stop), daemon=True).start()
+
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            ready = False
+            wait_deadline = time.time() + 300.0
+            last_touch = time.time()
+            while time.time() < wait_deadline:
+                if _cancelled(cur_profile):
+                    term_pg = globals().get("_terminate_proc_group")
+                    if callable(term_pg):
+                        term_pg(comfy_proc, wait_s=3.0)
+                    else:
+                        try:
+                            comfy_proc.terminate()
+                        except Exception:
+                            pass
+                    COMFYUI_STATE["comfy_proc"] = None
+                    return False, "已取消启动（工作区已切换）"
+                now_w = time.time()
+                if (now_w - last_touch) >= 30.0:
+                    touch_activity()
+                    last_touch = now_w
+                if comfy_proc.poll() is not None:
+                    raise RuntimeError(f"ComfyUI 启动失败提前退出 (code={comfy_proc.returncode})，请查看右侧运行日志。")
+                try:
+                    with opener.open(f"http://127.0.0.1:{port}/system_stats", timeout=1.5) as resp:
+                        if resp.status == 200:
+                            ready = True
+                            break
+                except Exception:
+                    pass
+                time.sleep(0.4)
+
+            if not ready:
+                raise RuntimeError("等待 ComfyUI 本地后端端口 就绪超时，请查看右侧运行日志。")
+
+            if _cancelled(cur_profile):
+                term_pg = globals().get("_terminate_proc_group")
+                if callable(term_pg):
+                    term_pg(comfy_proc, wait_s=3.0)
+                else:
+                    try:
+                        comfy_proc.terminate()
+                    except Exception:
+                        pass
+                COMFYUI_STATE["comfy_proc"] = None
+                return False, "已取消启动（工作区已切换）"
+
+            # 6. 启动高速全屏画布公网隧道 (Gradio FRP 主通道 + cloudflared http2 回退)
+            COMFYUI_STATE["progress"] = 0.92
+            COMFYUI_STATE["status_message"] = "ComfyUI 内核已就绪，正在建立高速全屏画布公网隧道..."
+            pub_url, tunnel_obj, tunnel_proc = _start_comfy_public_tunnel(COMFY_INGRESS)
+            if _cancelled(cur_profile):
+                if tunnel_obj is not None:
+                    try:
+                        tunnel_obj.kill()
+                    except Exception:
+                        pass
+                term_pg = globals().get("_terminate_proc_group")
+                for p_kill in (tunnel_proc, comfy_proc):
+                    if p_kill is not None:
+                        if callable(term_pg):
+                            term_pg(p_kill, wait_s=3.0)
+                        else:
+                            try:
+                                p_kill.terminate()
+                            except Exception:
+                                pass
+                COMFYUI_STATE["comfy_proc"] = None
+                return False, "已取消启动（工作区已切换）"
+
+            COMFYUI_STATE["tunnel_obj"] = tunnel_obj
+            COMFYUI_STATE["tunnel_proc"] = tunnel_proc
+            COMFYUI_STATE["public_url"] = pub_url
+            COMFYUI_STATE["is_running"] = True
+            COMFYUI_STATE["is_switching"] = False
+            COMFYUI_STATE["progress"] = 1.0
+            bump_st = globals().get("_bump_workspace_status_seq")
+            if callable(bump_st):
+                bump_st()
+            try:
+                with open(_COMFY_STATE_FILE, "w", encoding="utf-8") as sf:
+                    json.dump({"public_url": pub_url, "port": port, "profile": cur_profile}, sf)
+            except Exception:
+                pass
+            _COMFY_STATUS_CACHE["ts"] = 0.0
+            (cn_count, m_count, _), _ = _scan_comfyui_counts_and_outputs()
+            ok_msg = f"ComfyUI 已就绪（{label} · 节点 {cn_count} 个 · 权重 {m_count} 个）"
+            COMFYUI_STATE["status_message"] = ok_msg
+            print(f"[ComfyUI] 画布公网隧道已开通: {pub_url}")
+
+            if prewarm_model:
+                _trigger_start_prewarm()
+
+            if os.environ.get("EASYCOLAB_DISABLE_BG_DRIVE_SYNC") != "1":
+                if mode == "rclone_drive_sync" and _has_rclone_drive_remote():
+                    threading.Thread(
+                        target=sync_comfyui_to_drive_core,
+                        kwargs={"quiet": True, "profile": cur_profile},
+                        daemon=True,
+                    ).start()
+                if not _COMFY_BG_SYNC_STARTED:
+                    _COMFY_BG_SYNC_STARTED = True
+                    threading.Thread(target=_comfyui_periodic_drive_sync_loop, daemon=True).start()
+
+            return True, ok_msg
     except Exception as e:
+        # Clean up any process/tunnel spawned during this failed start attempt
+        if tunnel_obj is not None:
+            try:
+                tunnel_obj.kill()
+            except Exception:
+                pass
+        term_pg = globals().get("_terminate_proc_group")
+        for p_kill in (tunnel_proc, comfy_proc):
+            if p_kill is not None:
+                if callable(term_pg):
+                    term_pg(p_kill, wait_s=3.0)
+                else:
+                    try:
+                        p_kill.terminate()
+                        p_kill.wait(timeout=3.0)
+                    except Exception:
+                        try:
+                            p_kill.kill()
+                        except Exception:
+                            pass
+        if COMFYUI_STATE.get("comfy_proc") is comfy_proc:
+            COMFYUI_STATE["comfy_proc"] = None
+        if COMFYUI_STATE.get("tunnel_proc") is tunnel_proc:
+            COMFYUI_STATE["tunnel_proc"] = None
+        if COMFYUI_STATE.get("tunnel_obj") is tunnel_obj:
+            COMFYUI_STATE["tunnel_obj"] = None
         err_msg = f"ComfyUI 启动出错: {e}"
-        COMFYUI_STATE["status_message"] = err_msg
-        COMFYUI_STATE["progress"] = 0.0
+        if not _cancelled():
+            COMFYUI_STATE["is_running"] = False
+            COMFYUI_STATE["public_url"] = ""
+            COMFYUI_STATE["status_message"] = err_msg
+            COMFYUI_STATE["progress"] = 0.0
         print(f"[ComfyUI] {err_msg}")
         return False, err_msg
     finally:
-        COMFYUI_STATE["is_starting"] = False
+        with (claim_lock if claim_lock is not None else contextlib.nullcontext()):
+            cur_active_seq = int(globals().get("_ACTIVE_START_SEQ") or 0)
+            cur_switch_seq = int(globals().get("_WORKSPACE_SWITCH_SEQ") or 0)
+            if my_seq is None or cur_active_seq == 0 or my_seq == cur_active_seq:
+                COMFYUI_STATE["is_starting"] = False
+            if my_seq is None or cur_switch_seq == 0 or my_seq == cur_switch_seq:
+                COMFYUI_STATE["is_switching"] = False
+            bump_st = globals().get("_bump_status_seq_locked")
+            if callable(bump_st):
+                bump_st()
         touch_activity()
+
+
+def _validate_comfyui_weight_download_args(url_or_repo: str, filename: str) -> Optional[str]:
+    raw_src = (url_or_repo or "").strip()
+    if not raw_src:
+        return "请输入 HuggingFace 仓库/直链或模型下载 URL"
+    if not raw_src.startswith("http://") and not raw_src.startswith("https://"):
+        if not (filename or "").strip():
+            return "填写 HuggingFace 仓库 ID (如 Comfy-Org/Wan_2.1_ComfyUI_repackaged) 时请同时填写文件路径"
+    return None
 
 
 def download_comfyui_model_core(
@@ -7314,25 +22124,31 @@ def download_comfyui_model_core(
     filename: str = "",
     subfolder: str = "diffusion_models",
     hf_token: str = "",
+    _preclaimed: bool = False,
 ) -> Tuple[bool, str]:
     """8 线程并发下载模型权重直达持久化的 ComfyUI/models/<subfolder>，下次重开 G4 免重复下载"""
     touch_activity()
-    raw_src = (url_or_repo or "").strip()
-    if not raw_src:
-        return False, "请输入 HuggingFace 仓库/直链或模型下载 URL"
-    if COMFYUI_STATE["is_downloading_weight"]:
+    if not _preclaimed and COMFYUI_STATE["is_downloading_weight"]:
         return False, "当前已有 ComfyUI 权重正在下载中，请稍候"
-
-    clean_sub = re.sub(r"[^a-zA-Z0-9_.-]", "", (subfolder or "diffusion_models").strip()) or "diffusion_models"
-    comfy_root, persist_root, mode, label, _ = _resolve_comfyui_persistence_paths()
-    dest_dir = os.path.join(persist_root, "models", clean_sub)
-    os.makedirs(dest_dir, exist_ok=True)
-    if os.path.isdir(comfy_root):
-        _safe_symlink_dir(dest_dir, os.path.join(comfy_root, "models", clean_sub))
 
     COMFYUI_STATE["is_downloading_weight"] = True
     COMFYUI_STATE["progress"] = 0.05
     try:
+        val_err = _validate_comfyui_weight_download_args(url_or_repo, filename)
+        if val_err:
+            COMFYUI_STATE["progress"] = 0.0
+            COMFYUI_STATE["status_message"] = val_err
+            print(f"[ComfyUI] {val_err}")
+            return False, val_err
+
+        raw_src = (url_or_repo or "").strip()
+        clean_sub = re.sub(r"[^a-zA-Z0-9_.-]", "", (subfolder or "diffusion_models").strip()) or "diffusion_models"
+        comfy_root, persist_root, mode, label, _ = _resolve_comfyui_persistence_paths()
+        dest_dir = os.path.join(persist_root, "models", clean_sub)
+        os.makedirs(dest_dir, exist_ok=True)
+        if os.path.isdir(comfy_root):
+            _safe_symlink_dir(dest_dir, os.path.join(comfy_root, "models", clean_sub))
+
         token = (hf_token or "").strip() or None
         hf_m = re.match(r"^https?://huggingface\.co/([^/]+/[^/]+)/(?:resolve|blob)/[^/]+/(.+?)(\?.*)?$", raw_src)
         if hf_m:
@@ -7409,40 +22225,44 @@ def install_comfyui_preset_pack_core(
     pack_id: str,
     auto_start: bool = True,
     hf_token: str = "",
+    _preclaimed: bool = False,
 ) -> Tuple[bool, str]:
     """一键配齐预置中文工作流包：8 线程下载缺失模型权重 + 写入中文傻瓜注释工作流 + 生成默认参考图 + 自动拉起/刷新画布"""
     touch_activity()
-    target_pack = next((p for p in COMFY_PRESET_WORKFLOW_PACKS if p["id"] == pack_id), None)
-    if not target_pack:
-        return False, f"未找到预置工作流包: {pack_id}"
-    if COMFYUI_STATE["is_downloading_weight"] or COMFYUI_STATE.get("installing_pack_id"):
+    if not _preclaimed and (COMFYUI_STATE["is_downloading_weight"] or COMFYUI_STATE.get("installing_pack_id")):
         return False, "当前已有模型或工作流包正在高速下载配齐中，请稍候..."
-
-    comfy_root, persist_root, mode, label, _ = _resolve_comfyui_persistence_paths()
-    models_list = target_pack["models"]
-    total_m = len(models_list)
 
     COMFYUI_STATE["is_downloading_weight"] = True
     COMFYUI_STATE["installing_pack_id"] = pack_id
     COMFYUI_STATE["progress"] = 0.03
-    COMFYUI_STATE["status_message"] = f"正在准备配齐「{target_pack['title']}」（共 {total_m} 个官方权重）..."
+    target_pack = None
 
     try:
+        target_pack = next((p for p in COMFY_PRESET_WORKFLOW_PACKS if p["id"] == pack_id), None)
+        if not target_pack:
+            err = f"未找到预置工作流包: {pack_id}"
+            COMFYUI_STATE["progress"] = 0.0
+            COMFYUI_STATE["status_message"] = err
+            return False, err
+
+        comfy_root, persist_root, mode, label, _ = _resolve_comfyui_persistence_paths()
+        models_list = target_pack["models"]
+        total_m = len(models_list)
+        COMFYUI_STATE["status_message"] = f"正在准备配齐「{target_pack['title']}」（共 {total_m} 个官方权重）..."
+
         token = (hf_token or "").strip() or ""
         # 若为 rclone 模式且尚未拉取过云盘历史权重，先快速检查恢复，避免重复下载已持久化的权重
-        pull_flag = "/tmp/.easycolab_comfy_drive_pulled"
+        cur_profile = _get_active_comfy_profile()
+        pull_flag = "/tmp/.easycolab_comfy_drive_pulled" if cur_profile == "sdxl" else f"/tmp/.easycolab_comfy_drive_pulled_{cur_profile}"
+        remote_persist = _drive_remote_target_for_path(persist_root) or "easycolab_gdrive:EasyColab_Drive/EasyColab_ComfyUI"
         if mode == "rclone_drive_sync" and _has_rclone_drive_remote() and not os.path.exists(pull_flag):
             COMFYUI_STATE["status_message"] = "正在先从 Google Drive 检查已持久化的历史模型权重..."
             os.makedirs(persist_root, exist_ok=True)
             subprocess.run(
-                [
-                    "rclone", "copy",
-                    "easycolab_gdrive:EasyColab_Drive/EasyColab_ComfyUI",
+                _rclone_comfy_copy_cmd(
+                    remote_persist,
                     persist_root,
-                    "--transfers", "8",
-                    "--checkers", "16",
-                    "--drive-chunk-size", "64M",
-                ],
+                ),
                 check=False,
             )
             with open(pull_flag, "w") as pf:
@@ -7491,8 +22311,15 @@ def install_comfyui_preset_pack_core(
         COMFYUI_STATE["status_message"] = f"正在生成「{target_pack['title']}」全中文三步傻瓜注释工作流..."
         installed_wfs = _build_and_install_comfy_preset_workflows(persist_root, [pack_id])
         if os.path.isdir(comfy_root):
-            _safe_symlink_dir(os.path.join(persist_root, "user"), os.path.join(comfy_root, "user"))
-            _safe_symlink_dir(os.path.join(persist_root, "output"), os.path.join(comfy_root, "output"))
+            _setup_comfyui_state_symlinks(comfy_root, persist_root)
+            if _is_rclone_fuse_mount():
+                local_wf_dir = os.path.join(_get_local_comfy_state_root(comfy_root), "user", "default", "workflows")
+                persist_wf_dir = os.path.join(persist_root, "user", "default", "workflows")
+                os.makedirs(local_wf_dir, exist_ok=True)
+                for wfn in [*(installed_wfs or []), ".easycolab_wf_schema_v2"]:
+                    sp = os.path.join(persist_wf_dir, wfn)
+                    if os.path.isfile(sp):
+                        shutil.copy2(sp, os.path.join(local_wf_dir, wfn))
             _ensure_comfyui_beginner_assets(comfy_root, persist_root)
 
         if mode == "rclone_drive_sync":
@@ -7541,10 +22368,697 @@ def install_comfyui_preset_pack_core(
     return True, f"「{target_pack['title']}」模型与中文工作流已配齐！"
 
 
+def _atomic_copy_to_dir(src_path: str, dst_dir: str, dst_name: str) -> str:
+    os.makedirs(dst_dir, exist_ok=True)
+    final_path = os.path.join(dst_dir, dst_name)
+    tmp_path = final_path + ".tmp"
+    with open(src_path, "rb") as sf, open(tmp_path, "wb") as df:
+        shutil.copyfileobj(sf, df, length=4 * 1024 * 1024)
+        df.flush()
+        os.fsync(df.fileno())
+    os.replace(tmp_path, final_path)
+    return final_path
+
+
+def _drive_remote_target_for_path(local_path: str) -> Optional[str]:
+    if not local_path or not _has_rclone_drive_remote():
+        return None
+    norm = os.path.abspath(local_path)
+    for prefix in ("/content/drive/MyDrive/", "/content/drive_mirror/"):
+        if norm.startswith(prefix):
+            rel = norm[len(prefix):].lstrip("/")
+            if rel:
+                return f"easycolab_gdrive:EasyColab_Drive/{rel}"
+    return None
+
+
+def _refresh_rclone_vfs_cache(dirs: Optional[Any] = None, timeout_s: float = 15.0) -> bool:
+    import urllib.request
+    ok_any = False
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        eff_timeout = max(1.0, float(timeout_s or 15.0))
+        target_dirs = [str(d).strip().strip("/") for d in (dirs or ()) if str(d).strip().strip("/")]
+        if target_dirs:
+            payload: Dict[str, Any] = {"recursive": "true"}
+            for idx, d in enumerate(target_dirs):
+                payload["dir" if idx == 0 else f"dir{idx + 1}"] = d
+            req = urllib.request.Request(
+                "http://127.0.0.1:5572/vfs/refresh",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+        else:
+            req = urllib.request.Request(
+                "http://127.0.0.1:5572/vfs/refresh?recursive=true",
+                data=b"",
+                method="POST",
+            )
+        with opener.open(req, timeout=eff_timeout):
+            ok_any = True
+    except Exception:
+        pass
+    return ok_any
+
+
+def _publish_runtime_cache_artifact(
+    tmp_src: str,
+    cache_dir: str,
+    dst_name: str,
+    timeout_s: Optional[float] = None,
+) -> Tuple[int, bool]:
+    """将 /tmp 缓存制品落盘至 Google Drive：优先走 rclone copyto (--drive-chunk-size 256M) 直传，否则走受限/原子写盘。"""
+    file_size = os.path.getsize(tmp_src)
+    dst_path = os.path.join(cache_dir, dst_name)
+    remote_dst = _drive_remote_target_for_path(dst_path)
+    rclone_timeout = 300 if timeout_s is None else max(3.0, min(300.0, float(timeout_s)))
+
+    def _safe_local_or_fuse_write() -> None:
+        is_fuse_fn = globals().get("_is_fuse_drive_path")
+        safe_copy_fn = globals().get("_safe_fuse_copy2_replace")
+        if callable(is_fuse_fn) and is_fuse_fn(dst_path) and callable(safe_copy_fn):
+            fuse_t = 30.0 if timeout_s is None else max(2.0, min(30.0, float(timeout_s)))
+            if not safe_copy_fn(tmp_src, dst_path, timeout_s=fuse_t):
+                raise TimeoutError(f"FUSE 落盘超时 ({fuse_t:.1f}s): {dst_path}")
+            return
+        _atomic_copy_to_dir(tmp_src, cache_dir, dst_name)
+
+    if remote_dst:
+        try:
+            subprocess.run(
+                [
+                    "rclone", "copyto", tmp_src, remote_dst,
+                    "--drive-chunk-size", "256M",
+                    "--timeout", "30s",
+                    "--contimeout", "15s",
+                    "--low-level-retries", "3",
+                    "--retries", "2",
+                ],
+                timeout=rclone_timeout,
+                check=True,
+            )
+            if not os.path.abspath(dst_path).startswith("/content/drive/MyDrive/"):
+                _safe_local_or_fuse_write()
+            return file_size, True
+        except Exception as rc_exc:
+            print(f"[RuntimeCache] ⚠️ rclone copyto {dst_name} 失败/超时，自动切换为 FUSE 本地原子落盘: {rc_exc}")
+    _safe_local_or_fuse_write()
+    return file_size, False
+
+
+def _pull_runtime_cache_tar_to_tmp(local_cache_tar: str, tmp_dst: str) -> str:
+    """优先走 rclone copyto 多流直拉缓存制品至 /tmp NVMe，规避 FUSE 单流读取阻塞；失败或本地模式安全回退原路径。"""
+    remote_fn = globals().get("_drive_remote_target_for_path")
+    remote_src = remote_fn(local_cache_tar) if callable(remote_fn) else None
+    if remote_src:
+        try:
+            dst_dir = os.path.dirname(tmp_dst)
+            if dst_dir:
+                os.makedirs(dst_dir, exist_ok=True)
+            if os.path.exists(tmp_dst):
+                os.remove(tmp_dst)
+            res = subprocess.run(
+                [
+                    "rclone", "copyto", remote_src, tmp_dst,
+                    "--multi-thread-streams", "8",
+                    "--multi-thread-cutoff", "32M",
+                    "--timeout", "30s",
+                    "--contimeout", "15s",
+                    "--low-level-retries", "3",
+                    "--retries", "2",
+                ],
+                timeout=180,
+                check=False,
+            )
+            if getattr(res, "returncode", 1) == 0 and os.path.isfile(tmp_dst) and os.path.getsize(tmp_dst) > 0:
+                return tmp_dst
+        except Exception as ex:
+            print(f"[ComfyUI] ⚠️ rclone 多流直拉快照异常，回退本地/FUSE 读取: {ex}")
+        if os.path.exists(tmp_dst):
+            try:
+                os.remove(tmp_dst)
+            except OSError:
+                pass
+    return local_cache_tar
+
+
+def build_comfyui_runtime_cache_core(profile: Optional[str] = None, force: bool = False) -> Dict[str, Any]:
+    """在 /tmp 构建工作流包、离线 Python wheelhouse 及 ComfyUI 运行时快照，并原子落盘/直传至 persist_root/.runtime_cache/。"""
+    import gzip
+    import tarfile
+    try:
+        from packaging.requirements import Requirement
+    except Exception:
+        Requirement = None
+
+    ta = globals().get("touch_activity")
+    if callable(ta):
+        ta()
+
+    with _COMFY_CACHE_BUILD_LOCK:
+        target_profile = None
+        if profile is not None:
+            norm_fn = globals().get("_normalize_comfy_profile")
+            target_profile = norm_fn(profile) if callable(norm_fn) else str(profile).strip().lower()
+        resolve_safe = globals().get("_resolve_comfyui_paths_safe")
+        if callable(resolve_safe):
+            comfy_root, persist_root, mode, _, _ = resolve_safe(target_profile)
+        else:
+            comfy_root, persist_root, mode, _, _ = _resolve_comfyui_persistence_paths()
+        eff_prof = target_profile if target_profile is not None else _get_active_comfy_profile()
+        if eff_prof == "simpai":
+            return _build_simpai_runtime_cache_core(
+                simpai_root=comfy_root,
+                persist_root=persist_root,
+                force=force,
+            )
+        if not os.path.isdir(comfy_root) or not os.path.isfile(os.path.join(comfy_root, "main.py")):
+            return {"ok": False, "error": "ComfyUI 尚未初始化或 main.py 不存在，请先启动一次 ComfyUI"}
+
+        cache_dir = os.path.join(persist_root, ".runtime_cache")
+        os.makedirs(cache_dir, exist_ok=True)
+        py_tag = f"py{sys.version_info.major}{sys.version_info.minor}"
+        pref_fn = globals().get("_preferred_archive_ext")
+        ext = pref_fn() if callable(pref_fn) else ".tar.gz"
+        files_info: Dict[str, int] = {}
+        used_direct_rclone = False
+
+        wheel_build_dir = "/tmp/easycolab_wheelbuild"
+        wf_tar_name = f"workflows_bundle{ext}"
+        tmp_wf_tar = f"/tmp/easycolab_workflows_bundle{ext}"
+        wheel_tar_name = f"comfy_wheels_{py_tag}_v1{ext}"
+        wheel_sig_name = f"comfy_wheels_{py_tag}_v1.sha256"
+        bundle_tar_name = f"comfy_bundle_v1{ext}"
+        tmp_wheel_tar = os.path.join("/tmp", wheel_tar_name)
+        tmp_wheel_sig = os.path.join("/tmp", wheel_sig_name)
+        tmp_bundle_tar = os.path.join("/tmp", bundle_tar_name)
+
+        try:
+            # a) 打包 workflows_bundle
+            COMFYUI_STATE["status_message"] = f"正在打包 ComfyUI 工作流快照 ({wf_tar_name})..."
+            local_wf_dir = os.path.join(_get_local_comfy_state_root(comfy_root), "user", "default", "workflows")
+            comfy_wf_dir = os.path.join(comfy_root, "user", "default", "workflows")
+            persist_wf_dir = os.path.join(persist_root, "user", "default", "workflows")
+            src_wf_dir = ""
+            for cand_wf in (local_wf_dir, comfy_wf_dir, persist_wf_dir):
+                if os.path.isdir(cand_wf) and _collect_workflow_relpaths(cand_wf):
+                    src_wf_dir = cand_wf
+                    break
+            if os.path.exists(tmp_wf_tar):
+                os.remove(tmp_wf_tar)
+            if src_wf_dir and _pack_workflows_bundle(src_wf_dir, tmp_wf_tar) > 0:
+                wf_sz, wf_direct = _publish_runtime_cache_artifact(tmp_wf_tar, cache_dir, wf_tar_name)
+                files_info[wf_tar_name] = wf_sz
+                used_direct_rclone = used_direct_rclone or wf_direct
+                if ext == ".tar.zst":
+                    stale_wf_gz = os.path.join(cache_dir, "workflows_bundle.tar.gz")
+                    if os.path.isfile(stale_wf_gz):
+                        try:
+                            os.remove(stale_wf_gz)
+                        except OSError:
+                            pass
+
+            # b) 先计算依赖摘要：若网盘已有匹配且非空的离线 wheel 仓库，直接复用并跳过 pip download 与重复上传
+            collected_reqs, node_reqs, digest, keep_pkgs = _install_persisted_custom_node_requirements(comfy_root, collect_only=True)
+            wheel_tar_dst = os.path.join(cache_dir, wheel_tar_name)
+            wheel_sig_dst = os.path.join(cache_dir, wheel_sig_name)
+            reuse_existing_wheels = False
+            if (not force) and os.path.isfile(wheel_tar_dst) and os.path.isfile(wheel_sig_dst):
+                try:
+                    existing_wheel_sz = os.path.getsize(wheel_tar_dst)
+                    with open(wheel_sig_dst, "r", encoding="utf-8") as wsf:
+                        existing_sig = wsf.read().strip()
+                    if existing_wheel_sz > 0 and existing_sig == digest:
+                        reuse_existing_wheels = True
+                        files_info[wheel_tar_name] = existing_wheel_sz
+                        files_info[wheel_sig_name] = os.path.getsize(wheel_sig_dst)
+                        print(f"[ComfyUI 极速缓存] 复用网盘现有离线 wheel 仓库 ({existing_wheel_sz} bytes)，跳过重复下载与上传")
+                        COMFYUI_STATE["status_message"] = (
+                            f"复用网盘现有离线 wheel 仓库 ({existing_wheel_sz / (1024 ** 2):.1f} MB)，跳过重复下载与上传..."
+                        )
+                        if ext == ".tar.zst":
+                            stale_w_gz = os.path.join(cache_dir, f"comfy_wheels_{py_tag}_v1.tar.gz")
+                            if os.path.isfile(stale_w_gz):
+                                try:
+                                    os.remove(stale_w_gz)
+                                except OSError:
+                                    pass
+                except Exception:
+                    reuse_existing_wheels = False
+
+            if not reuse_existing_wheels:
+                COMFYUI_STATE["status_message"] = f"正在构建离线 wheel 仓库 ({wheel_tar_name})..."
+
+                def _should_download_node_line(line: str) -> bool:
+                    if "github.com/facebookresearch/sam2" in line.lower() and ("git+" in line.lower() or "://" in line):
+                        return False
+                    if re.match(r"(?i)^\s*llama[-_.]cpp[-_.]python($|[<>=!~;\s\[])", line):
+                        # PyPI 仅提供需现场编译的 sdist，跳过；CUDA 版由差量模式或运行时 JamePeng wheel 补齐
+                        return False
+                    if "git+" in line or "://" in line:
+                        return True
+                    if Requirement is not None:
+                        try:
+                            req = Requirement(line)
+                            norm = re.sub(r"[-_.]+", "-", req.name).lower()
+                            return norm not in keep_pkgs
+                        except Exception:
+                            return True
+                    head = re.split(r"[<>=!~;\s\[]", line, 1)[0]
+                    norm_head = re.sub(r"[-_.]+", "-", head).lower()
+                    return norm_head not in keep_pkgs
+
+                core_safe_reqs: List[str] = []
+                core_req_file = os.path.join(comfy_root, "requirements.txt")
+                if os.path.isfile(core_req_file):
+                    try:
+                        with open(core_req_file, "r", encoding="utf-8", errors="ignore") as crf:
+                            for raw_ln in crf:
+                                ln = re.sub(r"(?:^|\s+)#.*$", "", raw_ln).strip()
+                                if not ln or ln.startswith("-") or _COMFY_PROTECTED_PIP_PKGS.match(ln):
+                                    continue
+                                if ln not in core_safe_reqs:
+                                    core_safe_reqs.append(ln)
+                    except Exception:
+                        pass
+                for extra_core in ("gguf", "opencv-python-headless", "imageio-ffmpeg", "gitpython", "toml"):
+                    if extra_core not in core_safe_reqs:
+                        core_safe_reqs.append(extra_core)
+
+                shutil.rmtree(wheel_build_dir, ignore_errors=True)
+                os.makedirs(wheel_build_dir, exist_ok=True)
+                constraints_file = _ensure_runtime_pip_constraints_file()
+                onnx_gpu_re = re.compile(r"^\s*onnxruntime-gpu($|[<>=!~;\s\[])", re.IGNORECASE)
+
+                base_pkgs_file = globals().get("_COLAB_BASE_PKGS_FILE", "/content/.colab_base_pkgs.json")
+                colab_base_pkgs: Dict[str, str] = {}
+                if base_pkgs_file and os.path.isfile(base_pkgs_file):
+                    try:
+                        with open(base_pkgs_file, "r", encoding="utf-8") as bpf:
+                            loaded_bp = json.load(bpf)
+                        if isinstance(loaded_bp, dict):
+                            colab_base_pkgs = {
+                                re.sub(r"[-_.]+", "-", str(k)).lower(): str(v)
+                                for k, v in loaded_bp.items()
+                                if k and v
+                            }
+                    except Exception:
+                        colab_base_pkgs = {}
+
+                used_delta_dl = False
+                if sys.platform.startswith("linux") and os.path.isdir("/content") and colab_base_pkgs:
+                    import importlib.metadata as _imeta
+                    delta_specs: List[str] = []
+                    seen_delta: set = set()
+                    for _dist in _imeta.distributions():
+                        raw_nm = (_dist.metadata.get("Name") or "").strip() if _dist.metadata else ""
+                        ver_s = (_dist.version or "").strip()
+                        if not raw_nm or not ver_s:
+                            continue
+                        nd = re.sub(r"[-_.]+", "-", raw_nm).lower()
+                        if nd in seen_delta:
+                            continue
+                        if nd in _COMFY_PROTECTED_WHEEL_DISTS or nd.startswith("nvidia-") or nd in ("pip", "setuptools", "wheel", "uv"):
+                            continue
+                        if colab_base_pkgs.get(nd) == ver_s:
+                            continue
+                        seen_delta.add(nd)
+                        if nd == "llama-cpp-python" and "+" in ver_s:
+                            # 本地版本号 (+cu130) 无法从 PyPI 下载：改为直接打包 JamePeng CUDA 预编译 wheel
+                            jp_fn = globals().get("_jamepeng_llama_cpp_wheel_url")
+                            jp_url = jp_fn() if callable(jp_fn) else ""
+                            if jp_url:
+                                delta_specs.append(jp_url)
+                            continue
+                        delta_specs.append(f"{raw_nm}=={ver_s}")
+
+                    used_delta_dl = True
+                    print(
+                        f"[RuntimeCache] 启用增量差量模式：跳过 {len(colab_base_pkgs)} 个 Colab 基础镜像包，直接下载 {len(delta_specs)} 个新增依赖...",
+                        flush=True,
+                    )
+                    for i_c in range(0, len(delta_specs), 25):
+                        chunk = delta_specs[i_c:i_c + 25]
+                        if callable(ta):
+                            ta()
+                        COMFYUI_STATE["status_message"] = (
+                            f"正在极速拉取差量离线依赖 ({min(i_c + len(chunk), len(delta_specs))}/{len(delta_specs)})..."
+                        )
+                        chunk_timeout = 300 if any("://" in x for x in chunk) else 240
+                        try:
+                            c_res = subprocess.run(
+                                [
+                                    sys.executable, "-m", "pip", "download", "-q",
+                                    "--no-deps", "--prefer-binary",
+                                    "--dest", wheel_build_dir,
+                                    *chunk,
+                                ],
+                                timeout=chunk_timeout,
+                                check=False,
+                            )
+                            if c_res.returncode == 0:
+                                continue
+                        except subprocess.TimeoutExpired:
+                            pass
+                        for sp_line in chunk:
+                            if callable(ta):
+                                ta()
+                            one_timeout = 240 if ("://" in sp_line or "llama" in sp_line.lower()) else 180
+                            try:
+                                r_one = subprocess.run(
+                                    [
+                                        sys.executable, "-m", "pip", "download", "-q",
+                                        "--no-deps", "--prefer-binary",
+                                        "--dest", wheel_build_dir,
+                                        sp_line,
+                                    ],
+                                    timeout=one_timeout,
+                                    check=False,
+                                )
+                                if r_one.returncode != 0:
+                                    print(f"[RuntimeCache] ⚠️ 跳过无法下载 PyPI wheel 的差量包: {sp_line}")
+                            except subprocess.TimeoutExpired:
+                                print(f"[RuntimeCache] ⚠️ 超时跳过差量包: {sp_line}")
+
+                if not used_delta_dl:
+                    def _download_wheel_batch(lines: List[str], tag: str):
+                        if not lines:
+                            return
+                        if callable(ta):
+                            ta()
+                        batch_req = "/tmp/easycolab_wheelbuild_batch.txt"
+                        with open(batch_req, "w", encoding="utf-8") as bf:
+                            bf.write("\n".join(lines) + "\n")
+                        try:
+                            b_res = subprocess.run(
+                                [
+                                    sys.executable, "-m", "pip", "download", "-q",
+                                    "--dest", wheel_build_dir,
+                                    "--prefer-binary",
+                                    "-c", constraints_file,
+                                    "-r", batch_req,
+                                ],
+                                timeout=25,
+                                check=False,
+                            )
+                            if b_res.returncode == 0:
+                                return
+                        except subprocess.TimeoutExpired:
+                            pass
+
+                        for spec_line in lines:
+                            if "github.com/facebookresearch/sam2" in spec_line.lower() and ("git+" in spec_line.lower() or "://" in spec_line):
+                                continue
+                            if callable(ta):
+                                ta()
+                            try:
+                                l_res = subprocess.run(
+                                    [
+                                        sys.executable, "-m", "pip", "download", "-q",
+                                        "--dest", wheel_build_dir,
+                                        "--prefer-binary",
+                                        "-c", constraints_file,
+                                        spec_line,
+                                    ],
+                                    timeout=25,
+                                    check=False,
+                                )
+                                if l_res.returncode == 0:
+                                    continue
+                            except subprocess.TimeoutExpired:
+                                print(f"[RuntimeCache] ⚠️ pip download 超时跳过 ({tag}): {spec_line}")
+                                continue
+                            if onnx_gpu_re.match(spec_line):
+                                fb_spec = re.sub(r"onnxruntime-gpu", "onnxruntime", spec_line, count=1, flags=re.IGNORECASE)
+                                try:
+                                    subprocess.run(
+                                        [
+                                            sys.executable, "-m", "pip", "download", "-q",
+                                            "--dest", wheel_build_dir,
+                                            "--prefer-binary",
+                                            "-c", constraints_file,
+                                            fb_spec,
+                                        ],
+                                        timeout=25,
+                                        check=False,
+                                    )
+                                except subprocess.TimeoutExpired:
+                                    pass
+
+                    _download_wheel_batch(core_safe_reqs, "comfy_core")
+                    total_nodes = len(node_reqs)
+                    for idx, (node_name, lines) in enumerate(node_reqs, start=1):
+                        dl_lines = [ln for ln in lines if _should_download_node_line(ln)]
+                        if dl_lines:
+                            COMFYUI_STATE["status_message"] = f"正在下载插件离线依赖 ({idx}/{total_nodes}): {node_name}..."
+                            _download_wheel_batch(dl_lines, node_name)
+
+                COMFYUI_STATE["status_message"] = f"正在去重并精简打包离线 wheel 仓库 ({wheel_tar_name})..."
+                kept_wheels = _select_safe_deduped_wheels(wheel_build_dir)
+                if colab_base_pkgs:
+                    specs_by_dist: Dict[str, List[Any]] = {}
+                    for spec_ln in [*core_safe_reqs, *collected_reqs]:
+                        if "://" in spec_ln or "git+" in spec_ln:
+                            continue
+                        if Requirement is not None:
+                            try:
+                                rq = Requirement(spec_ln)
+                                nd = re.sub(r"[-_.]+", "-", rq.name).lower()
+                                if rq.specifier:
+                                    specs_by_dist.setdefault(nd, []).append(rq.specifier)
+                            except Exception:
+                                pass
+                    slim_wheels: List[Tuple[str, str]] = []
+                    pruned_base_cnt = 0
+                    for fp, fn in kept_wheels:
+                        nd, _ = _parse_wheel_dist_and_version(fn)
+                        base_ver = colab_base_pkgs.get(nd)
+                        if base_ver is not None:
+                            req_specs = specs_by_dist.get(nd, [])
+                            all_satisfied = True
+                            for sp in req_specs:
+                                try:
+                                    if not sp.contains(base_ver, prereleases=True):
+                                        all_satisfied = False
+                                        break
+                                except Exception:
+                                    all_satisfied = False
+                                    break
+                            if all_satisfied:
+                                pruned_base_cnt += 1
+                                continue
+                        slim_wheels.append((fp, fn))
+                    print(
+                        f"[RuntimeCache] 依据 Colab 基础镜像清单剔除 {pruned_base_cnt} 个系统自带重复 wheel，保留 {len(slim_wheels)} 个增量 wheel"
+                    )
+                    kept_wheels = slim_wheels
+                kept_wheel_paths = {fp for fp, _ in kept_wheels}
+                for root_d, _, fnames in os.walk(wheel_build_dir):
+                    for fn in fnames:
+                        fp = os.path.join(root_d, fn)
+                        if os.path.isfile(fp) and fp not in kept_wheel_paths:
+                            try:
+                                os.remove(fp)
+                            except OSError:
+                                pass
+
+                pack_fn = globals().get("_pack_tar_entries")
+                if callable(pack_fn):
+                    pack_fn(kept_wheels, tmp_wheel_tar, zstd_level=1)
+                else:
+                    with open(tmp_wheel_tar, "wb") as raw_f:
+                        with gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, mtime=0) as gz_f:
+                            with tarfile.open(fileobj=gz_f, mode="w") as tf:
+                                for fp, fn in kept_wheels:
+                                    tf.add(fp, arcname=fn, recursive=False)
+                        raw_f.flush()
+                        os.fsync(raw_f.fileno())
+                with open(tmp_wheel_sig, "w", encoding="utf-8") as sf:
+                    sf.write(digest)
+                    sf.flush()
+                    os.fsync(sf.fileno())
+
+                COMFYUI_STATE["status_message"] = f"正在上传离线 wheel 仓库至 Google Drive ({wheel_tar_name})..."
+                wt_sz, wt_direct = _publish_runtime_cache_artifact(tmp_wheel_tar, cache_dir, wheel_tar_name)
+                ws_sz, ws_direct = _publish_runtime_cache_artifact(tmp_wheel_sig, cache_dir, wheel_sig_name)
+                files_info[wheel_tar_name] = wt_sz
+                files_info[wheel_sig_name] = ws_sz
+                used_direct_rclone = used_direct_rclone or wt_direct or ws_direct
+                if ext == ".tar.zst":
+                    stale_w_gz = os.path.join(cache_dir, f"comfy_wheels_{py_tag}_v1.tar.gz")
+                    if os.path.isfile(stale_w_gz):
+                        try:
+                            os.remove(stale_w_gz)
+                        except OSError:
+                            pass
+
+            # c) 预编译字节码后打包 comfy_bundle_v1（保留 __pycache__/*.pyc，加速下次导入节点与核心）
+            if callable(ta):
+                ta()
+            COMFYUI_STATE["status_message"] = f"正在预编译字节码并打包 ComfyUI 核心与全套插件快照 ({bundle_tar_name})..."
+            try:
+                subprocess.run(
+                    [sys.executable, "-m", "compileall", "-q", "-j", "4", comfy_root],
+                    timeout=90,
+                    check=False,
+                )
+            except Exception:
+                pass
+            comfy_parent = os.path.dirname(os.path.abspath(comfy_root)) or "/content"
+            comfy_base = os.path.basename(os.path.abspath(comfy_root)) or "ComfyUI"
+            if os.path.exists(tmp_bundle_tar):
+                os.remove(tmp_bundle_tar)
+            excludes = [
+                f"--exclude={comfy_base}/models",
+                f"--exclude={comfy_base}/models/*",
+                f"--exclude={comfy_base}/user",
+                f"--exclude={comfy_base}/user/*",
+                f"--exclude={comfy_base}/output",
+                f"--exclude={comfy_base}/output/*",
+                f"--exclude={comfy_base}/input",
+                f"--exclude={comfy_base}/input/*",
+            ]
+            pack_dir_fn = globals().get("_pack_tar_dir_fast")
+            if callable(pack_dir_fn):
+                b_rc, b_err = pack_dir_fn(comfy_parent, comfy_base, tmp_bundle_tar, excludes=excludes, zstd_level=3)
+            else:
+                b_res = subprocess.run(
+                    ["tar", *excludes, "-czf", tmp_bundle_tar, "-C", comfy_parent, comfy_base],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                b_rc = int(b_res.returncode or 0)
+                b_err = (b_res.stderr or "")[-400:]
+            if b_rc != 0 or not os.path.isfile(tmp_bundle_tar):
+                return {
+                    "ok": False,
+                    "error": f"打包 {bundle_tar_name} 失败 (rc={b_rc}): {b_err}",
+                }
+            COMFYUI_STATE["status_message"] = f"正在将运行时快照直传至 Google Drive (.runtime_cache/{bundle_tar_name})..."
+            b_sz, b_direct = _publish_runtime_cache_artifact(tmp_bundle_tar, cache_dir, bundle_tar_name)
+            files_info[bundle_tar_name] = b_sz
+            used_direct_rclone = used_direct_rclone or b_direct
+            if ext == ".tar.zst":
+                stale_b_gz = os.path.join(cache_dir, "comfy_bundle_v1.tar.gz")
+                if os.path.isfile(stale_b_gz):
+                    try:
+                        os.remove(stale_b_gz)
+                    except OSError:
+                        pass
+
+            if used_direct_rclone:
+                _refresh_rclone_vfs_cache()
+
+            if hasattr(os, "sync"):
+                try:
+                    os.sync()
+                except Exception:
+                    pass
+
+            if mode == "rclone_drive_sync" and _has_rclone_drive_remote() and not used_direct_rclone:
+                remote_cache_dir = _drive_remote_target_for_path(cache_dir) or "easycolab_gdrive:EasyColab_Drive/EasyColab_ComfyUI/.runtime_cache"
+                subprocess.run(
+                    _rclone_comfy_copy_cmd(
+                        cache_dir,
+                        remote_cache_dir,
+                        ["**/*.tmp", "**/*.part"],
+                    ),
+                    check=False,
+                )
+
+            if callable(ta):
+                ta()
+            return {"ok": True, "files": files_info, "digest": digest}
+        finally:
+            shutil.rmtree(wheel_build_dir, ignore_errors=True)
+            for tmp_p in (tmp_wf_tar, tmp_wheel_tar, tmp_wheel_sig, tmp_bundle_tar, "/tmp/easycolab_wheelbuild_batch.txt"):
+                if os.path.exists(tmp_p):
+                    try:
+                        os.remove(tmp_p)
+                    except OSError:
+                        pass
+
+
+def _start_comfyui_runtime_cache_build_async(profile: Optional[str] = None, force: bool = False) -> Dict[str, Any]:
+    """异步触发 ComfyUI 运行时快照构建，避免反向代理 90s 请求超时。"""
+    with _CACHE_BUILD_LOCK:
+        if COMFYUI_STATE.get("is_building_cache"):
+            return {"ok": True, "started": False, "already_running": True}
+        COMFYUI_STATE["is_building_cache"] = True
+        COMFYUI_STATE["cache_build_result"] = None
+        COMFYUI_STATE["cache_build_error"] = ""
+        COMFYUI_STATE["status_message"] = "正在后台构建 ComfyUI 运行时快照与离线 wheel 仓库..."
+
+    def _bg_build():
+        try:
+            res = build_comfyui_runtime_cache_core(profile=profile, force=force)
+            with _CACHE_BUILD_LOCK:
+                COMFYUI_STATE["cache_build_result"] = res
+                if not res.get("ok"):
+                    err_msg = str(res.get("error") or "构建运行时缓存快照失败")
+                    COMFYUI_STATE["cache_build_error"] = err_msg
+                    COMFYUI_STATE["status_message"] = f"运行时快照构建失败: {err_msg}"
+                else:
+                    COMFYUI_STATE["cache_build_error"] = ""
+                    COMFYUI_STATE["status_message"] = "ComfyUI 运行时快照与离线 wheel 仓库已构建落盘"
+        except Exception as ex:
+            with _CACHE_BUILD_LOCK:
+                COMFYUI_STATE["cache_build_result"] = {"ok": False, "error": str(ex)}
+                COMFYUI_STATE["cache_build_error"] = str(ex)
+                COMFYUI_STATE["status_message"] = f"运行时快照构建异常: {ex}"
+        finally:
+            with _CACHE_BUILD_LOCK:
+                COMFYUI_STATE["is_building_cache"] = False
+            ta = globals().get("touch_activity")
+            if callable(ta):
+                ta()
+
+    try:
+        threading.Thread(target=_bg_build, daemon=True).start()
+    except Exception as ex:
+        with _CACHE_BUILD_LOCK:
+            COMFYUI_STATE["is_building_cache"] = False
+            COMFYUI_STATE["cache_build_error"] = str(ex)
+            COMFYUI_STATE["cache_build_result"] = {"ok": False, "error": str(ex)}
+        raise
+    return {"ok": True, "started": True}
+
+
+def get_comfyui_cache_build_status_dict() -> Dict[str, Any]:
+    with _CACHE_BUILD_LOCK:
+        return {
+            "ok": True,
+            "is_building_cache": bool(COMFYUI_STATE.get("is_building_cache", False)),
+            "cache_build_result": COMFYUI_STATE.get("cache_build_result"),
+            "cache_build_error": str(COMFYUI_STATE.get("cache_build_error") or ""),
+            "status_message": str(COMFYUI_STATE.get("status_message") or ""),
+        }
+
+
 def disconnect_colab_runtime() -> str:
     try:
-        if os.path.isdir("/content/ComfyUI") or COMFYUI_STATE.get("is_running"):
-            sync_comfyui_to_drive_core(quiet=True)
+        get_prof = globals().get("_get_active_comfy_profile")
+        cur_prof = get_prof() if callable(get_prof) else str(COMFYUI_STATE.get("active_profile") or "sdxl")
+        comfy_root_cur, _, _, _, _ = _resolve_comfyui_persistence_paths()
+        simpai_st = globals().get("SIMPAI_STATE") or {}
+        if cur_prof == "simpai" or os.path.isdir("/content/SimpAI_Studio") or simpai_st.get("forge_neo_running"):
+            if COMFYUI_STATE.get("is_running") or simpai_st.get("forge_neo_running"):
+                stop_comfyui_core(sync_before_stop=True)
+            else:
+                sync_fn = globals().get("_sync_simpai_state_to_drive")
+                if callable(sync_fn):
+                    sync_fn(stop_first=False, quiet=True, flush_wait_s=15.0)
+        elif (
+            os.path.isdir(comfy_root_cur)
+            or os.path.isdir("/content/ComfyUI")
+            or os.path.isdir("/content/ComfyUI_h3")
+            or os.path.isdir("/content/ComfyUI_qwen21")
+            or os.path.isdir("/content/ComfyUI_allinone")
+            or COMFYUI_STATE.get("is_running")
+        ):
+            sync_comfyui_to_drive_core(quiet=True, flush_wait_s=15.0)
     except Exception:
         pass
     try:
@@ -7612,6 +23126,25 @@ class IdleConfigRequest(BaseModel):
 class ComfyStartRequest(BaseModel):
     unload_existing: bool = False
     force_restart: bool = False
+    profile: Optional[str] = None
+    prewarm_model: bool = False
+    prewarm_groups: Optional[List[str]] = None
+    hf_token: Optional[str] = None
+    hf_repo: Optional[str] = None
+
+
+class ComfyPrewarmRequest(BaseModel):
+    profile: Optional[str] = None
+    prewarm_groups: Optional[List[str]] = None
+    groups: Optional[List[str]] = None
+    force: bool = True
+    update_default_workflow: bool = True
+    hf_token: Optional[str] = None
+    hf_repo: Optional[str] = None
+
+
+class ComfyProfileRequest(BaseModel):
+    profile: str = "sdxl"
 
 
 class ComfyWeightDownloadRequest(BaseModel):
@@ -9211,6 +24744,967 @@ def _prepare_qwen_streamer_generation(
     return streamer, prompt_tokens, start_in_thinking, t, err_box, cancel_event
 
 
+_FILEBROWSER_BLOCKED_NAMES = {".easycolab_rclone.conf", ".token", "token.json", "users"}
+_FILEBROWSER_BLOCKED_PREFIXES = (".easycolab-management-", ".easycolab-hf-")
+_FILEBROWSER_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+_FILEBROWSER_VIDEO_EXTS = {".mp4", ".webm", ".mov", ".mkv"}
+_FILEBROWSER_MODEL_EXTS = {".safetensors", ".ckpt", ".pt", ".pth", ".gguf", ".bin", ".onnx"}
+_FILEBROWSER_TEXT_EXTS = {".json", ".txt", ".yaml", ".yml", ".py", ".md", ".log", ".ini"}
+
+
+def _is_filebrowser_blocked_name(name: str) -> bool:
+    low = (name or "").strip().lower()
+    if not low:
+        return True
+    if low in _FILEBROWSER_BLOCKED_NAMES or low.endswith(".pem"):
+        return True
+    return any(low.startswith(pref) for pref in _FILEBROWSER_BLOCKED_PREFIXES)
+
+
+def _get_filebrowser_roots() -> Dict[str, Dict[str, Any]]:
+    """返回 OneThingAI 风格的快捷云端目录清单，自动适配当前选中的工作区。"""
+    comfy_root, persist_root, _, _, _ = _resolve_comfyui_persistence_paths()
+    get_prof = globals().get("_get_active_comfy_profile")
+    cur_prof = get_prof() if callable(get_prof) else str(COMFYUI_STATE.get("active_profile") or "sdxl")
+
+    def _pick_dir(*cands: str) -> str:
+        for cand in cands:
+            if cand and os.path.isdir(cand):
+                return cand
+        return cands[0] if cands else "/content"
+
+    if cur_prof == "simpai":
+        out_dir = _pick_dir(
+            os.path.join(persist_root, "outputs"),
+            os.path.join(comfy_root, "output"),
+            os.path.join(persist_root, "output"),
+        )
+        wf_dir = _pick_dir(
+            os.path.join(comfy_root, "comfy", "user", "default", "workflows"),
+            os.path.join(comfy_root, "user", "default", "workflows"),
+            os.path.join(persist_root, "workflows"),
+        )
+        simpai_paths_fn = globals().get("_simpai_effective_paths")
+        if callable(simpai_paths_fn):
+            simpai_state_root = simpai_paths_fn(comfy_root=comfy_root, persist_root=persist_root).get("state_root", "")
+        else:
+            simpai_state_root = str(
+                globals().get("SIMPAI_STATE_ROOT")
+                or os.path.join(os.path.dirname(os.path.abspath(comfy_root)), "EasyColab_SimpAI_Data")
+            )
+        temp_dir = _pick_dir(
+            os.path.join(simpai_state_root, "gradio_tmp") if simpai_state_root else "",
+            os.path.join(comfy_root, "comfy", "temp"),
+            os.path.join(comfy_root, "temp"),
+            os.path.join(persist_root, "temp"),
+        )
+        in_dir = _pick_dir(
+            os.path.join(comfy_root, "comfy", "input"),
+            os.path.join(comfy_root, "input"),
+            os.path.join(persist_root, "input"),
+        )
+        simple_models_sib = os.path.join(os.path.dirname(os.path.abspath(comfy_root)), "SimpleModels")
+        simple_models_const = str(globals().get("SIMPAI_MODELS_ROOT") or "/content/SimpleModels")
+
+        def _pick_model_dir(sub: str) -> str:
+            return _pick_dir(
+                os.path.join(persist_root, "models", sub),
+                os.path.join(comfy_root, "comfy", "models", sub),
+                os.path.join(comfy_root, "models", sub),
+                os.path.join(simple_models_sib, sub),
+                os.path.join(simple_models_const, sub),
+            )
+    else:
+        out_dir = _pick_dir(os.path.join(comfy_root, "output"), os.path.join(persist_root, "output"))
+        wf_dir = _pick_dir(
+            os.path.join(comfy_root, "user", "default", "workflows"),
+            os.path.join(persist_root, "user", "default", "workflows"),
+        )
+        temp_dir = _pick_dir(
+            os.path.join(comfy_root, "temp"),
+            os.path.join(comfy_root, "comfy", "temp"),
+            os.path.join(persist_root, "temp"),
+        )
+        in_dir = _pick_dir(os.path.join(comfy_root, "input"), os.path.join(persist_root, "input"))
+
+        def _pick_model_dir(sub: str) -> str:
+            return _pick_dir(os.path.join(comfy_root, "models", sub), os.path.join(persist_root, "models", sub))
+
+    specs = [
+        ("output", "输出目录", "Output", out_dir),
+        ("temp", "临时预览 temp", "Temp Previews", temp_dir),
+        ("input", "输入目录", "Input", in_dir),
+        ("checkpoints", "checkpoints 模型", "Checkpoints", _pick_model_dir("checkpoints")),
+        ("diffusion_models", "diffusion_models", "Diffusion Models", _pick_model_dir("diffusion_models")),
+        ("loras", "lora 模型目录", "LoRAs", _pick_model_dir("loras")),
+        ("workflows", "工作流目录", "Workflows", wf_dir),
+        ("comfy_root", "ComfyUI 主目录", "ComfyUI Root", _pick_dir(comfy_root, persist_root)),
+        ("drive", "云盘持久化目录", "Drive Storage", _pick_dir(persist_root, comfy_root)),
+    ]
+    roots: Dict[str, Dict[str, Any]] = {}
+    for key, label_zh, label_en, dir_path in specs:
+        roots[key] = {
+            "id": key,
+            "label_zh": label_zh,
+            "label_en": label_en,
+            "path": dir_path,
+            "exists": os.path.isdir(dir_path),
+        }
+    return roots
+
+
+def _get_all_workspace_output_dirs() -> List[Dict[str, Any]]:
+    """返回当前活动工作区及同级盘下全部真实存在的工作区输出目录（按 realpath 去重）。"""
+    _, persist_root, _, _, _ = _resolve_comfyui_persistence_paths()
+    roots = _get_filebrowser_roots()
+    active_dir = str((roots.get("output") or {}).get("path") or "").strip()
+    active_abs = os.path.abspath(active_dir) if active_dir else os.path.abspath("/content")
+
+    get_prof = globals().get("_get_active_comfy_profile")
+    cur_prof = str(
+        get_prof() if callable(get_prof) else (COMFYUI_STATE.get("active_profile") or "sdxl")
+    ).strip().lower() or "sdxl"
+
+    specs = [
+        ("simpai", "SimpAI", os.path.join("EasyColab_SimpAI", "outputs")),
+        ("allinone", "全能整合 AllInOne", os.path.join("EasyColab_AllInOne", "output")),
+        ("qwen21", "Qwen 2.1", os.path.join("EasyColab_Qwen21", "output")),
+        ("sdxl", "SDXL", os.path.join("EasyColab_ComfyUI", "output")),
+        ("h3", "MiniMax H3", os.path.join("EasyColab_H3", "output")),
+        ("common", "通用输出", "EasyColab_Outputs"),
+    ]
+    label_by_key = {k: lbl for k, lbl, _ in specs}
+    active_label = label_by_key.get(cur_prof, cur_prof.upper())
+
+    result: List[Dict[str, Any]] = [{
+        "key": cur_prof,
+        "label": active_label,
+        "path": active_abs,
+        "is_active": True,
+    }]
+    seen_real = set()
+    try:
+        seen_real.add(os.path.realpath(active_abs))
+    except OSError:
+        seen_real.add(active_abs)
+    used_keys = {cur_prof}
+
+    drive_root = os.path.dirname(os.path.abspath(persist_root)) if persist_root else ""
+    if drive_root and os.path.isdir(drive_root):
+        for ws_key, ws_label, rel_dir in specs:
+            cand_path = os.path.abspath(os.path.join(drive_root, rel_dir))
+            if not os.path.isdir(cand_path):
+                continue
+            try:
+                cand_real = os.path.realpath(cand_path)
+            except OSError:
+                cand_real = cand_path
+            if cand_real in seen_real:
+                continue
+            seen_real.add(cand_real)
+            use_key = ws_key if ws_key not in used_keys else f"{ws_key}_drive"
+            used_keys.add(use_key)
+            use_label = ws_label if ws_key != cur_prof else f"{ws_label} (云盘)"
+            result.append({
+                "key": use_key,
+                "label": use_label,
+                "path": cand_path,
+                "is_active": False,
+            })
+    return result
+
+
+def _infer_filebrowser_media_mtime(name: str, stat_mtime: float) -> float:
+    """从 SimpAI (UTC) 或 ComfyUI (北京时间 UTC+8) 文件名推断时间戳，未命中或非法日期回退 stat_mtime。"""
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+
+    fn = str(name or "").strip()
+    if not fn:
+        return float(stat_mtime)
+
+    m_simpai = re.search(r"(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})", fn)
+    if m_simpai:
+        try:
+            y, mo, d, h, mi, s = (int(g) for g in m_simpai.groups())
+            return _dt(y, mo, d, h, mi, s, tzinfo=_tz.utc).timestamp()
+        except ValueError:
+            pass
+
+    m_comfy = re.search(r"(?<!\d)(20\d{2})([01]\d)([0-3]\d)([0-2]\d)([0-5]\d)([0-5]\d)(?!\d)", fn)
+    if m_comfy:
+        try:
+            y, mo, d, h, mi, s = (int(g) for g in m_comfy.groups())
+            return _dt(y, mo, d, h, mi, s, tzinfo=_tz(_td(hours=8))).timestamp()
+        except ValueError:
+            pass
+
+    return float(stat_mtime)
+
+
+def _is_filebrowser_virtual_ws_root(root_key: str, rel_clean: str) -> bool:
+    if root_key != "output":
+        return False
+    parts = [seg for seg in str(rel_clean or "").split("/") if seg]
+    return bool(parts and parts[0] == "__ws__" and len(parts) <= 2)
+
+
+def _resolve_filebrowser_path(
+    root_key: str,
+    rel_path: str = "",
+    must_exist: bool = True,
+) -> Tuple[str, str, str]:
+    roots = _get_filebrowser_roots()
+    if root_key not in roots:
+        raise ValueError(f"Unknown folder root: {root_key}")
+    root_dir = str(roots[root_key]["path"])
+    root_abs = os.path.abspath(root_dir)
+
+    raw = (rel_path or "").replace("\\", "/")
+    if "\x00" in raw:
+        raise ValueError("Invalid null byte in path")
+    parts: List[str] = []
+    for seg in raw.split("/"):
+        seg = seg.strip()
+        if not seg or seg == ".":
+            continue
+        if seg == ".." or _is_filebrowser_blocked_name(seg):
+            raise ValueError(f"Forbidden path segment: {seg}")
+        parts.append(seg)
+
+    rel_clean = "/".join(parts)
+    if root_key == "output" and parts and parts[0] == "__ws__":
+        if len(parts) < 2:
+            raise ValueError("Invalid workspace path")
+        ws_key = parts[1]
+        ws_map = {str(item["key"]): str(item["path"]) for item in _get_all_workspace_output_dirs()}
+        if ws_key not in ws_map:
+            raise ValueError(f"Unknown workspace output: {ws_key}")
+        root_abs = os.path.abspath(ws_map[ws_key])
+        sub_parts = parts[2:]
+        target_abs = os.path.abspath(os.path.join(root_abs, *sub_parts)) if sub_parts else root_abs
+    else:
+        target_abs = os.path.abspath(os.path.join(root_abs, *parts)) if parts else root_abs
+
+    if os.path.commonpath([root_abs, target_abs]) != root_abs:
+        raise ValueError("Path escapes root directory")
+
+    real_root = os.path.realpath(root_abs)
+    real_target = os.path.realpath(target_abs)
+    allowed_bases = [real_root, os.path.realpath("/content"), os.path.realpath(tempfile.gettempdir())]
+    if not any(
+        os.path.commonpath([base, real_target]) == base
+        for base in allowed_bases
+        if base
+    ):
+        raise ValueError("Symlink target escapes allowed workspace")
+
+    if must_exist and not os.path.exists(target_abs):
+        raise FileNotFoundError(f"Path not found: {rel_clean or '/'}")
+    return root_abs, target_abs, rel_clean
+
+
+def _classify_filebrowser_kind(name: str, is_dir: bool) -> str:
+    if is_dir:
+        return "dir"
+    ext = os.path.splitext(name)[1].lower()
+    if ext in _FILEBROWSER_IMAGE_EXTS:
+        return "image"
+    if ext in _FILEBROWSER_VIDEO_EXTS:
+        return "video"
+    if ext in _FILEBROWSER_MODEL_EXTS:
+        return "model"
+    if ext in _FILEBROWSER_TEXT_EXTS:
+        return "text"
+    return "file"
+
+
+def _list_filebrowser_dir(
+    root_key: str = "output",
+    rel_path: str = "",
+    query: str = "",
+    sort_by: str = "mtime",
+    order: str = "desc",
+    recursive: bool = False,
+) -> Dict[str, Any]:
+    roots = _get_filebrowser_roots()
+    root_abs, target_abs, rel_clean = _resolve_filebrowser_path(root_key, rel_path, must_exist=False)
+    folders: List[Dict[str, Any]] = []
+    files: List[Dict[str, Any]] = []
+    virtual_ws_folders: List[Dict[str, Any]] = []
+    q_low = (query or "").strip().lower()
+
+    def _walk_recursive(base_dir: str, rel_prefix: str, badge_prefix: str, visited_dirs: set) -> None:
+        max_depth = 4
+        stack: List[Tuple[str, str, int]] = [(base_dir, "", 0)]
+        while stack:
+            cur_dir, sub_rel, depth = stack.pop()
+            try:
+                real_d = os.path.realpath(cur_dir)
+            except OSError:
+                continue
+            if real_d in visited_dirs:
+                continue
+            visited_dirs.add(real_d)
+            try:
+                with os.scandir(cur_dir) as it:
+                    entries = list(it)
+            except OSError:
+                continue
+            for entry in entries:
+                name = entry.name
+                if _is_filebrowser_blocked_name(name):
+                    continue
+                if name.startswith(".") or name.endswith((".tmp", ".part", ".linktmp")):
+                    continue
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=True)
+                except OSError:
+                    continue
+                next_sub = f"{sub_rel}/{name}" if sub_rel else name
+                if is_dir:
+                    if depth < max_depth:
+                        stack.append((entry.path, next_sub, depth + 1))
+                    continue
+                item_rel = f"{rel_prefix}/{next_sub}" if rel_prefix else next_sub
+                if badge_prefix:
+                    folder_badge = f"{badge_prefix}/{sub_rel}" if sub_rel else badge_prefix
+                else:
+                    folder_badge = sub_rel
+                if (
+                    q_low
+                    and (q_low not in name.lower())
+                    and (q_low not in item_rel.lower())
+                    and (q_low not in folder_badge.lower())
+                ):
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=True)
+                except OSError:
+                    continue
+                kind = _classify_filebrowser_kind(name, False)
+                mtime_val = float(st.st_mtime)
+                if root_key == "output" and kind in ("image", "video"):
+                    mtime_val = _infer_filebrowser_media_mtime(name, mtime_val)
+                files.append({
+                    "name": name,
+                    "rel_path": item_rel,
+                    "folder": folder_badge,
+                    "is_dir": False,
+                    "kind": kind,
+                    "size": int(st.st_size),
+                    "mtime": mtime_val,
+                })
+
+    if recursive:
+        visited_dirs = set()
+        if root_key == "output" and rel_clean == "":
+            for ws in _get_all_workspace_output_dirs():
+                ws_dir = str(ws.get("path") or "")
+                if not ws_dir or not os.path.isdir(ws_dir):
+                    continue
+                rel_pref = "" if ws.get("is_active") else f"__ws__/{ws['key']}"
+                _walk_recursive(ws_dir, rel_pref, str(ws.get("label") or ws["key"]), visited_dirs)
+        elif os.path.isdir(target_abs):
+            _walk_recursive(target_abs, rel_clean, "", visited_dirs)
+    else:
+        if os.path.isdir(target_abs):
+            try:
+                with os.scandir(target_abs) as it:
+                    for entry in it:
+                        name = entry.name
+                        if _is_filebrowser_blocked_name(name):
+                            continue
+                        if name.startswith(".") or name.endswith((".tmp", ".part", ".linktmp")):
+                            continue
+                        if q_low and q_low not in name.lower():
+                            continue
+                        try:
+                            is_dir = entry.is_dir(follow_symlinks=True)
+                            st = entry.stat(follow_symlinks=True)
+                        except OSError:
+                            continue
+                        item_rel = f"{rel_clean}/{name}" if rel_clean else name
+                        kind = _classify_filebrowser_kind(name, is_dir)
+                        mtime_val = float(st.st_mtime)
+                        if root_key == "output" and (not is_dir) and kind in ("image", "video"):
+                            mtime_val = _infer_filebrowser_media_mtime(name, mtime_val)
+                        rec = {
+                            "name": name,
+                            "rel_path": item_rel,
+                            "is_dir": is_dir,
+                            "kind": kind,
+                            "size": 0 if is_dir else int(st.st_size),
+                            "mtime": mtime_val,
+                        }
+                        if is_dir:
+                            folders.append(rec)
+                        else:
+                            files.append(rec)
+            except OSError:
+                pass
+
+        if root_key == "output" and rel_clean == "":
+            for ws in _get_all_workspace_output_dirs():
+                if ws.get("is_active"):
+                    continue
+                sib_dir = str(ws.get("path") or "")
+                if not sib_dir or not os.path.isdir(sib_dir):
+                    continue
+                has_visible = False
+                max_child_mtime = 0.0
+                try:
+                    with os.scandir(sib_dir) as sib_it:
+                        for sib_entry in sib_it:
+                            sib_name = sib_entry.name
+                            if _is_filebrowser_blocked_name(sib_name):
+                                continue
+                            if sib_name.startswith(".") or sib_name.endswith((".tmp", ".part", ".linktmp")):
+                                continue
+                            has_visible = True
+                            try:
+                                sib_is_dir = sib_entry.is_dir(follow_symlinks=True)
+                                sib_st = sib_entry.stat(follow_symlinks=True)
+                                child_mtime = float(sib_st.st_mtime)
+                                if (not sib_is_dir) and _classify_filebrowser_kind(sib_name, False) in ("image", "video"):
+                                    child_mtime = _infer_filebrowser_media_mtime(sib_name, child_mtime)
+                                if child_mtime > max_child_mtime:
+                                    max_child_mtime = child_mtime
+                            except OSError:
+                                pass
+                except OSError:
+                    has_visible = False
+                if not has_visible:
+                    continue
+                card_name = f"📦 {ws['label']} 输出"
+                if q_low and (q_low not in card_name.lower()) and (q_low not in str(ws["key"]).lower()):
+                    continue
+                if max_child_mtime <= 0.0:
+                    try:
+                        max_child_mtime = float(os.stat(sib_dir).st_mtime)
+                    except OSError:
+                        max_child_mtime = 0.0
+                virtual_ws_folders.append({
+                    "name": card_name,
+                    "rel_path": f"__ws__/{ws['key']}",
+                    "is_dir": True,
+                    "kind": "dir",
+                    "size": 0,
+                    "mtime": max_child_mtime,
+                })
+
+    reverse = str(order or "desc").lower() != "asc"
+    sort_key = str(sort_by or "mtime").lower()
+    if recursive:
+        files.sort(key=lambda x: (x["mtime"], x["name"].lower()), reverse=True)
+        files = files[:1000]
+    if sort_key == "name":
+        folders.sort(key=lambda x: x["name"].lower(), reverse=reverse)
+        files.sort(key=lambda x: x["name"].lower(), reverse=reverse)
+    elif sort_key == "size":
+        folders.sort(key=lambda x: x["name"].lower())
+        files.sort(key=lambda x: (x["size"], x["name"].lower()), reverse=reverse)
+    else:
+        folders.sort(key=lambda x: x["mtime"], reverse=True)
+        files.sort(key=lambda x: (x["mtime"], x["name"].lower()), reverse=reverse)
+
+    if virtual_ws_folders:
+        folders.extend(virtual_ws_folders)
+
+    out_payload: Dict[str, Any] = {
+        "ok": True,
+        "root": root_key,
+        "root_path": root_abs,
+        "rel_path": rel_clean,
+        "folders": folders,
+        "files": files,
+        "roots": list(roots.values()),
+    }
+    if recursive:
+        out_payload["recursive"] = True
+    return out_payload
+
+
+def _render_filebrowser_html() -> str:
+    return """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>EasyColab · 云端文件管理</title>
+<style>
+  :root {
+    --bg: #f5f7fb; --panel: #ffffff; --border: #e5e7eb; --text: #111827; --muted: #6b7280;
+    --accent: #2563eb; --accent-soft: rgba(37,99,235,0.10); --card: #f9fafb; --danger: #dc2626;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0b1120; --panel: #131c2e; --border: #1f2a40; --text: #f3f4f6; --muted: #9ca3af;
+      --accent: #60a5fa; --accent-soft: rgba(96,165,250,0.14); --card: #192338; --danger: #f87171;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); height: 100vh; display: flex; overflow: hidden; }
+  .sidebar { width: 228px; flex-shrink: 0; background: var(--panel); border-right: 1px solid var(--border); display: flex; flex-direction: column; padding: 14px 10px; gap: 6px; overflow-y: auto; }
+  .brand { font-size: 15px; font-weight: 700; padding: 4px 10px 10px; display: flex; align-items: center; gap: 8px; }
+  .side-actions { display: flex; gap: 6px; padding: 0 6px 8px; }
+  .btn { border: 1px solid var(--border); background: var(--panel); color: var(--text); border-radius: 8px; padding: 6px 10px; font-size: 12.5px; font-weight: 500; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; }
+  .btn:hover { border-color: var(--accent); color: var(--accent); }
+  .btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .btn.primary:hover { opacity: 0.92; color: #fff; }
+  .btn.danger { color: var(--danger); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .nav-title { font-size: 11px; font-weight: 600; color: var(--muted); padding: 8px 10px 4px; text-transform: uppercase; letter-spacing: .04em; }
+  .nav-item { display: flex; align-items: center; justify-content: space-between; padding: 8px 10px; border-radius: 8px; cursor: pointer; font-size: 13px; color: var(--text); border: none; background: transparent; text-align: left; width: 100%; }
+  .nav-item:hover { background: var(--card); }
+  .nav-item.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: relative; }
+  .topbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--border); }
+  .search { flex: 1; min-width: 170px; max-width: 340px; padding: 7px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 13px; outline: none; }
+  .search:focus { border-color: var(--accent); }
+  .crumbs { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; padding: 9px 16px; font-size: 13px; border-bottom: 1px solid var(--border); background: var(--panel); }
+  .crumb { cursor: pointer; color: var(--accent); font-weight: 500; }
+  .crumb.cur { color: var(--text); cursor: default; font-weight: 600; }
+  .content { flex: 1; overflow-y: auto; padding: 14px 16px 28px; }
+  .sec-label { font-size: 12px; font-weight: 600; color: var(--muted); margin: 8px 0 8px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(175px, 1fr)); gap: 10px; }
+  .grid.list { grid-template-columns: 1fr; gap: 6px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 9px; cursor: pointer; position: relative; display: flex; flex-direction: column; gap: 7px; transition: border-color .15s, transform .1s; }
+  .card:hover { border-color: var(--accent); }
+  .card.selected { border-color: var(--accent); background: var(--accent-soft); }
+  .grid.list .card { flex-direction: row; align-items: center; padding: 8px 12px; }
+  .thumb-box { width: 100%; height: 118px; border-radius: 7px; background: var(--card); display: flex; align-items: center; justify-content: center; overflow: hidden; font-size: 32px; }
+  .grid.list .thumb-box { width: 42px; height: 42px; flex-shrink: 0; font-size: 20px; }
+  .thumb-box img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .meta { min-width: 0; flex: 1; }
+  .card-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
+  .dl-btn { flex-shrink: 0; width: 26px; height: 26px; border-radius: 6px; border: 1px solid var(--border); background: var(--card); color: var(--text); text-decoration: none; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; }
+  .dl-btn:hover { border-color: var(--accent); color: var(--accent); }
+  .name { font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .badge { display: inline-block; font-size: 10.5px; padding: 1px 6px; border-radius: 4px; background: var(--accent-soft); color: var(--accent); margin-right: 4px; max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; }
+  .chk { position: absolute; top: 8px; left: 8px; width: 18px; height: 18px; accent-color: var(--accent); z-index: 2; }
+  .grid.list .chk { position: static; }
+  .empty { text-align: center; color: var(--muted); padding: 48px 16px; font-size: 13.5px; }
+  .drop-mask { position: absolute; inset: 0; background: rgba(37,99,235,0.16); border: 2px dashed var(--accent); z-index: 20; display: none; align-items: center; justify-content: center; font-size: 18px; font-weight: 700; color: var(--accent); pointer-events: none; }
+  .drop-mask.show { display: flex; }
+  .upload-bar { position: fixed; right: 16px; bottom: 16px; width: 300px; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 12px; box-shadow: 0 10px 30px rgba(0,0,0,0.18); z-index: 40; display: none; font-size: 12.5px; }
+  .progress { height: 6px; border-radius: 3px; background: var(--card); overflow: hidden; margin-top: 8px; }
+  .progress > div { height: 100%; background: var(--accent); width: 0%; transition: width .12s; }
+  .modal { position: fixed; inset: 0; background: rgba(0,0,0,0.75); z-index: 50; display: none; align-items: center; justify-content: center; padding: 20px; }
+  .modal.show { display: flex; }
+  .modal-card { background: var(--panel); border-radius: 14px; max-width: 92vw; max-height: 90vh; display: flex; flex-direction: column; overflow: hidden; border: 1px solid var(--border); }
+  .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--border); font-size: 13px; font-weight: 600; }
+  .modal-body { padding: 12px; overflow: auto; display: flex; align-items: center; justify-content: center; background: #090d16; }
+  .modal-body img, .modal-body video { max-width: 84vw; max-height: 76vh; border-radius: 8px; }
+  @media (max-width: 760px) {
+    body { flex-direction: column; }
+    .sidebar { width: 100%; flex-direction: row; border-right: none; border-bottom: 1px solid var(--border); padding: 8px; overflow-x: auto; }
+    .brand, .nav-title { display: none; }
+    .nav-item { width: auto; white-space: nowrap; }
+  }
+</style>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand">📁 EasyColab 文件管理</div>
+  <div class="side-actions">
+    <button class="btn primary" onclick="pickUpload()">⬆ 上传</button>
+    <button class="btn" onclick="createFolder()">＋ 新建</button>
+  </div>
+  <div class="nav-title">快捷目录</div>
+  <div id="roots"></div>
+</aside>
+<main class="main" id="dropZone">
+  <div class="drop-mask" id="dropMask">松手即可上传到当前目录</div>
+  <div class="topbar">
+    <input class="search" id="searchBox" placeholder="搜索当前目录文件..." oninput="loadList()" />
+    <select class="btn" id="sortSel" onchange="loadList()">
+      <option value="mtime:desc">最新优先</option>
+      <option value="name:asc">名称 A-Z</option>
+      <option value="size:desc">体积从大到小</option>
+    </select>
+    <button class="btn" id="allGalleryBtn" style="display:none" onclick="toggleAllGallery()">🖼 全部成片</button>
+    <button class="btn" id="viewBtn" onclick="toggleView()">☰ 列表</button>
+    <button class="btn" id="selBtn" onclick="toggleSelectMode()">☑ 多选</button>
+    <button class="btn" id="zipBtn" style="display:none" onclick="downloadSelectedZip()">⬇ 打包下载</button>
+    <button class="btn danger" id="delBtn" style="display:none" onclick="deleteSelected()">🗑 删除</button>
+    <button class="btn" id="autoBtn" onclick="toggleAutoRefresh()">⏱ 自动刷新</button>
+    <button class="btn" onclick="loadList()">↻ 刷新</button>
+  </div>
+  <div class="crumbs" id="crumbs"></div>
+  <div class="content" id="content"></div>
+</main>
+<input type="file" id="fileInput" multiple style="display:none" onchange="uploadFiles(this.files)" />
+<div class="upload-bar" id="uploadBar">
+  <div id="uploadMsg">正在上传...</div>
+  <div class="progress"><div id="uploadProg"></div></div>
+</div>
+<div class="modal" id="previewModal" onclick="if(event.target===this)closePreview()">
+  <div class="modal-card">
+    <div class="modal-head">
+      <span id="prevTitle" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
+      <div style="display:flex;gap:6px;">
+        <button class="btn" onclick="stepPreview(-1)">◀</button>
+        <button class="btn" onclick="stepPreview(1)">▶</button>
+        <a class="btn primary" id="prevDown" download>⬇ 下载原图</a>
+        <button class="btn" onclick="closePreview()">✕</button>
+      </div>
+    </div>
+    <div class="modal-body" id="prevBody"></div>
+  </div>
+</div>
+<script>
+const qs = new URLSearchParams(location.search);
+let curRoot = qs.get("root") || "output";
+let curPath = qs.get("path") || "";
+let listMode = false;
+let selectMode = false;
+let forceAllGallery = false;
+let selected = new Set();
+let curData = { folders: [], files: [], roots: [], galleryFiles: null };
+let curGalleryFiles = [];
+let previewIdx = -1;
+let autoTimer = null;
+
+function fmtBytes(n) {
+  if (!n) return "0 B";
+  const u = ["B", "KiB", "MiB", "GiB"];
+  let i = 0, v = n;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return (i === 0 ? v : v.toFixed(v >= 10 ? 1 : 2)) + " " + u[i];
+}
+function fmtTime(ts) {
+  if (!ts) return "";
+  const d = (Date.now() / 1000) - ts;
+  if (d < 60) return "刚刚";
+  if (d < 3600) return Math.floor(d / 60) + " 分钟前";
+  if (d < 86400) return Math.floor(d / 3600) + " 小时前";
+  const dt = new Date(ts * 1000);
+  return dt.toISOString().slice(0, 16).replace("T", " ");
+}
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+async function apiJson(url, opts) {
+  const r = await fetch(url, opts);
+  const j = await r.json();
+  if (!r.ok || j.ok === false) throw new Error(j.detail || j.error || ("HTTP " + r.status));
+  return j;
+}
+function syncUrl() {
+  const u = new URL(location.href);
+  u.searchParams.set("root", curRoot);
+  if (curPath) u.searchParams.set("path", curPath); else u.searchParams.delete("path");
+  history.replaceState(null, "", u);
+}
+function updateAllGalleryButton(autoActive = false) {
+  const btn = document.getElementById("allGalleryBtn");
+  if (!btn) return;
+  const isGalleryRoot = (curRoot === "output" || curRoot === "temp");
+  btn.style.display = isGalleryRoot ? "inline-flex" : "none";
+  btn.classList.toggle("primary", isGalleryRoot && (forceAllGallery || autoActive));
+}
+function toggleAllGallery() {
+  forceAllGallery = !forceAllGallery;
+  if (forceAllGallery && curPath) curPath = "";
+  loadList();
+}
+async function loadList(silent = false) {
+  const [sortBy, order] = document.getElementById("sortSel").value.split(":");
+  const q = document.getElementById("searchBox").value.trim();
+  syncUrl();
+  try {
+    const baseQs = `root=${encodeURIComponent(curRoot)}&path=${encodeURIComponent(curPath)}&q=${encodeURIComponent(q)}&sort=${sortBy}&order=${order}`;
+    const data = await apiJson(`/easycolab_files/api/list?${baseQs}`);
+    const isGalleryRoot = (curRoot === "output" || curRoot === "temp");
+    const shouldAutoRec = (curRoot === "output" && curPath === "" && ((data.folders || []).length > 0 || (data.files || []).length > 0));
+    let autoActive = false;
+    if (isGalleryRoot && curPath === "" && (forceAllGallery || shouldAutoRec)) {
+      const recData = await apiJson(`/easycolab_files/api/list?${baseQs}&recursive=1`);
+      data.galleryFiles = (recData.files || []).filter(f => f.kind === "image" || f.kind === "video");
+      autoActive = shouldAutoRec;
+    } else {
+      data.galleryFiles = null;
+    }
+    curData = data;
+    updateAllGalleryButton(autoActive);
+    if (!silent) {
+      selected.clear();
+      updateSelectionButtons();
+    }
+    renderRoots();
+    renderCrumbs();
+    renderContent();
+  } catch (e) {
+    if (!silent) {
+      document.getElementById("content").innerHTML = `<div class="empty">读取目录失败：${esc(e.message || e)}</div>`;
+    }
+  }
+}
+function toggleAutoRefresh() {
+  const btn = document.getElementById("autoBtn");
+  if (autoTimer) {
+    clearInterval(autoTimer);
+    autoTimer = null;
+    btn.classList.remove("primary");
+    btn.textContent = "⏱ 自动刷新";
+  } else {
+    autoTimer = setInterval(() => {
+      if (!document.hidden && !selectMode) loadList(true);
+    }, 8000);
+    btn.classList.add("primary");
+    btn.textContent = "⏱ 自动刷新中";
+  }
+}
+function renderRoots() {
+  const el = document.getElementById("roots");
+  const icons = { output: "🖼", temp: "⚡", input: "📥", checkpoints: "📦", diffusion_models: "🧠", loras: "✨", workflows: "🧩", comfy_root: "📁", drive: "☁️" };
+  el.innerHTML = (curData.roots || []).map(r =>
+    `<button class="nav-item ${r.id === curRoot ? "active" : ""}" onclick="switchRoot('${esc(r.id)}')">
+      <span>${icons[r.id] || "📁"} ${esc(r.label_zh)}</span>
+    </button>`
+  ).join("");
+}
+function switchRoot(id) { curRoot = id; curPath = ""; forceAllGallery = false; loadList(); }
+function renderCrumbs() {
+  const rootObj = (curData.roots || []).find(r => r.id === curRoot) || { label_zh: curRoot };
+  const parts = curPath ? curPath.split("/").filter(Boolean) : [];
+  const wsNames = {
+    simpai: "SimpAI",
+    allinone: "全能整合 AllInOne",
+    qwen21: "Qwen 2.1",
+    sdxl: "SDXL",
+    h3: "MiniMax H3",
+    common: "通用输出",
+  };
+  let html = `<span class="crumb ${parts.length ? "" : "cur"}" onclick="openPath('')">${esc(rootObj.label_zh)}</span>`;
+  let acc = "";
+  parts.forEach((p, idx) => {
+    acc = acc ? (acc + "/" + p) : p;
+    if (curRoot === "output" && idx === 0 && p === "__ws__" && parts.length >= 2) {
+      return;
+    }
+    let disp = p;
+    if (curRoot === "output" && idx === 1 && parts[0] === "__ws__") {
+      const baseKey = p.endsWith("_drive") ? p.slice(0, -6) : p;
+      const baseName = wsNames[baseKey] || p;
+      disp = "📦 " + (p.endsWith("_drive") ? `${baseName} (云盘)` : baseName) + " 输出";
+    }
+    const isLast = idx === parts.length - 1;
+    html += ` <span>/</span> <span class="crumb ${isLast ? "cur" : ""}" onclick="${isLast ? "" : `openPath('${esc(acc)}')`}">${esc(disp)}</span>`;
+  });
+  document.getElementById("crumbs").innerHTML = html;
+}
+function openPath(rel) { curPath = rel; if (rel) forceAllGallery = false; loadList(); }
+function toggleView() {
+  listMode = !listMode;
+  document.getElementById("viewBtn").textContent = listMode ? "⊞ 网格" : "☰ 列表";
+  renderContent();
+}
+function toggleSelectMode() {
+  selectMode = !selectMode;
+  if (!selectMode) selected.clear();
+  document.getElementById("selBtn").classList.toggle("primary", selectMode);
+  updateSelectionButtons();
+  renderContent();
+}
+function updateSelectionButtons() {
+  const has = selected.size > 0;
+  document.getElementById("zipBtn").style.display = has ? "inline-flex" : "none";
+  document.getElementById("delBtn").style.display = has ? "inline-flex" : "none";
+  document.getElementById("zipBtn").textContent = `⬇ 打包下载 (${selected.size})`;
+  document.getElementById("delBtn").textContent = `🗑 删除 (${selected.size})`;
+}
+function togglePick(rel, ev) {
+  if (ev) ev.stopPropagation();
+  if (selected.has(rel)) selected.delete(rel); else selected.add(rel);
+  updateSelectionButtons();
+  renderContent();
+}
+function _renderFileCards(filesList, cls) {
+  return filesList.map((f, idx) => {
+    const sel = selected.has(f.rel_path);
+    const icon = f.kind === "video" ? "🎬" : f.kind === "model" ? "🧠" : f.kind === "text" ? "📄" : "📦";
+    const thumb = f.kind === "image"
+      ? `<img loading="lazy" src="/easycolab_files/api/thumb?root=${encodeURIComponent(curRoot)}&path=${encodeURIComponent(f.rel_path)}" />`
+      : icon;
+    const dlUrl = `/easycolab_files/api/download?root=${encodeURIComponent(curRoot)}&path=${encodeURIComponent(f.rel_path)}`;
+    const badgeHtml = f.folder ? `<span class="badge" title="${esc(f.folder)}">${esc(f.folder)}</span>` : "";
+    return `<div class="card ${sel ? "selected" : ""}" onclick="${selectMode ? `togglePick('${esc(f.rel_path)}')` : `openFile(${idx})`}">
+      ${selectMode ? `<input type="checkbox" class="chk" ${sel ? "checked" : ""} onclick="togglePick('${esc(f.rel_path)}',event)" />` : ""}
+      <div class="thumb-box">${thumb}</div>
+      <div class="card-row">
+        <div class="meta"><div class="name" title="${esc(f.name)}">${esc(f.name)}</div><div class="sub">${badgeHtml}${fmtBytes(f.size)} · ${fmtTime(f.mtime)}</div></div>
+        <a class="dl-btn" title="下载原文件" href="${dlUrl}" download onclick="event.stopPropagation()">⬇</a>
+      </div>
+    </div>`;
+  }).join("");
+}
+function renderContent() {
+  const el = document.getElementById("content");
+  const cls = listMode ? "grid list" : "grid";
+  let html = "";
+  if (curData.folders.length) {
+    html += `<div class="sec-label">文件夹 (${curData.folders.length})</div><div class="${cls}">` +
+      curData.folders.map(f => {
+        const sel = selected.has(f.rel_path);
+        return `<div class="card ${sel ? "selected" : ""}" onclick="${selectMode ? `togglePick('${esc(f.rel_path)}')` : `openPath('${esc(f.rel_path)}')`}">
+          ${selectMode ? `<input type="checkbox" class="chk" ${sel ? "checked" : ""} onclick="togglePick('${esc(f.rel_path)}',event)" />` : ""}
+          <div class="thumb-box">📁</div>
+          <div class="meta"><div class="name" title="${esc(f.name)}">${esc(f.name)}</div><div class="sub">${fmtTime(f.mtime)}</div></div>
+        </div>`;
+      }).join("") + `</div>`;
+  }
+  const hasGallery = Array.isArray(curData.galleryFiles);
+  if (hasGallery) {
+    curGalleryFiles = curData.galleryFiles;
+    if (curGalleryFiles.length) {
+      const galTitle = curRoot === "output"
+        ? `🖼 全部工作区成片（跨目录汇总 · ${curGalleryFiles.length}）`
+        : `🖼 最近成片（跨日期汇总 · ${curGalleryFiles.length}）`;
+      html += `<div class="sec-label">${galTitle}</div><div class="${cls}">` +
+        _renderFileCards(curGalleryFiles, cls) + `</div>`;
+    }
+  } else {
+    curGalleryFiles = curData.files || [];
+    if (curGalleryFiles.length) {
+      html += `<div class="sec-label">文件 (${curGalleryFiles.length})</div><div class="${cls}">` +
+        _renderFileCards(curGalleryFiles, cls) + `</div>`;
+    }
+  }
+  if (!html) html = `<div class="empty">当前目录暂无文件，可直接把图片拖进来上传</div>`;
+  el.innerHTML = html;
+}
+function openFile(idx) {
+  const f = curGalleryFiles[idx];
+  if (!f) return;
+  if (f.kind === "image" || f.kind === "video") {
+    previewIdx = idx;
+    showPreview(f);
+  } else {
+    location.href = `/easycolab_files/api/download?root=${encodeURIComponent(curRoot)}&path=${encodeURIComponent(f.rel_path)}`;
+  }
+}
+function showPreview(f) {
+  const inlineUrl = `/easycolab_files/api/download?root=${encodeURIComponent(curRoot)}&path=${encodeURIComponent(f.rel_path)}&inline=1`;
+  const downUrl = `/easycolab_files/api/download?root=${encodeURIComponent(curRoot)}&path=${encodeURIComponent(f.rel_path)}`;
+  const thumbUrl = `/easycolab_files/api/thumb?root=${encodeURIComponent(curRoot)}&path=${encodeURIComponent(f.rel_path)}`;
+  const safeThumbUrl = thumbUrl.replace(/['"()\\\\]/g, ch => "%" + ch.charCodeAt(0).toString(16).toUpperCase());
+  const mediaFiles = curGalleryFiles.filter(x => x.kind === "image" || x.kind === "video");
+  const pos = mediaFiles.indexOf(f) + 1;
+  const counterPrefix = pos > 0 ? `${pos} / ${mediaFiles.length} · ` : "";
+  const folderPrefix = f.folder ? `[${f.folder}] ` : "";
+  document.getElementById("prevTitle").textContent = `${counterPrefix}${folderPrefix}${f.name} (${fmtBytes(f.size)})`;
+  document.getElementById("prevDown").href = downUrl;
+  document.getElementById("prevBody").innerHTML = f.kind === "video"
+    ? `<video src="${inlineUrl}" controls autoplay></video>`
+    : `<img src="${inlineUrl}" style="background:url('${safeThumbUrl}') center/contain no-repeat;min-width:240px;min-height:240px;" onload="this.style.background='none';this.style.minWidth='';this.style.minHeight='';" />`;
+  document.getElementById("previewModal").classList.add("show");
+  if (mediaFiles.length > 1 && pos > 0) {
+    const curIdx = pos - 1;
+    const preloaded = new Set();
+    [-1, 1].forEach(delta => {
+      const adj = mediaFiles[(curIdx + delta + mediaFiles.length) % mediaFiles.length];
+      if (adj && adj !== f && adj.kind === "image" && !preloaded.has(adj.rel_path)) {
+        preloaded.add(adj.rel_path);
+        const pre = new Image();
+        pre.src = `/easycolab_files/api/download?root=${encodeURIComponent(curRoot)}&path=${encodeURIComponent(adj.rel_path)}&inline=1`;
+      }
+    });
+  }
+}
+function closePreview() {
+  document.getElementById("previewModal").classList.remove("show");
+  document.getElementById("prevBody").innerHTML = "";
+}
+function stepPreview(delta) {
+  const files = curGalleryFiles || [];
+  for (let i = 1; i <= files.length; i++) {
+    const nxt = (previewIdx + delta * i + files.length) % files.length;
+    if (files[nxt].kind === "image" || files[nxt].kind === "video") {
+      previewIdx = nxt;
+      showPreview(files[nxt]);
+      return;
+    }
+  }
+}
+document.addEventListener("keydown", e => {
+  if (!document.getElementById("previewModal").classList.contains("show")) return;
+  if (e.key === "Escape") closePreview();
+  if (e.key === "ArrowLeft") stepPreview(-1);
+  if (e.key === "ArrowRight") stepPreview(1);
+});
+function pickUpload() { document.getElementById("fileInput").click(); }
+async function uploadFiles(files) {
+  const arr = Array.from(files || []);
+  if (!arr.length) return;
+  const bar = document.getElementById("uploadBar");
+  const msg = document.getElementById("uploadMsg");
+  const prog = document.getElementById("uploadProg");
+  bar.style.display = "block";
+  for (let i = 0; i < arr.length; i++) {
+    const file = arr[i];
+    msg.textContent = `正在上传 (${i + 1}/${arr.length})：${file.name}`;
+    await new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", `/easycolab_files/api/upload_raw?root=${encodeURIComponent(curRoot)}&path=${encodeURIComponent(curPath)}&filename=${encodeURIComponent(file.name)}`);
+      xhr.upload.onprogress = ev => {
+        if (ev.lengthComputable) prog.style.width = Math.round((ev.loaded / ev.total) * 100) + "%";
+      };
+      xhr.onload = () => (xhr.status >= 200 && xhr.status < 300) ? resolve() : reject(new Error(xhr.responseText));
+      xhr.onerror = () => reject(new Error("Network error"));
+      xhr.send(file);
+    });
+  }
+  bar.style.display = "none";
+  prog.style.width = "0%";
+  document.getElementById("fileInput").value = "";
+  loadList();
+}
+async function createFolder() {
+  const name = prompt("新建文件夹名称：");
+  if (!name || !name.trim()) return;
+  await apiJson("/easycolab_files/api/mkdir", {
+    method: "POST", headers: {"Content-Type":"application/json"},
+    body: JSON.stringify({ root: curRoot, path: curPath, name: name.trim() })
+  });
+  loadList();
+}
+async function deleteSelected() {
+  if (!selected.size || !confirm(`确定删除选中的 ${selected.size} 项？`)) return;
+  await apiJson("/easycolab_files/api/delete", {
+    method: "POST", headers: {"Content-Type":"application/json"},
+    body: JSON.stringify({ root: curRoot, paths: Array.from(selected) })
+  });
+  loadList();
+}
+async function downloadSelectedZip() {
+  if (!selected.size) return;
+  const resp = await fetch("/easycolab_files/api/download_zip", {
+    method: "POST", headers: {"Content-Type":"application/json"},
+    body: JSON.stringify({ root: curRoot, paths: Array.from(selected) })
+  });
+  if (!resp.ok) return alert("打包下载失败");
+  const blob = await resp.blob();
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `${curRoot}_files.zip`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+const dz = document.getElementById("dropZone");
+const dm = document.getElementById("dropMask");
+if (dz && dm) {
+  dz.addEventListener("dragover", e => { e.preventDefault(); dm.classList.add("show"); });
+  dz.addEventListener("dragleave", e => { if (!dz.contains(e.relatedTarget)) dm.classList.remove("show"); });
+  dz.addEventListener("drop", e => { e.preventDefault(); dm.classList.remove("show"); uploadFiles(e.dataTransfer.files); });
+}
+loadList();
+</script>
+</body>
+</html>"""
+
+
 def attach_macos_api_routes(app: FastAPI):
     """在 Gradio 底层的 FastAPI 实例上挂载原生 macOS 客户端接口 + OpenAI / Anthropic 双协议 API 网关"""
     global API_AUTH_KEY, API_REQUEST_COUNT
@@ -9220,6 +25714,10 @@ def attach_macos_api_routes(app: FastAPI):
         if touch:
             touch_activity()
         return get_gpu_status_dict(model_id=model_id)
+
+    @app.get("/minimax_api/client_manifest")
+    def api_client_manifest():
+        return get_client_manifest_dict()
 
     @app.post("/minimax_api/select_model")
     def api_select_model(req: SelectModelRequest):
@@ -9238,8 +25736,9 @@ def attach_macos_api_routes(app: FastAPI):
 
     @app.post("/minimax_api/config_idle")
     def api_config_idle(req: IdleConfigRequest):
-        global IDLE_TIMEOUT_MINUTES
+        global IDLE_TIMEOUT_MINUTES, IDLE_AUTO_RELEASE_TRIGGERED
         IDLE_TIMEOUT_MINUTES = req.idle_timeout_minutes
+        IDLE_AUTO_RELEASE_TRIGGERED = False
         touch_activity()
         return get_gpu_status_dict()
 
@@ -9996,13 +26495,25 @@ def attach_macos_api_routes(app: FastAPI):
                 model_id_override=norm_id,
             )
         target_id = norm_id if (norm_id and norm_id in MODEL_CATALOG) else SELECTED_MODEL_ID
-        if not MODEL_DOWNLOAD_STATE["is_downloading"]:
-            t = threading.Thread(
-                target=download_model_weights_core,
-                args=(target_id, req.hf_token),
-                daemon=True,
-            )
-            t.start()
+        should_start = False
+        with _ASYNC_CLAIM_LOCK:
+            if not MODEL_DOWNLOAD_STATE["is_downloading"]:
+                MODEL_DOWNLOAD_STATE["is_downloading"] = True
+                MODEL_DOWNLOAD_STATE["progress"] = 0.02
+                MODEL_DOWNLOAD_STATE["message"] = f"正在为 {MODEL_CATALOG[target_id]['name']} 启动 8 路并发 HTTP Range 极速下载通道..."
+                should_start = True
+        if should_start:
+            try:
+                t = threading.Thread(
+                    target=download_model_weights_core,
+                    args=(target_id, req.hf_token),
+                    kwargs={"_preclaimed": True},
+                    daemon=True,
+                )
+                t.start()
+            except Exception:
+                MODEL_DOWNLOAD_STATE["is_downloading"] = False
+                raise
         return get_gpu_status_dict(model_id=target_id)
 
     @app.post("/minimax_api/load_model")
@@ -10022,13 +26533,25 @@ def attach_macos_api_routes(app: FastAPI):
                 model_id_override=norm_id,
             )
         target_id = norm_id if (norm_id and norm_id in MODEL_CATALOG) else SELECTED_MODEL_ID
-        if not MODEL_DOWNLOAD_STATE["is_loading_vram"]:
-            t = threading.Thread(
-                target=load_model_to_vram_core,
-                args=(target_id, req.precision_mode, req.offload_mode, req.hf_token, req.context_length),
-                daemon=True,
-            )
-            t.start()
+        should_load = False
+        with _ASYNC_CLAIM_LOCK:
+            if not MODEL_DOWNLOAD_STATE["is_loading_vram"]:
+                MODEL_DOWNLOAD_STATE["is_loading_vram"] = True
+                MODEL_DOWNLOAD_STATE["progress"] = 0.12
+                MODEL_DOWNLOAD_STATE["message"] = f"正在评估显存余量并装载 {MODEL_CATALOG[target_id]['name']} 至 GPU..."
+                should_load = True
+        if should_load:
+            try:
+                t = threading.Thread(
+                    target=load_model_to_vram_core,
+                    args=(target_id, req.precision_mode, req.offload_mode, req.hf_token, req.context_length),
+                    kwargs={"_preclaimed": True},
+                    daemon=True,
+                )
+                t.start()
+            except Exception:
+                MODEL_DOWNLOAD_STATE["is_loading_vram"] = False
+                raise
         return get_gpu_status_dict(model_id=target_id)
 
     @app.post("/minimax_api/unload_model")
@@ -10195,25 +26718,333 @@ def attach_macos_api_routes(app: FastAPI):
     # --------------------------------------------------------------------------
     # ComfyUI 云端节点工作台与 Google Drive 持久化专用接口 (/minimax_api/comfyui/*)
     # --------------------------------------------------------------------------
+    def _apply_hf_env(hf_token: Optional[str], hf_repo: Optional[str]):
+        if hf_token and str(hf_token).strip():
+            clean_hf_tok = str(hf_token).strip()
+            os.environ["HF_TOKEN"] = clean_hf_tok
+            os.environ["HUGGINGFACE_HUB_TOKEN"] = clean_hf_tok
+            os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
+        if hf_repo and str(hf_repo).strip():
+            os.environ["EASYCOLAB_HF_MODEL_REPO"] = str(hf_repo).strip()
+
     @app.get("/minimax_api/comfyui/status")
     def api_comfyui_status():
         return {"ok": True, "comfyui": get_comfyui_status_dict()}
 
     @app.post("/minimax_api/comfyui/start")
     def api_comfyui_start(req: ComfyStartRequest):
+        global _WORKSPACE_SWITCH_SEQ, _ACTIVE_START_SEQ
         touch_activity()
-        if not COMFYUI_STATE["is_starting"]:
-            threading.Thread(
-                target=start_comfyui_core,
-                args=(req.unload_existing, req.force_restart),
-                daemon=True,
-            ).start()
+        if req.profile is not None and str(req.profile).strip() and not _is_known_comfy_profile(req.profile):
+            res = get_gpu_status_dict(model_id=SELECTED_MODEL_ID)
+            res["action_ok"] = False
+            res["action_message"] = f"无效或未注册的 ComfyUI 工作区: {req.profile}"
+            res["active_profile"] = _get_active_comfy_profile()
+            return res
+        _apply_hf_env(req.hf_token, req.hf_repo)
+        _try_adopt_running_comfyui()
+        cur_profile = _get_active_comfy_profile()
+        target_profile = _normalize_comfy_profile(req.profile) if req.profile is not None else cur_profile
+        raw_pg = getattr(req, "prewarm_groups", None)
+        norm_pg: Optional[List[str]] = None
+        if target_profile == "allinone" and raw_pg is not None:
+            norm_grp_fn = globals().get("_normalize_allinone_prewarm_groups")
+            norm_pg = norm_grp_fn(raw_pg) if callable(norm_grp_fn) else list(raw_pg)
+        should_start = False
+        my_start_seq: Optional[int] = None
+        with _ASYNC_CLAIM_LOCK:
+            cur_profile = _get_active_comfy_profile()
+            cur_target = str(COMFYUI_STATE.get("target_profile") or cur_profile)
+            already_ready = (
+                COMFYUI_STATE["is_running"]
+                and bool(COMFYUI_STATE.get("public_url"))
+                and not req.force_restart
+                and not COMFYUI_STATE.get("is_switching")
+                and target_profile == cur_profile
+            )
+            same_inflight_start = (
+                COMFYUI_STATE["is_starting"]
+                and not req.force_restart
+                and target_profile == cur_target
+            )
+            if not already_ready and not same_inflight_start:
+                was_running = bool(COMFYUI_STATE.get("is_running"))
+                was_starting = bool(COMFYUI_STATE.get("is_starting"))
+                is_switch = (target_profile != cur_profile) or bool(req.force_restart)
+                _WORKSPACE_SWITCH_SEQ += 1
+                my_start_seq = _WORKSPACE_SWITCH_SEQ
+                _ACTIVE_START_SEQ = my_start_seq
+                COMFYUI_STATE["switch_seq"] = my_start_seq
+                bump_st = globals().get("_bump_status_seq_locked")
+                if callable(bump_st):
+                    bump_st()
+                COMFYUI_STATE["target_profile"] = target_profile
+                COMFYUI_STATE["is_switching"] = is_switch
+                if is_switch:
+                    clear_fn = globals().get("_clear_stale_workspace_runtime_state")
+                    if callable(clear_fn):
+                        clear_fn(clear_starting=False, reset_local_port=False)
+                    else:
+                        COMFYUI_STATE["is_running"] = False
+                        COMFYUI_STATE["public_url"] = ""
+                        COMFYUI_STATE["simpai_comfy_ready"] = False
+                        SIMPAI_STATE["comfy_public_url"] = ""
+                        SIMPAI_STATE["forge_neo_running"] = False
+                        SIMPAI_STATE["forge_neo_url"] = ""
+                if req.profile is not None and not (was_running or was_starting):
+                    set_comfyui_profile_core(req.profile)
+                if target_profile == "allinone" and norm_pg is not None:
+                    COMFYUI_STATE["prewarm_groups"] = list(norm_pg)
+                COMFYUI_STATE["is_starting"] = True
+                COMFYUI_STATE["progress"] = 0.06
+                COMFYUI_STATE["status_message"] = (
+                    f"正在切换并初始化 {target_profile} 工作区..."
+                    if is_switch
+                    else "正在初始化 ComfyUI 环境与 Google Drive 持久化目录..."
+                )
+                should_start = True
+        if should_start:
+            start_kwargs: Dict[str, Any] = {
+                "unload_existing": req.unload_existing,
+                "force_restart": req.force_restart,
+                "profile": req.profile,
+                "prewarm_model": req.prewarm_model,
+                "_preclaimed": True,
+                "_start_seq": my_start_seq,
+            }
+            if target_profile == "allinone" and norm_pg is not None:
+                start_kwargs["prewarm_groups"] = norm_pg
+            try:
+                threading.Thread(
+                    target=start_comfyui_core,
+                    kwargs=start_kwargs,
+                    daemon=True,
+                ).start()
+            except Exception:
+                with _ASYNC_CLAIM_LOCK:
+                    if my_start_seq is None or _ACTIVE_START_SEQ == my_start_seq:
+                        COMFYUI_STATE["is_starting"] = False
+                        COMFYUI_STATE["is_switching"] = False
+                raise
         return get_gpu_status_dict(model_id=SELECTED_MODEL_ID)
+
+    @app.post("/minimax_api/comfyui/prewarm")
+    def api_comfyui_prewarm(req: ComfyPrewarmRequest):
+        touch_activity()
+        raw_profile = getattr(req, "profile", None)
+        if raw_profile is not None and str(raw_profile).strip() and not _is_known_comfy_profile(raw_profile):
+            res = get_gpu_status_dict(model_id=SELECTED_MODEL_ID)
+            res["action_ok"] = False
+            res["action_message"] = f"无效或未注册的 ComfyUI 工作区: {raw_profile}"
+            res["active_profile"] = _get_active_comfy_profile()
+            return res
+
+        target_profile = (
+            _normalize_comfy_profile(raw_profile)
+            if raw_profile is not None and str(raw_profile).strip()
+            else _get_active_comfy_profile()
+        )
+        raw_groups = getattr(req, "prewarm_groups", None)
+        if raw_groups is None:
+            raw_groups = getattr(req, "groups", None)
+
+        norm_groups: Optional[List[str]] = None
+        if target_profile == "allinone":
+            norm_grp_fn = globals().get("_normalize_allinone_prewarm_groups")
+            if raw_groups is not None:
+                norm_groups = norm_grp_fn(raw_groups) if callable(norm_grp_fn) else list(raw_groups)
+            else:
+                cur_pg = COMFYUI_STATE.get("prewarm_groups")
+                if cur_pg is not None and callable(norm_grp_fn):
+                    norm_groups = norm_grp_fn(cur_pg)
+                elif isinstance(cur_pg, (list, tuple)):
+                    norm_groups = list(cur_pg)
+                else:
+                    norm_groups = ["qwen21"]
+            if not norm_groups:
+                res = get_gpu_status_dict(model_id=SELECTED_MODEL_ID)
+                res["action_ok"] = False
+                res["action_message"] = "请至少勾选一个要预热的模型"
+                return res
+
+        _apply_hf_env(getattr(req, "hf_token", None), getattr(req, "hf_repo", None))
+        comfy_root, persist_root, _, _, _ = _resolve_comfyui_paths_safe(target_profile)
+
+        selected_wf = ""
+        if target_profile == "allinone" and norm_groups is not None:
+            COMFYUI_STATE["prewarm_groups"] = list(norm_groups)
+            if bool(getattr(req, "update_default_workflow", True)):
+                aio_sync_fn = globals().get("_sync_allinone_default_workflow")
+                if callable(aio_sync_fn):
+                    selected_wf = aio_sync_fn(comfy_root, persist_root, prewarm_groups=norm_groups) or ""
+
+        prewarm_fn = globals().get("_start_prewarm_profile_models_async")
+        if callable(prewarm_fn):
+            force_flag = bool(getattr(req, "force", True))
+            if target_profile == "allinone" and norm_groups is not None:
+                prewarm_fn(target_profile, persist_root, force=force_flag, prewarm_groups=norm_groups)
+            else:
+                prewarm_fn(target_profile, persist_root, force=force_flag)
+
+        labels_map = globals().get("ALLINONE_PREWARM_GROUP_LABELS_ZH") or {
+            "qwen21": "Qwen 2.1",
+            "sdxl": "SDXL",
+            "h3_image": "H3 图像",
+            "h3_video": "H3 视频",
+        }
+        if target_profile == "allinone" and norm_groups:
+            grp_desc = " + ".join(labels_map.get(g, g) for g in norm_groups)
+            action_msg = f"已开始后台预热所选模型：{grp_desc}"
+        else:
+            action_msg = f"已开始后台预热 {target_profile.upper()} 工作区模型"
+
+        res = get_gpu_status_dict(model_id=SELECTED_MODEL_ID)
+        res["action_ok"] = True
+        res["action_message"] = action_msg
+        if norm_groups is not None:
+            res["prewarm_groups"] = list(norm_groups)
+        if selected_wf:
+            res["default_workflow"] = selected_wf
+        return res
+
+    @app.post("/minimax_api/comfyui/profile")
+    def api_comfyui_profile(req: ComfyProfileRequest):
+        touch_activity()
+        if not _is_known_comfy_profile(req.profile):
+            res = get_gpu_status_dict(model_id=SELECTED_MODEL_ID)
+            res["action_ok"] = False
+            res["action_message"] = f"无效或未注册的 ComfyUI 工作区: {req.profile}"
+            res["active_profile"] = _get_active_comfy_profile()
+            res["is_switching"] = bool(COMFYUI_STATE.get("is_switching", False))
+            res["switch_seq"] = int(COMFYUI_STATE.get("switch_seq", 0))
+            res["status_seq"] = int(COMFYUI_STATE.get("status_seq", 0))
+            res["target_profile"] = str(COMFYUI_STATE.get("target_profile") or res["active_profile"])
+            res["simpai_comfy_ready"] = bool(COMFYUI_STATE.get("simpai_comfy_ready", False))
+            return res
+        _try_adopt_running_comfyui()
+        import contextlib
+        norm = _normalize_comfy_profile(req.profile)
+        cur = _get_active_comfy_profile()
+        my_seq = int(COMFYUI_STATE.get("switch_seq", 0))
+        need_stop = False
+        claim_lock = globals().get("_ASYNC_CLAIM_LOCK")
+        with (claim_lock if claim_lock is not None else contextlib.nullcontext()):
+            cur = _get_active_comfy_profile()
+
+            def _profile_port_active_non_ghost(p: int) -> bool:
+                act_fn = globals().get("_is_loopback_port_actively_open")
+                if callable(act_fn):
+                    return bool(act_fn(p))
+                port_open_fn = globals().get("_is_loopback_port_open")
+                if not callable(port_open_fn) or not port_open_fn(p):
+                    return False
+                cls_fn = globals().get("_classify_port_holders")
+                if callable(cls_fn):
+                    try:
+                        info = cls_fn((int(p),)).get(int(p)) or {}
+                        if info.get("d_state_pids") and not info.get("killable_pids"):
+                            return False
+                    except Exception:
+                        pass
+                return True
+
+            profile_engine_ports = {
+                int(globals().get("COMFY_BACKEND") or 28188),
+                int(globals().get("SIMPAI_BACKEND") or 28186),
+                int(globals().get("SIMPAI_COMFY_BACKEND") or 8187),
+                int(globals().get("FORGE_BACKEND") or 27861),
+            }
+            for _pk in ("local_port", "actual_simpai_main_port", "actual_simpai_comfy_port", "actual_forge_port"):
+                _pv = COMFYUI_STATE.get(_pk)
+                if _pv:
+                    profile_engine_ports.add(int(_pv))
+            any_engine_open = any(_profile_port_active_non_ghost(p) for p in sorted(profile_engine_ports))
+            if norm != cur:
+                my_seq = int(globals().get("_WORKSPACE_SWITCH_SEQ", 0)) + 1
+                globals()["_WORKSPACE_SWITCH_SEQ"] = my_seq
+                COMFYUI_STATE["switch_seq"] = my_seq
+                bump_st = globals().get("_bump_status_seq_locked")
+                if callable(bump_st):
+                    bump_st()
+                COMFYUI_STATE["target_profile"] = norm
+                COMFYUI_STATE["is_switching"] = True
+                need_stop = bool(
+                    COMFYUI_STATE.get("is_running")
+                    or COMFYUI_STATE.get("is_starting")
+                    or any_engine_open
+                )
+                clear_fn = globals().get("_clear_stale_workspace_runtime_state")
+                if callable(clear_fn):
+                    clear_fn(clear_starting=False, reset_local_port=False, status_message=f"正在切换至 {norm} 工作区...")
+                else:
+                    COMFYUI_STATE["is_running"] = False
+                    COMFYUI_STATE["public_url"] = ""
+                    COMFYUI_STATE["simpai_comfy_ready"] = False
+                    SIMPAI_STATE["comfy_public_url"] = ""
+        ok = True
+        msg = ""
+        active_prof = cur
+        try:
+            comfy_lock = globals().get("COMFYUI_LOCK")
+            with (comfy_lock if comfy_lock is not None else contextlib.nullcontext()):
+                if norm != cur and (need_stop or COMFYUI_STATE.get("is_running") or COMFYUI_STATE.get("is_starting")):
+                    stop_comfyui_core(
+                        sync_before_stop=(os.environ.get("EASYCOLAB_DISABLE_BG_DRIVE_SYNC") != "1"),
+                        sync_timeout_s=10.0,
+                        flush_wait_s=4.0,
+                        _bump_seq=False,
+                        _sync_profile=cur,
+                    )
+                # Only apply profile if no newer switch superseded this request
+                if norm == cur or int(globals().get("_WORKSPACE_SWITCH_SEQ", my_seq)) == my_seq:
+                    ok, msg, active_prof = set_comfyui_profile_core(norm)
+                else:
+                    active_prof = _get_active_comfy_profile()
+                    msg = f"已有更新的工作区切换请求（当前目标: {active_prof}）"
+        finally:
+            with (claim_lock if claim_lock is not None else contextlib.nullcontext()):
+                if int(globals().get("_WORKSPACE_SWITCH_SEQ", my_seq)) == my_seq:
+                    COMFYUI_STATE["is_switching"] = False
+                bump_st = globals().get("_bump_status_seq_locked")
+                if callable(bump_st):
+                    bump_st()
+        res = get_gpu_status_dict(model_id=SELECTED_MODEL_ID)
+        res["action_ok"] = ok
+        res["action_message"] = msg
+        res["active_profile"] = active_prof
+        res["is_switching"] = bool(COMFYUI_STATE.get("is_switching", False))
+        res["switch_seq"] = int(COMFYUI_STATE.get("switch_seq", 0))
+        res["status_seq"] = int(COMFYUI_STATE.get("status_seq", 0))
+        res["target_profile"] = str(COMFYUI_STATE.get("target_profile") or active_prof)
+        res["simpai_comfy_ready"] = bool(COMFYUI_STATE.get("simpai_comfy_ready", False))
+        return res
 
     @app.post("/minimax_api/comfyui/stop")
     def api_comfyui_stop():
+        global _WORKSPACE_SWITCH_SEQ
         touch_activity()
-        stop_comfyui_core(sync_before_stop=True)
+        with _ASYNC_CLAIM_LOCK:
+            _WORKSPACE_SWITCH_SEQ += 1
+            my_seq = _WORKSPACE_SWITCH_SEQ
+            COMFYUI_STATE["switch_seq"] = my_seq
+            COMFYUI_STATE["is_switching"] = True
+            bump_st = globals().get("_bump_status_seq_locked")
+            if callable(bump_st):
+                bump_st()
+        try:
+            stop_comfyui_core(
+                sync_before_stop=True,
+                sync_timeout_s=15.0,
+                flush_wait_s=6.0,
+                _bump_seq=False,
+            )
+        finally:
+            with _ASYNC_CLAIM_LOCK:
+                if _WORKSPACE_SWITCH_SEQ == my_seq:
+                    COMFYUI_STATE["is_switching"] = False
+                bump_st = globals().get("_bump_status_seq_locked")
+            if callable(bump_st):
+                bump_st()
         return get_gpu_status_dict(model_id=SELECTED_MODEL_ID)
 
     @app.post("/minimax_api/comfyui/free_vram")
@@ -10234,33 +27065,134 @@ def attach_macos_api_routes(app: FastAPI):
         res["action_message"] = msg
         return res
 
+    @app.post("/minimax_api/simpai/forge_neo/start")
+    def api_simpai_forge_neo_start():
+        touch_activity()
+        fn = globals().get("start_forge_neo_core")
+        ok, msg = fn() if callable(fn) else (False, "Forge Neo 运行时不可用")
+        res = get_gpu_status_dict(model_id=SELECTED_MODEL_ID)
+        res["action_ok"] = ok
+        res["action_message"] = msg
+        return res
+
+    @app.post("/minimax_api/simpai/forge_neo/stop")
+    def api_simpai_forge_neo_stop():
+        touch_activity()
+        fn = globals().get("stop_forge_neo_core")
+        ok, msg = fn() if callable(fn) else (True, "Forge Neo 已停止")
+        res = get_gpu_status_dict(model_id=SELECTED_MODEL_ID)
+        res["action_ok"] = ok
+        res["action_message"] = msg
+        return res
+
+    @app.post("/minimax_api/simpai/sync_state")
+    def api_simpai_sync_state():
+        touch_activity()
+        fn = globals().get("_sync_simpai_state_to_drive")
+        ok, msg = fn(stop_first=False, quiet=False) if callable(fn) else (False, "SimpAI 状态同步不可用")
+        res = get_gpu_status_dict(model_id=SELECTED_MODEL_ID)
+        res["action_ok"] = ok
+        res["action_message"] = msg
+        return res
+
+    @app.post("/minimax_api/comfyui/build_runtime_cache")
+    async def api_comfyui_build_runtime_cache(request: Request):
+        touch_activity()
+        profile = None
+        force = False
+        try:
+            raw_body = await request.body()
+            if raw_body and raw_body.strip():
+                payload = json.loads(raw_body.decode("utf-8"))
+                if isinstance(payload, dict):
+                    profile = payload.get("profile")
+                    force = bool(payload.get("force", False))
+        except Exception:
+            pass
+        return _start_comfyui_runtime_cache_build_async(profile=profile, force=force)
+
+    @app.get("/minimax_api/comfyui/build_runtime_cache/status")
+    def api_comfyui_build_runtime_cache_status():
+        return get_comfyui_cache_build_status_dict()
+
     @app.post("/minimax_api/comfyui/download_weight")
     def api_comfyui_download_weight(req: ComfyWeightDownloadRequest):
         touch_activity()
-        if not COMFYUI_STATE["is_downloading_weight"]:
-            threading.Thread(
-                target=download_comfyui_model_core,
-                args=(req.url_or_repo, req.filename, req.subfolder, req.hf_token),
-                daemon=True,
-            ).start()
+        val_err = _validate_comfyui_weight_download_args(req.url_or_repo, req.filename)
+        if val_err:
+            COMFYUI_STATE["progress"] = 0.0
+            COMFYUI_STATE["status_message"] = val_err
+            res = get_gpu_status_dict(model_id=SELECTED_MODEL_ID)
+            res["action_ok"] = False
+            res["action_message"] = val_err
+            return res
+
+        should_download = False
+        with _ASYNC_CLAIM_LOCK:
+            if not COMFYUI_STATE["is_downloading_weight"] and not COMFYUI_STATE.get("installing_pack_id"):
+                COMFYUI_STATE["is_downloading_weight"] = True
+                COMFYUI_STATE["progress"] = 0.05
+                COMFYUI_STATE["status_message"] = "正在准备下载 ComfyUI 权重..."
+                should_download = True
+        if should_download:
+            try:
+                threading.Thread(
+                    target=download_comfyui_model_core,
+                    args=(req.url_or_repo, req.filename, req.subfolder, req.hf_token),
+                    kwargs={"_preclaimed": True},
+                    daemon=True,
+                ).start()
+            except Exception:
+                COMFYUI_STATE["is_downloading_weight"] = False
+                raise
         return get_gpu_status_dict(model_id=SELECTED_MODEL_ID)
 
     @app.post("/minimax_api/comfyui/install_pack")
     def api_comfyui_install_pack(req: ComfyInstallPackRequest):
         touch_activity()
-        if not COMFYUI_STATE["is_downloading_weight"] and not COMFYUI_STATE.get("installing_pack_id"):
-            threading.Thread(
-                target=install_comfyui_preset_pack_core,
-                args=(req.pack_id, req.auto_start, req.hf_token),
-                daemon=True,
-            ).start()
+        target_pack = next((p for p in COMFY_PRESET_WORKFLOW_PACKS if p["id"] == req.pack_id), None)
+        if not target_pack:
+            err = f"未找到预置工作流包: {req.pack_id}"
+            COMFYUI_STATE["progress"] = 0.0
+            COMFYUI_STATE["status_message"] = err
+            res = get_gpu_status_dict(model_id=SELECTED_MODEL_ID)
+            res["action_ok"] = False
+            res["action_message"] = err
+            return res
+
+        should_install = False
+        with _ASYNC_CLAIM_LOCK:
+            if not COMFYUI_STATE["is_downloading_weight"] and not COMFYUI_STATE.get("installing_pack_id"):
+                COMFYUI_STATE["is_downloading_weight"] = True
+                COMFYUI_STATE["installing_pack_id"] = req.pack_id
+                COMFYUI_STATE["progress"] = 0.03
+                COMFYUI_STATE["status_message"] = (
+                    f"正在准备配齐「{target_pack['title']}」（共 {len(target_pack['models'])} 个官方权重）..."
+                )
+                should_install = True
+        if should_install:
+            try:
+                threading.Thread(
+                    target=install_comfyui_preset_pack_core,
+                    args=(req.pack_id, req.auto_start, req.hf_token),
+                    kwargs={"_preclaimed": True},
+                    daemon=True,
+                ).start()
+            except Exception:
+                COMFYUI_STATE["is_downloading_weight"] = False
+                COMFYUI_STATE["installing_pack_id"] = ""
+                raise
         return get_gpu_status_dict(model_id=SELECTED_MODEL_ID)
 
     @app.get("/minimax_api/comfyui/output_media/{rel_path:path}")
     def api_comfyui_output_media(rel_path: str):
         touch_activity()
         comfy_root, persist_root, _, _, _ = _resolve_comfyui_persistence_paths()
-        for base_out in (os.path.join(comfy_root, "output"), os.path.join(persist_root, "output")):
+        for base_out in (
+            os.path.join(comfy_root, "output"),
+            os.path.join(persist_root, "output"),
+            os.path.join(persist_root, "outputs"),
+        ):
             if not os.path.isdir(base_out):
                 continue
             cand = os.path.normpath(os.path.join(base_out, rel_path))
@@ -10279,6 +27211,243 @@ def attach_macos_api_routes(app: FastAPI):
                 )
                 return FileResponse(cand, media_type=mime, filename=safe_name)
         raise HTTPException(status_code=404, detail="ComfyUI output file not found")
+
+    @app.get("/easycolab_files")
+    @app.get("/easycolab_files/")
+    def api_filebrowser_index():
+        touch_activity()
+        return HTMLResponse(_render_filebrowser_html())
+
+    @app.get("/easycolab_files/api/roots")
+    def api_filebrowser_roots():
+        touch_activity()
+        return {"ok": True, "roots": list(_get_filebrowser_roots().values())}
+
+    @app.get("/easycolab_files/api/list")
+    def api_filebrowser_list(
+        root: str = "output",
+        path: str = "",
+        q: str = "",
+        sort: str = "mtime",
+        order: str = "desc",
+        recursive: int = 0,
+    ):
+        touch_activity()
+        try:
+            return _list_filebrowser_dir(
+                root_key=root,
+                rel_path=path,
+                query=q,
+                sort_by=sort,
+                order=order,
+                recursive=bool(recursive),
+            )
+        except ValueError as ex:
+            raise HTTPException(status_code=400, detail=str(ex))
+        except FileNotFoundError as ex:
+            raise HTTPException(status_code=404, detail=str(ex))
+
+    @app.get("/easycolab_files/api/thumb")
+    def api_filebrowser_thumb(root: str = "output", path: str = ""):
+        try:
+            _, target_abs, _ = _resolve_filebrowser_path(root, path, must_exist=True)
+        except ValueError as ex:
+            raise HTTPException(status_code=400, detail=str(ex))
+        except FileNotFoundError as ex:
+            raise HTTPException(status_code=404, detail=str(ex))
+        if not os.path.isfile(target_abs):
+            raise HTTPException(status_code=404, detail="File not found")
+        try:
+            import io
+            from PIL import Image, ImageOps
+
+            with Image.open(target_abs) as im:
+                im = ImageOps.exif_transpose(im)
+                if im.mode not in ("RGB", "L"):
+                    im = im.convert("RGB")
+                elif im.mode == "L":
+                    im = im.convert("RGB")
+                im.thumbnail((360, 360))
+                buf = io.BytesIO()
+                im.save(buf, format="JPEG", quality=78)
+            return Response(
+                content=buf.getvalue(),
+                media_type="image/jpeg",
+                headers={"Cache-Control": "private, max-age=300"},
+            )
+        except Exception:
+            return FileResponse(target_abs)
+
+    @app.get("/easycolab_files/api/download")
+    def api_filebrowser_download(root: str = "output", path: str = "", inline: int = 0):
+        touch_activity()
+        try:
+            _, target_abs, _ = _resolve_filebrowser_path(root, path, must_exist=True)
+        except ValueError as ex:
+            raise HTTPException(status_code=400, detail=str(ex))
+        except FileNotFoundError as ex:
+            raise HTTPException(status_code=404, detail=str(ex))
+        if not os.path.isfile(target_abs):
+            raise HTTPException(status_code=404, detail="File not found")
+        safe_name = os.path.basename(target_abs)
+        if inline:
+            return FileResponse(target_abs)
+        return FileResponse(target_abs, filename=safe_name)
+
+    @app.post("/easycolab_files/api/download_zip")
+    async def api_filebrowser_download_zip(request: Request):
+        touch_activity()
+        body = await request.json()
+        root = str((body or {}).get("root") or "output")
+        rel_paths = (body or {}).get("paths") or []
+        if not isinstance(rel_paths, list) or not rel_paths:
+            raise HTTPException(status_code=400, detail="paths required")
+        import zipfile
+
+        tmp_fd, tmp_zip_path = tempfile.mkstemp(prefix="easycolab_zip_", suffix=".zip")
+        os.close(tmp_fd)
+        try:
+            with zipfile.ZipFile(tmp_zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
+                for rp in rel_paths:
+                    _, item_abs, item_rel = _resolve_filebrowser_path(root, str(rp or ""), must_exist=True)
+                    if not item_rel:
+                        continue
+                    if os.path.isfile(item_abs):
+                        zf.write(item_abs, arcname=item_rel)
+                    elif os.path.isdir(item_abs):
+                        for walk_root, dirnames, filenames in os.walk(item_abs):
+                            dirnames[:] = sorted(d for d in dirnames if not _is_filebrowser_blocked_name(d))
+                            for fn in sorted(filenames):
+                                if _is_filebrowser_blocked_name(fn) or fn.endswith((".tmp", ".part")):
+                                    continue
+                                fp = os.path.join(walk_root, fn)
+                                if os.path.isfile(fp):
+                                    arc = os.path.relpath(fp, os.path.dirname(item_abs))
+                                    zf.write(fp, arcname=os.path.join(os.path.dirname(item_rel), arc))
+        except ValueError as ex:
+            if os.path.exists(tmp_zip_path):
+                os.unlink(tmp_zip_path)
+            raise HTTPException(status_code=400, detail=str(ex))
+        except FileNotFoundError as ex:
+            if os.path.exists(tmp_zip_path):
+                os.unlink(tmp_zip_path)
+            raise HTTPException(status_code=404, detail=str(ex))
+        except Exception as ex:
+            if os.path.exists(tmp_zip_path):
+                os.unlink(tmp_zip_path)
+            raise HTTPException(status_code=500, detail=str(ex))
+
+        return FileResponse(
+            tmp_zip_path,
+            media_type="application/zip",
+            filename=f"{root}_files.zip",
+            background=BackgroundTask(lambda p=tmp_zip_path: os.path.exists(p) and os.unlink(p)),
+        )
+
+    @app.post("/easycolab_files/api/upload_raw")
+    async def api_filebrowser_upload_raw(
+        request: Request,
+        root: str = "input",
+        path: str = "",
+        filename: str = "",
+    ):
+        touch_activity()
+        clean_name = (filename or "").replace("\\", "/").strip()
+        if not clean_name or "/" in clean_name or clean_name in (".", "..") or _is_filebrowser_blocked_name(clean_name):
+            raise HTTPException(status_code=400, detail="Invalid filename")
+        try:
+            _, parent_abs, _ = _resolve_filebrowser_path(root, path, must_exist=False)
+            os.makedirs(parent_abs, exist_ok=True)
+            rel_target = f"{path}/{clean_name}" if path else clean_name
+            _, dst_abs, _ = _resolve_filebrowser_path(root, rel_target, must_exist=False)
+        except ValueError as ex:
+            raise HTTPException(status_code=400, detail=str(ex))
+
+        tmp_abs = dst_abs + ".part"
+        written = 0
+        try:
+            with open(tmp_abs, "wb") as wf:
+                async for chunk in request.stream():
+                    if chunk:
+                        wf.write(chunk)
+                        written += len(chunk)
+            os.replace(tmp_abs, dst_abs)
+        except Exception as ex:
+            if os.path.exists(tmp_abs):
+                try:
+                    os.unlink(tmp_abs)
+                except OSError:
+                    pass
+            raise HTTPException(status_code=500, detail=str(ex))
+        return {"ok": True, "name": clean_name, "size": written}
+
+    @app.post("/easycolab_files/api/mkdir")
+    async def api_filebrowser_mkdir(request: Request):
+        touch_activity()
+        body = await request.json()
+        root = str((body or {}).get("root") or "output")
+        path = str((body or {}).get("path") or "")
+        name = str((body or {}).get("name") or "").strip()
+        if not name or "/" in name or "\\" in name or name in (".", "..") or _is_filebrowser_blocked_name(name):
+            raise HTTPException(status_code=400, detail="Invalid folder name")
+        try:
+            rel_new = f"{path}/{name}" if path else name
+            _, dst_abs, _ = _resolve_filebrowser_path(root, rel_new, must_exist=False)
+            os.makedirs(dst_abs, exist_ok=True)
+        except ValueError as ex:
+            raise HTTPException(status_code=400, detail=str(ex))
+        return {"ok": True, "name": name}
+
+    @app.post("/easycolab_files/api/rename")
+    async def api_filebrowser_rename(request: Request):
+        touch_activity()
+        body = await request.json()
+        root = str((body or {}).get("root") or "output")
+        path = str((body or {}).get("path") or "")
+        new_name = str((body or {}).get("new_name") or "").strip()
+        if not new_name or "/" in new_name or "\\" in new_name or new_name in (".", "..") or _is_filebrowser_blocked_name(new_name):
+            raise HTTPException(status_code=400, detail="Invalid new_name")
+        try:
+            _, src_abs, rel_src = _resolve_filebrowser_path(root, path, must_exist=True)
+            if not rel_src or _is_filebrowser_virtual_ws_root(root, rel_src):
+                raise HTTPException(status_code=400, detail="Cannot rename root directory")
+            parent_rel = os.path.dirname(rel_src).replace("\\", "/")
+            rel_dst = f"{parent_rel}/{new_name}" if parent_rel else new_name
+            _, dst_abs, _ = _resolve_filebrowser_path(root, rel_dst, must_exist=False)
+            if os.path.exists(dst_abs):
+                raise HTTPException(status_code=409, detail="Target already exists")
+            os.replace(src_abs, dst_abs)
+        except ValueError as ex:
+            raise HTTPException(status_code=400, detail=str(ex))
+        except FileNotFoundError as ex:
+            raise HTTPException(status_code=404, detail=str(ex))
+        return {"ok": True, "new_name": new_name}
+
+    @app.post("/easycolab_files/api/delete")
+    async def api_filebrowser_delete(request: Request):
+        touch_activity()
+        body = await request.json()
+        root = str((body or {}).get("root") or "output")
+        paths = (body or {}).get("paths") or []
+        if not isinstance(paths, list) or not paths:
+            raise HTTPException(status_code=400, detail="paths required")
+        deleted = 0
+        try:
+            for rp in paths:
+                _, target_abs, rel_clean = _resolve_filebrowser_path(root, str(rp or ""), must_exist=True)
+                if not rel_clean or _is_filebrowser_virtual_ws_root(root, rel_clean):
+                    raise HTTPException(status_code=400, detail="Cannot delete root directory")
+                if os.path.islink(target_abs) or os.path.isfile(target_abs):
+                    os.unlink(target_abs)
+                    deleted += 1
+                elif os.path.isdir(target_abs):
+                    shutil.rmtree(target_abs)
+                    deleted += 1
+        except ValueError as ex:
+            raise HTTPException(status_code=400, detail=str(ex))
+        except FileNotFoundError as ex:
+            raise HTTPException(status_code=404, detail=str(ex))
+        return {"ok": True, "deleted": deleted}
 
 
 # ==============================================================================
@@ -10486,6 +27655,23 @@ def create_ui() -> gr.Blocks:
                     save_dir_input = gr.Textbox(
                         value=DEFAULT_OUTPUT_DIR,
                         label="📂 视频自动保存路径",
+                    )
+
+                with gr.Group():
+                    gr.Markdown("### 🎨 ComfyUI / SimpAI 工作区切换 (全能整合 / SimpAI / SDXL / MiniMax H3 / Qwen 2.1)")
+                    comfy_profile_radio = gr.Radio(
+                        choices=[
+                            ("🚀 全能整合工作区 (Qwen 2.1 + SDXL + MiniMax H3)", "allinone"),
+                            ("🌟 SimpAI 全能工作台 (105 预设 + 无限画布 + 内置 ComfyUI + Forge Neo)", "simpai"),
+                            ("🎨 SDXL 主力工作区 (WAI 二次元)", "sdxl"),
+                            ("✨ MiniMax H3 独立工作区 (图像+有声视频)", "h3"),
+                            ("🖼️ Qwen 2.1 独立工作区 (编辑/扩图/消除/重绘/生图)", "qwen21"),
+                        ],
+                        value=_get_active_comfy_profile(),
+                        label="当前 ComfyUI 工作区",
+                    )
+                    comfy_profile_info_md = gr.Markdown(
+                        value=f"持久目录：`{_resolve_comfyui_persistence_paths()[1]}`"
                     )
 
                 with gr.Accordion("💡 Google Colab 算力省额度工具 / Compute Quota Saver", open=True):
@@ -10764,7 +27950,123 @@ def create_ui() -> gr.Blocks:
             outputs=run_status_box,
         )
 
+        def _on_gradio_comfy_profile_change(selected_profile: str):
+            global _WORKSPACE_SWITCH_SEQ
+            norm = _normalize_comfy_profile(selected_profile)
+            cur = _get_active_comfy_profile()
+            my_seq = int(COMFYUI_STATE.get("switch_seq", 0))
+            with _ASYNC_CLAIM_LOCK:
+                cur = _get_active_comfy_profile()
+                if norm != cur:
+                    _WORKSPACE_SWITCH_SEQ += 1
+                    my_seq = _WORKSPACE_SWITCH_SEQ
+                    COMFYUI_STATE["switch_seq"] = my_seq
+                    COMFYUI_STATE["target_profile"] = norm
+                    COMFYUI_STATE["is_switching"] = True
+                    bump_st = globals().get("_bump_status_seq_locked")
+                    if callable(bump_st):
+                        bump_st()
+            try:
+                with COMFYUI_LOCK:
+                    if (COMFYUI_STATE.get("is_running") or COMFYUI_STATE.get("is_starting")) and norm != cur:
+                        stop_comfyui_core(
+                            sync_before_stop=(os.environ.get("EASYCOLAB_DISABLE_BG_DRIVE_SYNC") != "1"),
+                            sync_timeout_s=10.0,
+                            flush_wait_s=4.0,
+                            _bump_seq=False,
+                            _sync_profile=cur,
+                        )
+                    _, msg, active_prof = set_comfyui_profile_core(norm)
+            finally:
+                with _ASYNC_CLAIM_LOCK:
+                    if _WORKSPACE_SWITCH_SEQ == my_seq:
+                        COMFYUI_STATE["is_switching"] = False
+                    bump_st = globals().get("_bump_status_seq_locked")
+                    if callable(bump_st):
+                        bump_st()
+            _, p_root, _, p_label, _ = _resolve_comfyui_paths_safe(active_prof)
+            return f"✅ {msg} · 持久目录：`{p_root}`（{p_label}）"
+
+        comfy_profile_radio.change(
+            fn=_on_gradio_comfy_profile_change,
+            inputs=[comfy_profile_radio],
+            outputs=[comfy_profile_info_md],
+        )
+
     return demo
+
+
+def _init_autostart_comfyui_on_boot(spawn_thread: bool = True) -> Optional[threading.Thread]:
+    """Serialize boot adoption vs EASYCOLAB_AUTOSTART_COMFY_PROFILE before unblocking telemetry adoption."""
+    global _WORKSPACE_SWITCH_SEQ, _ACTIVE_START_SEQ
+    auto_thread: Optional[threading.Thread] = None
+    try:
+        _auto_prof = os.environ.get("EASYCOLAB_AUTOSTART_COMFY_PROFILE", "").strip().lower()
+        _auto_prewarm = os.environ.get("EASYCOLAB_PREWARM_MODEL", "") == "1"
+        _raw_auto_groups = os.environ.get("EASYCOLAB_PREWARM_GROUPS", "")
+        _auto_groups = (
+            _normalize_allinone_prewarm_groups(_raw_auto_groups)
+            if _raw_auto_groups.strip() != ""
+            else None
+        )
+        if _auto_prof and _is_known_comfy_profile(_auto_prof):
+            _norm_auto = _normalize_comfy_profile(_auto_prof)
+            with COMFYUI_LOCK:
+                _try_adopt_running_comfyui(_bypass_startup_gate=True)
+                adopted_running = bool(COMFYUI_STATE.get("is_running"))
+                adopted_prof = _get_active_comfy_profile()
+                if adopted_running and adopted_prof == _norm_auto:
+                    if _norm_auto == "allinone" and _auto_groups is not None:
+                        COMFYUI_STATE["prewarm_groups"] = list(_auto_groups)
+                    return None
+                if adopted_running and adopted_prof != _norm_auto:
+                    print(
+                        f"[ComfyUI] 🔄 检测到已运行旧工作区 ({adopted_prof}) 与开机自启目标 ({_norm_auto}) 不一致，"
+                        "先安全停止旧工作区再拉起目标工作区..."
+                    )
+                    stop_comfyui_core(
+                        sync_before_stop=(os.environ.get("EASYCOLAB_DISABLE_BG_DRIVE_SYNC") != "1"),
+                        sync_timeout_s=15.0,
+                        flush_wait_s=5.0,
+                        _bump_seq=False,
+                        _sync_profile=adopted_prof,
+                    )
+                set_comfyui_profile_core(_norm_auto)
+                if _norm_auto == "allinone" and _auto_groups is not None:
+                    COMFYUI_STATE["prewarm_groups"] = list(_auto_groups)
+                with _ASYNC_CLAIM_LOCK:
+                    _WORKSPACE_SWITCH_SEQ += 1
+                    boot_seq = _WORKSPACE_SWITCH_SEQ
+                    _ACTIVE_START_SEQ = boot_seq
+                    COMFYUI_STATE["switch_seq"] = boot_seq
+                    COMFYUI_STATE["target_profile"] = _norm_auto
+                    COMFYUI_STATE["is_starting"] = True
+                    COMFYUI_STATE["is_switching"] = False
+                    bump_st = globals().get("_bump_status_seq_locked")
+                    if callable(bump_st):
+                        bump_st()
+                _auto_kwargs: Dict[str, Any] = {
+                    "profile": _norm_auto,
+                    "prewarm_model": _auto_prewarm,
+                    "_preclaimed": True,
+                    "_start_seq": boot_seq,
+                }
+                if _norm_auto == "allinone" and _auto_groups is not None:
+                    _auto_kwargs["prewarm_groups"] = _auto_groups
+                if spawn_thread:
+                    auto_thread = threading.Thread(
+                        target=start_comfyui_core,
+                        kwargs=_auto_kwargs,
+                        daemon=True,
+                    )
+                    auto_thread.start()
+                else:
+                    start_comfyui_core(**_auto_kwargs)
+    finally:
+        init_ev = globals().get("_APP_STARTUP_INIT_DONE")
+        if init_ev is not None:
+            init_ev.set()
+    return auto_thread
 
 
 if __name__ == "__main__":
@@ -10790,6 +28092,8 @@ if __name__ == "__main__":
             inline=False, prevent_thread_lock=True, css=CUSTOM_CSS,
         )
         attach_macos_api_routes(app)
+        threading.Thread(target=ensure_server_media_deps_once, daemon=True).start()
+        _init_autostart_comfyui_on_boot(spawn_thread=True)
         tunnel = networking.setup_tunnel(
             local_host="127.0.0.1", local_port=GRADIO_INGRESS, share_token=ui.share_token,
             share_server_address=None, share_server_tls_certificate=None,

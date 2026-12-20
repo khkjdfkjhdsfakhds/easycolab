@@ -509,14 +509,44 @@ struct FrameDropWell: View {
     }
 
     private func handleDrop(providers: [NSItemProvider]) -> Bool {
-        guard let provider = providers.first else { return false }
-        if provider.canLoadObject(ofClass: URL.self) {
-            _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                if let url = url, let loaded = NSImage(contentsOf: url) {
-                    DispatchQueue.main.async { self.image = loaded }
+        for provider in providers {
+            if provider.canLoadObject(ofClass: URL.self) {
+                _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                    if let url, let loaded = NSImage(contentsOf: url) {
+                        DispatchQueue.main.async { self.image = loaded }
+                    }
                 }
+                return true
             }
-            return true
+            if provider.canLoadObject(ofClass: NSImage.self) {
+                _ = provider.loadObject(ofClass: NSImage.self) { obj, _ in
+                    if let img = obj as? NSImage {
+                        DispatchQueue.main.async { self.image = img }
+                    }
+                }
+                return true
+            }
+            if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                    if let data, let loaded = NSImage(data: data) {
+                        DispatchQueue.main.async { self.image = loaded }
+                    }
+                }
+                return true
+            }
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                    let resolvedURL: URL? = {
+                        if let url = item as? URL { return url }
+                        if let data = item as? Data { return URL(dataRepresentation: data, relativeTo: nil) }
+                        return nil
+                    }()
+                    if let url = resolvedURL, let loaded = NSImage(contentsOf: url) {
+                        DispatchQueue.main.async { self.image = loaded }
+                    }
+                }
+                return true
+            }
         }
         return false
     }

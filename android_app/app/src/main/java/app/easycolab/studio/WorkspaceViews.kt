@@ -193,7 +193,7 @@ fun CreateTabScreen(vm: StudioViewModel) {
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+        contentPadding = PaddingValues(start = 14.dp, top = 10.dp, end = 14.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         // 1. Full-width non-wrapping header bar (prevents top-left truncation on compact screens)
@@ -205,7 +205,13 @@ fun CreateTabScreen(vm: StudioViewModel) {
             )
         }
 
-        // 2. Horizontal 6-model engine selector strip
+        if (vm.manifestAnnouncements.isNotEmpty()) {
+            item {
+                ManifestAnnouncementsBanner(announcements = vm.manifestAnnouncements)
+            }
+        }
+
+        // 2. Horizontal model engine selector strip
         item {
             ModelCatalogStrip(vm = vm)
         }
@@ -238,19 +244,83 @@ fun CreateTabScreen(vm: StudioViewModel) {
 
         // 5. Status footer bar
         item {
-            Card(
+            WorkspaceStatusFooterCard(vm = vm)
+        }
+    }
+}
+
+@Composable
+internal fun WorkspaceStatusFooterCard(vm: StudioViewModel) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+        )
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                text = vm.statusMessage,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (vm.effectiveRuntimeVersion.isNotEmpty() || vm.effectiveRuntimeSource.isNotEmpty()) {
+                val srcLabel = if (vm.effectiveRuntimeSource == "drive_hot_update") {
+                    L("云端热更新", "Cloud Hot-Update")
+                } else if (vm.effectiveRuntimeSource == "client_bundled") {
+                    L("APK 内置", "Bundled")
+                } else {
+                    vm.effectiveRuntimeSource
+                }
+                Text(
+                    text = buildString {
+                        append(L("运行时: ", "Runtime: "))
+                        if (srcLabel.isNotEmpty()) append(srcLabel)
+                        if (vm.effectiveRuntimeVersion.isNotEmpty()) {
+                            if (srcLabel.isNotEmpty()) append(" · ")
+                            append("v${vm.effectiveRuntimeVersion}")
+                        }
+                    },
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ManifestAnnouncementsBanner(announcements: List<ManifestAnnouncement>) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        announcements.take(3).forEach { ann ->
+            val accent = when (ann.level) {
+                "warn", "warning" -> Color(0xFFF59E0B)
+                "error", "alert" -> MaterialTheme.colorScheme.error
+                "success" -> Color(0xFF10B981)
+                else -> MaterialTheme.colorScheme.primary
+            }
+            Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
-                )
+                color = accent.copy(alpha = 0.10f),
+                border = BorderStroke(1.dp, accent.copy(alpha = 0.28f))
             ) {
-                Text(
-                    text = vm.statusMessage,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
-                )
+                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = ann.localizedTitle,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = accent
+                    )
+                    if (ann.localizedBody.isNotEmpty()) {
+                        Text(
+                            text = ann.localizedBody,
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
             }
         }
     }
@@ -464,7 +534,7 @@ private fun ModelCatalogStrip(vm: StudioViewModel) {
 }
 
 @Composable
-private fun AddCustomHFModelDialog(vm: StudioViewModel) {
+internal fun AddCustomHFModelDialog(vm: StudioViewModel) {
     val context = LocalContext.current
     val trendingTabs = listOf(
         "all" to L("综合热榜", "Trending"),
@@ -889,7 +959,7 @@ private fun formatHFMarkdownForAndroid(
 }
 
 @Composable
-private fun ModelVramReadinessCard(vm: StudioViewModel) {
+internal fun ModelVramReadinessCard(vm: StudioViewModel) {
     val spec = vm.activeModelSpec
     var showShards by remember { mutableStateOf(false) }
 
@@ -1100,7 +1170,7 @@ private fun ModelVramReadinessCard(vm: StudioViewModel) {
 }
 
 @Composable
-private fun VideoAndImageWorkspaceSection(vm: StudioViewModel) {
+internal fun VideoAndImageWorkspaceSection(vm: StudioViewModel) {
     val context = LocalContext.current
     val spec = vm.activeModelSpec
     val isVideo = spec.modality == ModelModality.VIDEO_AUDIO
@@ -1137,7 +1207,7 @@ private fun VideoAndImageWorkspaceSection(vm: StudioViewModel) {
             }
 
             // Preset inspiration chips
-            val matchingTemplates = PRESET_TEMPLATES.filter { it.category == spec.modality }
+            val matchingTemplates = vm.allPromptTemplates.filter { it.category == spec.modality }
             if (matchingTemplates.isNotEmpty()) {
                 Row(
                     modifier = Modifier

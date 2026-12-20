@@ -100,6 +100,10 @@ if ! grep -Fxq "assets/app.py" <<< "${APK_ENTRIES}"; then
     echo "ERROR: assets/app.py missing from ${OUTPUT_APK}!" >&2
     exit 1
 fi
+if ! grep -Fxq "assets/runtime_auth.py" <<< "${APK_ENTRIES}"; then
+    echo "ERROR: assets/runtime_auth.py missing from ${OUTPUT_APK}!" >&2
+    exit 1
+fi
 
 APKSIGNER_BIN="$(find "${SDK_DIR}/build-tools" -name apksigner -type f 2>/dev/null | sort -V | tail -n 1 || true)"
 if [[ -n "${APKSIGNER_BIN}" && -x "${APKSIGNER_BIN}" ]]; then

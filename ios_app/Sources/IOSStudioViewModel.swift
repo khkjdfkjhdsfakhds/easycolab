@@ -254,6 +254,10 @@ final class IOSStudioViewModel: ObservableObject {
     var generationTimerTask: Task<Void, Never>? = nil
     var generationStartedAt: Date? = nil
     var consecutiveStatusFailures: Int = 0
+    var isShowingDisconnectStatusBanner: Bool = false
+    var inFlightSilentStatusTask: Task<Void, Never>? = nil
+    var inFlightSilentStatusBase: String = ""
+    var inFlightSilentStatusToken: UUID? = nil
     var lastTelemetrySampleDate: Date = .distantPast
     var remoteContextSynced = false
     var remoteIdleSynced = false

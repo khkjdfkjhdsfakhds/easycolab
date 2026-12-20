@@ -31,6 +31,7 @@ class StudioViewModel: ObservableObject {
     var cachedBridgePythonBin: String? = nil
 
     var bridgeScript: String { LocalRuntimePaths.resolveBundledOrRepoFile("colab_bridge.py") }
+    var localCanvasProxyScript: String { LocalRuntimePaths.resolveBundledOrRepoFile("local_canvas_proxy.py") }
     var appPyPath: String { LocalRuntimePaths.resolveBundledOrRepoFile("app.py") }
 
     @Published var maskServerURL: Bool = UserDefaults.standard.bool(forKey: "maskServerURL") {
@@ -63,13 +64,48 @@ class StudioViewModel: ObservableObject {
 
     @Published var colabServerURL: String = UserDefaults.standard.string(forKey: "colabServerURL") ?? "" {
         didSet {
-            if Self.normalizeServerURL(oldValue) != Self.normalizeServerURL(colabServerURL) {
-                adminPassword = Self.savedAdminPassword(for: colabServerURL)
-                remoteApiKeySynced = false
-                remoteIdleSynced = false
-                remoteContextSynced = false
-                lastIdleSyncAttemptAt = .distantPast
-                lastContextSyncAttemptAt = .distantPast
+            let normalizedOld = Self.normalizeServerURL(oldValue)
+            let normalizedNew = Self.normalizeServerURL(colabServerURL)
+            if normalizedOld != normalizedNew {
+                let saved = Self.savedAdminPassword(for: colabServerURL)
+                if !saved.isEmpty {
+                    adminPassword = saved
+                } else if !normalizedOld.isEmpty || normalizedNew.isEmpty {
+                    adminPassword = ""
+                } else if !adminPassword.isEmpty {
+                    var passwords = UserDefaults.standard.dictionary(forKey: "adminPasswordsByURL") as? [String: String] ?? [:]
+                    passwords[normalizedNew] = adminPassword
+                    UserDefaults.standard.set(passwords, forKey: "adminPasswordsByURL")
+                }
+                if !isSwitchingActiveCard {
+                    remoteApiKeySynced = false
+                    remoteIdleSynced = false
+                    remoteContextSynced = false
+                    remoteComfyProfileSynced = false
+                    isSwitchingComfyProfile = false
+                    localComfySwitchGeneration += 1
+                    remoteComfySwitching = false
+                    remoteSwitchTargetProfile = ""
+                    clearPendingComfyStart(bumpGeneration: true)
+                    lastRemoteSwitchSeq = 0
+                    lastRemoteStatusSeq = 0
+                    lastRemoteActiveProfile = nil
+                    lastSyncedRemotePrewarmGroups = nil
+                    remoteSimpAIMainPort = 28186
+                    remoteSimpAIComfyPort = 8187
+                    remoteForgeNeoPort = 27861
+                    lastIdleSyncAttemptAt = .distantPast
+                    lastContextSyncAttemptAt = .distantPast
+                    lastComfyProfileSyncAttemptAt = .distantPast
+                    if let matched = managedCardsByEndpoint.values.first(where: { Self.normalizeServerURL($0.serverURL) == normalizedNew }) {
+                        selectedInstanceEndpoint = matched.endpoint
+                    } else if let selEp = selectedInstanceEndpoint,
+                              let selConn = managedCardsByEndpoint[selEp],
+                              Self.normalizeServerURL(selConn.serverURL) != normalizedNew {
+                        selectedInstanceEndpoint = nil
+                    }
+                    syncActiveLocalCanvasProxyPort()
+                }
             }
             UserDefaults.standard.set(colabServerURL, forKey: "colabServerURL")
         }
@@ -80,17 +116,47 @@ class StudioViewModel: ObservableObject {
     ) {
         didSet {
             let key = normalizedBaseURL
-            guard !key.isEmpty, adminPassword != Self.savedAdminPassword(for: key) else { return }
+            guard !key.isEmpty else { return }
+            if !isSwitchingActiveCard,
+               let ep = currentManagedOrSelectedEndpoint(),
+               var conn = managedCardsByEndpoint[ep],
+               Self.normalizeServerURL(conn.serverURL) == key,
+               conn.adminPassword != adminPassword {
+                conn.adminPassword = adminPassword
+                managedCardsByEndpoint[ep] = conn
+                persistManagedCards()
+            }
+            guard adminPassword != Self.savedAdminPassword(for: key) else { return }
             var passwords = UserDefaults.standard.dictionary(forKey: "adminPasswordsByURL") as? [String: String] ?? [:]
             passwords[key] = adminPassword.isEmpty ? nil : adminPassword
             if colabServerURL != key {
                 passwords.removeValue(forKey: colabServerURL)
             }
             UserDefaults.standard.set(passwords, forKey: "adminPasswordsByURL")
+            syncLocalCanvasProxyTargetIfNeeded()
         }
     }
     @Published var hfToken: String = UserDefaults.standard.string(forKey: "hfToken") ?? "" {
         didSet { UserDefaults.standard.set(hfToken, forKey: "hfToken") }
+    }
+    @Published var localConfigHasHFToken: Bool = false
+    @Published var localConfigHFTokenSource: String = ""
+    @Published var comfyHFModelRepo: String = UserDefaults.standard.string(forKey: "comfyHFModelRepo") ?? "" {
+        didSet { UserDefaults.standard.set(comfyHFModelRepo, forKey: "comfyHFModelRepo") }
+    }
+
+    var hasEffectiveHFToken: Bool {
+        !hfToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || localConfigHasHFToken
+    }
+
+    var hfTokenPillTitle: String {
+        if !hfToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return L("HF Token 已填", "HF Token Set")
+        }
+        if localConfigHasHFToken {
+            return L("HF Token 已自动读取", "HF Token (Local Config)")
+        }
+        return L("HF Token 未填", "HF Token Empty")
     }
 
     // 默认初始文案（支持中英文双向无损切换）
@@ -102,15 +168,15 @@ class StudioViewModel: ObservableObject {
     static let defaultComfyStatusEn = "Cloud ComfyUI Studio Not Started"
     static let defaultComfyPersistZh = "Google Drive 自动软链持久化"
     static let defaultComfyPersistEn = "Google Drive Auto-Symlink Persistence"
-    static let defaultReadyStatusZh = "就绪：默认已选 G4 (RTX PRO 6000 · 96GB)，可在左侧一键唤醒实例并部署模型。"
-    static let defaultReadyStatusEn = "Ready: G4 (RTX PRO 6000 · 96GB) selected by default. Wake & deploy from the left sidebar."
+    static let defaultReadyStatusZh = "就绪：可在左侧一键唤醒云端实例，部署后免密打开 ComfyUI 节点画布。"
+    static let defaultReadyStatusEn = "Ready: wake a cloud GPU instance on the left, then open your ComfyUI canvas without password prompts."
     static let defaultWelcomeLinesZh: [String] = [
-        "欢迎使用 EasyColab 多模态云端算力工作台",
-        "默认搭载 G4 (RTX PRO 6000 · 96GB)，支持一键部署 ComfyUI 节点工作台 (云盘软链持久化)、MiniMax-H3、Qwen3.8-27B (UD-Q4_K_M GGUF 100 tok/s / BF16)、Qwen-Image-2.1 与 Z-Image-Turbo。"
+        "欢迎使用 EasyColab ComfyUI 云端工作台",
+        "支持一键唤醒 Colab GPU 实例、多工作区持久化（全能整合 / Qwen 2.1 / MiniMax H3 / SDXL），并支持本机浏览器直接免密打开全屏画布。"
     ]
     static let defaultWelcomeLinesEn: [String] = [
-        "Welcome to EasyColab Multimodal Cloud GPU Studio",
-        "Powered by G4 (RTX PRO 6000 · 96GB) by default — 1-click deploy ComfyUI Node Studio (Drive symlink persistence), MiniMax-H3, Qwen3.8-27B (UD-Q4_K_M GGUF 100 tok/s / BF16), Qwen-Image-2.1 & Z-Image-Turbo."
+        "Welcome to EasyColab ComfyUI Cloud Studio",
+        "Supports 1-click Colab GPU wake, Drive workspaces (All-in-One / Qwen 2.1 / MiniMax H3 / SDXL), and direct passwordless canvas access from this Mac."
     ]
     static let clearedConsoleLineZh = "已清空历史输出，正在监听云端实时日志..."
     static let clearedConsoleLineEn = "Cleared log history. Listening for live cloud logs..."
@@ -118,13 +184,14 @@ class StudioViewModel: ObservableObject {
     // Colab CLI 唤醒与真实账本状态
     @Published var cliLoggedIn: Bool = false
     @Published var accountEmail: String = ""
+    @Published var savedGoogleAccounts: [SavedGoogleAccountItem] = []
+    @Published var isSwitchingGoogleAccount: Bool = false
     @Published var showOAuthCodeInput: Bool = false
     @Published var oauthCodeText: String = ""
     @Published var officialCUBalance: Double? = nil
 
-    var displayAccountLabel: String {
-        guard cliLoggedIn else { return L("未绑定", "Unbound") }
-        let raw = accountEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+    func displaySavedAccountLabel(_ email: String) -> String {
+        let raw = email.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return L("已连接", "Connected") }
         if maskServerURL, let atIdx = raw.firstIndex(of: "@") {
             let prefix = String(raw[..<atIdx].prefix(2))
@@ -133,15 +200,57 @@ class StudioViewModel: ObservableObject {
         }
         return raw
     }
+
+    func compactSavedAccountLabel(_ item: SavedGoogleAccountItem) -> String {
+        let label = displaySavedAccountLabel(item.email)
+        if let bal = item.last_known_balance {
+            return "\(label) · \(String(format: "%.1f", bal)) CU"
+        }
+        return label
+    }
+
+    var displayAccountLabel: String {
+        guard cliLoggedIn else { return L("未绑定", "Unbound") }
+        let raw = accountEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return L("已连接", "Connected") }
+        return displaySavedAccountLabel(raw)
+    }
     @Published var officialBurnRate: Double? = nil
     @Published var activeVMCount: Int = 0
+    @Published var activeCloudSessions: [BridgeSessionItem] = []
+    @Published var selectedInstanceEndpoint: String? = nil {
+        didSet { syncActiveLocalCanvasProxyPort() }
+    }
+    @Published var managedCardsByEndpoint: [String: ManagedCardConnection] = [:]
+    @Published var releasingEndpoints: Set<String> = []
+    @Published var pendingReleaseSession: BridgeSessionItem? = nil
     @Published var wakeGPUChoice: String = {
         let saved = UserDefaults.standard.string(forKey: "wakeGPUChoiceV2") ?? "G4"
-        return ["G4", "H100", "A100", "L4", "T4"].contains(saved) ? saved : "G4"
+        return ColabGPUSpec.normalizeChoice(saved)
     }() {
-        didSet { UserDefaults.standard.set(wakeGPUChoice, forKey: "wakeGPUChoiceV2") }
+        didSet {
+            let normalized = ColabGPUSpec.normalizeChoice(wakeGPUChoice)
+            if wakeGPUChoice != normalized {
+                wakeGPUChoice = normalized
+                return
+            }
+            UserDefaults.standard.set(normalized, forKey: "wakeGPUChoiceV2")
+        }
     }
+    @Published var gpuPreferences: [GPUPreferenceItem] = {
+        let key = "easycolab.macos.gpu_preferences.v1"
+        if let data = UserDefaults.standard.data(forKey: key),
+           let decoded = try? JSONDecoder().decode([GPUPreferenceItem].self, from: data) {
+            return ColabGPUSpec.normalizedGPUPreferences(decoded)
+        }
+        return ColabGPUSpec.defaultGPUPreferences()
+    }()
+    @Published var isAutoFallbackWake: Bool = false
+    @Published var autoWakeRound: Int = 0
     @Published var isWakingColab: Bool = false {
+        didSet { syncMacOSRuntimeActivityAssertion() }
+    }
+    @Published var isDisconnecting: Bool = false {
         didSet { syncMacOSRuntimeActivityAssertion() }
     }
 
@@ -171,7 +280,7 @@ class StudioViewModel: ObservableObject {
     @Published var ramHistoryPct: [Double] = []
     @Published var diskHistoryPct: [Double] = []
     @Published var combinedTelemetryChartMode: Bool = false
-    @Published var selectedModelId: String = "minimax_h3"
+    @Published var selectedModelId: String = "comfyui_studio"
     @Published var customModels: [OpenModelSpec] = []
     @Published var showAddCustomModelSheet: Bool = false
     @Published var customRepoInput: String = ""
@@ -185,6 +294,7 @@ class StudioViewModel: ObservableObject {
     @Published var isLoadingTrendingHF: Bool = false
     @Published var activeHFModelDetail: HFModelDetailInfo? = nil
     @Published var isLoadingHFModelDetail: Bool = false
+    @Published var hfModelDetailErrorMessage: String = ""
     @Published var showHFModelDetailOverlay: Bool = false
     @Published var loadedModelId: String? = nil
     @Published var loadedModelIds: [String] = []
@@ -197,8 +307,7 @@ class StudioViewModel: ObservableObject {
 
     // 算力额度账本
     @Published var totalBudgetCU: Double = {
-        let saved = UserDefaults.standard.double(forKey: "totalBudgetCU")
-        return saved > 0 ? saved : 2000.0
+        UserDefaults.standard.double(forKey: "totalBudgetCU")
     }() {
         didSet { UserDefaults.standard.set(totalBudgetCU, forKey: "totalBudgetCU") }
     }
@@ -220,14 +329,12 @@ class StudioViewModel: ObservableObject {
     @Published var bf16ShardsCount: Int = 0
     @Published var liveConsoleLines: [String] = (
         LanguageManager.shared.isEN ? StudioViewModel.defaultWelcomeLinesEn : StudioViewModel.defaultWelcomeLinesZh
-    ) {
-        didSet { let c = liveConsoleLines.map(stripEmoji); if c != liveConsoleLines { liveConsoleLines = c } }
-    }
+    )
 
     // 当前选中模型的权重明细
-    @Published var modelFiles: [ModelFileItem] = OPEN_MODEL_CATALOG[0].defaultFiles
+    @Published var modelFiles: [ModelFileItem] = []
     @Published var downloadedCount: Int = 0
-    @Published var totalFileCount: Int = OPEN_MODEL_CATALOG[0].defaultFiles.count
+    @Published var totalFileCount: Int = 0
     @Published var allDownloaded: Bool = false
     @Published var totalDiskSizeGB: Double = 0.0
     @Published var isDownloadingWeights: Bool = false
@@ -235,21 +342,206 @@ class StudioViewModel: ObservableObject {
 
     // ComfyUI 云端工作台与 Google Drive 软链持久化状态
     @Published var comfyRunning: Bool = false
-    @Published var comfyStarting: Bool = false
-    @Published var comfySyncingDrive: Bool = false
-    @Published var comfyDownloadingWeight: Bool = false
+    @Published var comfyStarting: Bool = false {
+        didSet { syncMacOSRuntimeActivityAssertion() }
+    }
+    @Published var comfySyncingDrive: Bool = false {
+        didSet { syncMacOSRuntimeActivityAssertion() }
+    }
+    @Published var comfyDownloadingWeight: Bool = false {
+        didSet { syncMacOSRuntimeActivityAssertion() }
+    }
     @Published var comfyInstallingPackId: String = ""
+    @Published var isSwitchingComfyProfile: Bool = false {
+        didSet { syncMacOSRuntimeActivityAssertion() }
+    }
+    var localComfySwitchGeneration: Int = 0
+    @Published var remoteComfySwitching: Bool = false {
+        didSet { syncMacOSRuntimeActivityAssertion() }
+    }
+    @Published var remoteSwitchTargetProfile: String = ""
+    var isComfyWorkspaceSwitching: Bool {
+        isSwitchingComfyProfile || remoteComfySwitching
+    }
+    func isSwitchingAwayFromProfile(_ expectedProfile: String) -> Bool {
+        if isSwitchingComfyProfile { return true }
+        if remoteComfySwitching {
+            let target = remoteSwitchTargetProfile.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !target.isEmpty
+                && Self.normalizeComfyWorkspaceProfile(target) != Self.normalizeComfyWorkspaceProfile(expectedProfile) {
+                return true
+            }
+        }
+        return false
+    }
+    var pendingComfyStartProfile: String? = nil
+    var pendingComfyStartRequestedAt: Date? = nil
+    var pendingComfyStartBaseSwitchSeq: Int = 0
+    var pendingComfyStartAwaitingServerAck: Bool = false
+    var localComfyStartGeneration: Int = 0
+    var lastRemoteSwitchSeq: Int = 0
+    var lastRemoteStatusSeq: Int = 0
+    var lastRemoteActiveProfile: String? = nil
+
+    func beginPendingComfyStart(_ profile: String) -> Int {
+        localComfyStartGeneration += 1
+        pendingComfyStartProfile = profile
+        pendingComfyStartRequestedAt = Date()
+        pendingComfyStartBaseSwitchSeq = lastRemoteSwitchSeq
+        pendingComfyStartAwaitingServerAck = true
+        return localComfyStartGeneration
+    }
+
+    func clearPendingComfyStart(bumpGeneration: Bool = false) {
+        if bumpGeneration {
+            localComfyStartGeneration += 1
+        }
+        pendingComfyStartProfile = nil
+        pendingComfyStartRequestedAt = nil
+        pendingComfyStartBaseSwitchSeq = 0
+        pendingComfyStartAwaitingServerAck = false
+    }
+    var lastSyncedRemotePrewarmGroups: [String]? = nil
     @Published var comfyPresetPacks: [ComfyPresetPackItem] = DEFAULT_COMFY_PRESET_PACKS
     @Published var comfyProgress: Double = 0.0
     @Published var comfyStatusMessage: String = L(StudioViewModel.defaultComfyStatusZh, StudioViewModel.defaultComfyStatusEn) {
         didSet { let c = stripEmoji(comfyStatusMessage); if c != comfyStatusMessage { comfyStatusMessage = c } }
     }
     @Published var comfyPublicURL: String = ""
+    @Published var simpaiComfyURL: String = ""
+    @Published var simpaiComfyReady: Bool = false
+    @Published var forgeNeoRunning: Bool = false
+    @Published var forgeNeoStarting: Bool = false
+    @Published var forgeNeoURL: String = ""
+    @Published var forgeNeoStatus: String = ""
+    @Published var isTogglingForgeNeo: Bool = false
+    @Published var isSyncingSimpAIState: Bool = false
     @Published var comfyQueueRunning: Int = 0
     @Published var comfyQueuePending: Int = 0
     @Published var comfyPersistenceLabel: String = L(StudioViewModel.defaultComfyPersistZh, StudioViewModel.defaultComfyPersistEn)
     @Published var comfyDrivePersisted: Bool = false
     @Published var comfyPersistRoot: String = "/content/drive/MyDrive/EasyColab_ComfyUI"
+    @AppStorage("comfyWorkspaceProfile") var comfyWorkspaceProfile: String = "sdxl"
+    @AppStorage("autoStartComfyOnWake") var autoStartComfyOnWake: Bool = true
+    @Published var prewarmComfyModelsOnStart: Bool = {
+        if UserDefaults.standard.object(forKey: "prewarmComfyModelsOnStart") == nil { return true }
+        return UserDefaults.standard.bool(forKey: "prewarmComfyModelsOnStart")
+    }() {
+        didSet { UserDefaults.standard.set(prewarmComfyModelsOnStart, forKey: "prewarmComfyModelsOnStart") }
+    }
+    @Published var comfyPrewarmState: String = "idle"
+    @Published var comfyPrewarmMessage: String = ""
+    @Published var isTriggeringComfyPrewarm: Bool = false
+    @Published var isFreeingComfyVRAM: Bool = false
+    @Published var allInOnePrewarmGroups: Set<String> = {
+        if let saved = UserDefaults.standard.stringArray(forKey: "allInOnePrewarmGroupsV1") {
+            return Set(saved.filter { StudioViewModel.allInOnePrewarmGroupOrder.contains($0) })
+        }
+        return ["qwen21"]
+    }() {
+        didSet {
+            let ordered = StudioViewModel.allInOnePrewarmGroupOrder.filter { allInOnePrewarmGroups.contains($0) }
+            UserDefaults.standard.set(ordered, forKey: "allInOnePrewarmGroupsV1")
+        }
+    }
+    @Published var comfyLastSyncTS: Int = 0
+    var remoteComfyProfileSynced: Bool = false
+    var lastComfyProfileSyncAttemptAt: Date = .distantPast
+
+    static let builtInComfyWorkspaceProfiles: [String] = ["simpai", "allinone", "sdxl", "h3", "qwen21"]
+    static let allInOnePrewarmGroupOrder: [String] = ["qwen21", "sdxl", "h3_image", "h3_video"]
+
+    var orderedAllInOnePrewarmGroups: [String] {
+        Self.allInOnePrewarmGroupOrder.filter { allInOnePrewarmGroups.contains($0) }
+    }
+
+    func toggleAllInOnePrewarmGroup(_ groupId: String) {
+        guard Self.allInOnePrewarmGroupOrder.contains(groupId) else { return }
+        if allInOnePrewarmGroups.contains(groupId) {
+            allInOnePrewarmGroups.remove(groupId)
+        } else {
+            allInOnePrewarmGroups.insert(groupId)
+        }
+    }
+
+    var allInOneDefaultWorkflowPreview: String {
+        let selected = orderedAllInOnePrewarmGroups
+        if selected.isEmpty || selected.contains("qwen21") {
+            return L("Qwen 2.1 双线工作流（默认）", "Qwen 2.1 Dual Workflow (Default)")
+        }
+        if selected.contains("h3_image") {
+            return L("MiniMax H3 图像工作流（按显存自动匹配）", "MiniMax H3 Image Workflow (Auto GPU Tier)")
+        }
+        if selected.contains("h3_video") {
+            return L("MiniMax H3 单图生有声视频工作流（按显存自动匹配）", "MiniMax H3 I2V+Audio Workflow (Auto GPU Tier)")
+        }
+        return L("SDXL 基础工作流", "SDXL Base Workflow")
+    }
+
+    static func normalizeComfyWorkspaceProfile(_ profile: String?) -> String {
+        let raw = (profile ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if raw.isEmpty {
+            return "sdxl"
+        }
+        if ["simpai", "simpai_studio", "simpai-studio", "simpleai"].contains(raw) {
+            return "simpai"
+        }
+        if ["allinone", "all_in_one", "all-in-one", "merged", "unified", "all"].contains(raw) {
+            return "allinone"
+        }
+        if ["h3", "h3_image", "minimax_h3", "minimax-h3"].contains(raw) {
+            return "h3"
+        }
+        if ["qwen21", "qwen2.1", "qwen2_1", "qwen_21", "qwen-21", "qwen_2.1", "qwen-2.1", "qwen-image-2.1", "qwen_image_21", "qwen_image_2.1", "qwen-image-21", "qwenimage21"].contains(raw) {
+            return "qwen21"
+        }
+        if ["sdxl", "default", "comfyui", "sdxl_main", "main"].contains(raw) {
+            return "sdxl"
+        }
+        // Preserve valid dynamic backend/manifest profile IDs instead of coercing to "sdxl"
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789_-")
+        if raw.count <= 48,
+           let first = raw.unicodeScalars.first,
+           CharacterSet.alphanumerics.contains(first),
+           raw.unicodeScalars.allSatisfy({ allowed.contains($0) }) {
+            return raw
+        }
+        return "sdxl"
+    }
+
+    static func defaultComfyPersistRoot(for profile: String) -> String {
+        let normalized = normalizeComfyWorkspaceProfile(profile)
+        switch normalized {
+        case "simpai":
+            return "/content/drive/MyDrive/EasyColab_SimpAI"
+        case "allinone":
+            return "/content/drive/MyDrive/EasyColab_AllInOne"
+        case "h3":
+            return "/content/drive/MyDrive/EasyColab_H3"
+        case "qwen21":
+            return "/content/drive/MyDrive/EasyColab_Qwen21"
+        case "sdxl":
+            return "/content/drive/MyDrive/EasyColab_ComfyUI"
+        default:
+            return "/content/drive/MyDrive/EasyColab_\(normalized)"
+        }
+    }
+
+    var isSimpAIProfileSelected: Bool {
+        Self.normalizeComfyWorkspaceProfile(comfyWorkspaceProfile) == "simpai"
+    }
+
+    var isSimpAIEmbeddedComfyReady: Bool {
+        comfyRunning && !isComfyWorkspaceSwitching && simpaiComfyReady
+    }
+
+    var sshMainDisplayPort: Int {
+        sshForwardPorts["simpai_main"] ?? 8186
+    }
+
+    var sshComfyDisplayPort: Int {
+        sshForwardPorts["simpai_comfy"] ?? 8187
+    }
     @Published var comfyCustomNodesCount: Int = 0
     @Published var comfyModelsCount: Int = 0
     @Published var comfyWorkflowsCount: Int = 0
@@ -265,7 +557,7 @@ class StudioViewModel: ObservableObject {
     @Published var selectedOffload: String = "disk"
 
     // 任务模式与生成参数
-    @Published var taskModeId: String = "t2va"
+    @Published var taskModeId: String = "comfy_canvas"
     @Published var visualPrompt: String = PRESET_TEMPLATES[0].visual
     @Published var negativePrompt: String = ""
     @Published var soundscapePrompt: String = PRESET_TEMPLATES[0].soundscape
@@ -380,6 +672,7 @@ class StudioViewModel: ObservableObject {
     @Published var showColabGuideSheet: Bool = false
     @Published var guideInitialStep: Int = 0
     @Published var showDisconnectConfirm: Bool = false
+    @Published var openingBrowserServiceKey: String? = nil
 
     var languageObserver: NSObjectProtocol? = nil
 
@@ -426,18 +719,167 @@ class StudioViewModel: ObservableObject {
     var generationTimerTask: Task<Void, Never>? = nil
     var generationStartedAt: Date? = nil
     var consecutiveStatusFailures: Int = 0
+    var isShowingDisconnectStatusBanner: Bool = false
+    private var inFlightSilentStatusTask: Task<Void, Never>? = nil
+    private var inFlightSilentStatusBase: String = ""
+    private var inFlightSilentStatusToken: UUID? = nil
     var lastTelemetrySampleDate: Date = .distantPast
     let maxTelemetrySamples: Int = 48
+
+    var isBusyRemoteTransition: Bool {
+        isGenerating || comfyStarting || isComfyWorkspaceSwitching || isDownloadingWeights || isLoadingModel
+    }
+
+    static func isDisconnectOrErrorBanner(_ msg: String) -> Bool {
+        let lower = msg.lowercased()
+        let markers = [
+            "连接中断", "已重置本地常驻状态", "无法连接至 colab", "连接失败", "云端 colab 推理服务已停止",
+            "disconnected from colab", "unable to reach colab", "connection failed", "cloud colab server has stopped"
+        ]
+        return markers.contains { lower.contains($0) }
+    }
+
+    func connectedStatusSummaryMessage() -> String {
+        if activeModelSpec.modality == .comfyUI {
+            if isSimpAIProfileSelected {
+                if comfyRunning && (!comfyPublicURL.isEmpty || sshForwardActive) {
+                    return L(
+                        "已连接 \(gpuName) | SimpAI 全能工作台在线就绪，可直接在浏览器打开使用。",
+                        "Connected to \(gpuName) | SimpAI Studio is online and ready."
+                    )
+                }
+                return L(
+                    "已连接 \(gpuName) | \(comfyStatusMessage)",
+                    "Connected to \(gpuName) | \(localizeServerText(comfyStatusMessage))"
+                )
+            }
+            if comfyRunning && !comfyPublicURL.isEmpty {
+                return L(
+                    "已连接 \(gpuName) | ComfyUI 画布在线就绪，可直接在浏览器打开。",
+                    "Connected to \(gpuName) | ComfyUI canvas is online and ready."
+                )
+            }
+            return L(
+                "已连接 \(gpuName) | \(comfyStatusMessage)",
+                "Connected to \(gpuName) | \(localizeServerText(comfyStatusMessage))"
+            )
+        }
+        if isSelectedModelLoadedInVRAM {
+            return L(
+                "已连接 \(gpuName) | \(activeModelSpec.name) 已驻留显存，可立即开始生成！",
+                "Connected to \(gpuName) | \(activeModelSpec.name) is in VRAM and ready to generate!"
+            )
+        }
+        if allDownloaded {
+            return L(
+                "已连接 \(gpuName) | \(activeModelSpec.name) 权重已就绪 (\(String(format: "%.1f", totalDiskSizeGB)) GB)，请点击「加载到显存」。",
+                "Connected to \(gpuName) | \(activeModelSpec.name) weights ready (\(String(format: "%.1f", totalDiskSizeGB)) GB). Click 'Load to VRAM'."
+            )
+        }
+        return L(
+            "已连接 \(gpuName) | \(activeModelSpec.name) 权重进度 \(downloadedCount)/\(totalFileCount)，请先点击「下载权重」。",
+            "Connected to \(gpuName) | \(activeModelSpec.name) weights \(downloadedCount)/\(totalFileCount). Click 'Download Weights' first."
+        )
+    }
 
     // macOS 防 App Nap 休眠断言与常驻外部 Runtime Proxy 保活守护进程状态
     var runtimeActivityToken: NSObjectProtocol? = nil
     var activeWakeProcess: Process? = nil
+    var activeWakeToken: UUID = UUID()
     var wakeObtainedURLThisRun: Bool = false
+    var wakeReceivedErrorThisRun: Bool = false
     var keepaliveDaemonProcess: Process? = nil
     var keepaliveDaemonStdinPipe: Pipe? = nil
     var keepaliveDaemonStdoutPipe: Pipe? = nil
     var isStartingKeepaliveDaemon: Bool = false
     @Published var keepaliveProxyWSConnected: Bool = false
+
+    // 本机仅限 127.0.0.1 的 ComfyUI/SimpAI 自动免密中转代理池（按 endpoint + 角色隔离，互不抢占端口与浏览器 Origin）
+    enum LocalProxyServiceRole: String, CaseIterable {
+        case comfy = "comfy"
+        case simpaiMain = "simpai_main"
+        case simpaiComfy = "simpai_comfy"
+        case forgeNeo = "forge_neo"
+        case filebrowser = "filebrowser"
+
+        var basePreferredPort: Int {
+            switch self {
+            case .comfy: return 18189
+            case .simpaiMain: return 18210
+            case .simpaiComfy: return 18230
+            case .forgeNeo: return 18250
+            case .filebrowser: return 18270
+            }
+        }
+    }
+
+    final class LocalCanvasProxySlot {
+        let endpointKey: String
+        let role: LocalProxyServiceRole
+        var process: Process? = nil
+        var stdinPipe: Pipe? = nil
+        var stdoutPipe: Pipe? = nil
+        var isStarting: Bool = false
+        var isClosed: Bool = false
+        var isConfigInFlight: Bool = false
+        var pendingConfigLocks: [CheckedContinuation<Void, Never>] = []
+        var port: Int? = nil
+        var preferredPort: Int? = nil
+        var lastTargetKey: String = ""
+        var startWaiters: [(id: UUID, cont: CheckedContinuation<Int?, Never>)] = []
+        var configWaiters: [(id: UUID, cont: CheckedContinuation<Bool, Never>)] = []
+
+        init(endpointKey: String, role: LocalProxyServiceRole) {
+            self.endpointKey = endpointKey
+            self.role = role
+        }
+    }
+
+    var localCanvasProxySlots: [String: LocalCanvasProxySlot] = [:]
+    var recentlyTerminatedProxyPorts: [Int: Date] = [:]
+    var recentlyTerminatedProxyProcsBySlot: [String: Process] = [:]
+    var localCanvasProxyGeneration: Int = 0
+    @Published var localCanvasProxyPortsByEndpoint: [String: Int] = [:] {
+        didSet { syncActiveLocalCanvasProxyPort() }
+    }
+    @Published var localCanvasProxyPort: Int? = nil
+    @Published var simpaiMainProxyPort: Int? = nil
+    @Published var simpaiComfyProxyPort: Int? = nil
+    @Published var forgeNeoProxyPort: Int? = nil
+
+    @Published var sshForwardActive: Bool = false
+    @Published var sshForwardPorts: [String: Int] = [:]
+    @Published var sshForwardStatusNote: String = ""
+    @Published var isStartingSSHForward: Bool = false
+    var sshForwardProcess: Process? = nil
+    var sshForwardStdoutPipe: Pipe? = nil
+    var sshForwardEndpoint: String = ""
+    var sshForwardPortsSpec: String = ""
+    var sshForwardAttemptedEndpoint: String = ""
+    var sshForwardHardBlockedEndpoint: String = ""
+    var sshForwardLastAttemptAt: Date = .distantPast
+    var sshForwardCooldownSeconds: TimeInterval = 30.0
+    var sshForwardActiveToken = UUID()
+    var remoteSimpAIMainPort: Int = 28186
+    var remoteSimpAIComfyPort: Int = 8187
+    var remoteForgeNeoPort: Int = 27861
+
+    var desiredSimpAISSHForwardPortsSpec: String {
+        let mainP = (1...65535).contains(remoteSimpAIMainPort) ? remoteSimpAIMainPort : 28186
+        let comfyP = (1...65535).contains(remoteSimpAIComfyPort) ? remoteSimpAIComfyPort : 8187
+        let forgeP = (1...65535).contains(remoteForgeNeoPort) ? remoteForgeNeoPort : 27861
+        return "simpai_main=8186:\(mainP),simpai_comfy=8187:\(comfyP),forge_neo=7861:\(forgeP)"
+    }
+
+    var cardSnapshotsByEndpoint: [String: CardRuntimeSnapshot] = [:]
+    var isSwitchingActiveCard: Bool = false
+    var wakeCapturedEndpoint: String? = nil
+    var wakeCapturedGPUChoice: String? = nil
+    var wakeCapturedDisplayName: String? = nil
+    var wakeNotifiedAllocatedThisRun: Bool = false
+    var wakeIsAttachingExistingThisRun: Bool = false
+    var consecutiveIdleZeroTicks: Int = 0
+    var idleAutoReleaseInFlight: Bool = false
     var lastIdleSyncAttemptAt: Date = .distantPast
     var lastContextSyncAttemptAt: Date = .distantPast
     var lastLocalInteractionAt: Date = Date()
@@ -446,7 +888,20 @@ class StudioViewModel: ObservableObject {
     var appTerminateObserver: NSObjectProtocol? = nil
 
     func syncMacOSRuntimeActivityAssertion() {
-        let shouldHold = isConnected || isWakingColab || isGenerating || isDownloadingWeights || isLoadingModel
+        let shouldHold = isConnected
+            || isWakingColab
+            || isDisconnecting
+            || isGenerating
+            || isDownloadingWeights
+            || isLoadingModel
+            || comfyStarting
+            || isSwitchingComfyProfile
+            || remoteComfySwitching
+            || comfyDownloadingWeight
+            || comfySyncingDrive
+            || forgeNeoStarting
+            || isTogglingForgeNeo
+            || isSyncingSimpAIState
         if shouldHold {
             if runtimeActivityToken == nil {
                 runtimeActivityToken = ProcessInfo.processInfo.beginActivity(
@@ -560,19 +1015,14 @@ class StudioViewModel: ObservableObject {
         generationStartedAt = nil
     }
 
-    func resetStaleRemoteRuntimeState(reason: String) {
-        let hadActiveState = isConnected
-            || !loadedModelsDetail.isEmpty
-            || !loadedModelIds.isEmpty
-            || modelLoaded
-            || isGenerating
-            || isLoadingModel
-            || isDownloadingWeights
-            || vramTotalGB > 0
-
-        stopKeepaliveDaemon()
-        stopLiveGenerationTimer()
+    func clearActiveCardRuntimeFields(
+        defaultGPUName: String? = nil,
+        initialComfyURL: String = "",
+        clearConsoleToLines: [String]? = nil
+    ) {
         isConnected = false
+        gpuName = defaultGPUName ?? L(Self.defaultGpuNameZh, Self.defaultGpuNameEn)
+        currentModelName = L(Self.defaultModelNameZh, Self.defaultModelNameEn)
         modelLoaded = false
         loadedModelId = nil
         loadedModelIds = []
@@ -581,14 +1031,56 @@ class StudioViewModel: ObservableObject {
         isLoadingModel = false
         isDownloadingWeights = false
         isUnloadingModel = false
-        comfyRunning = false
+        isSwitchingComfyProfile = false
+        localComfySwitchGeneration += 1
+        remoteComfySwitching = false
+        remoteSwitchTargetProfile = ""
+        clearPendingComfyStart(bumpGeneration: true)
+        lastRemoteSwitchSeq = 0
+        lastRemoteStatusSeq = 0
+        lastRemoteActiveProfile = nil
+        lastSyncedRemotePrewarmGroups = nil
+        comfyRunning = !initialComfyURL.isEmpty
         comfyStarting = false
+        comfyPrewarmState = "idle"
+        comfyPrewarmMessage = ""
+        isTriggeringComfyPrewarm = false
+        isFreeingComfyVRAM = false
         comfySyncingDrive = false
         comfyDownloadingWeight = false
         comfyInstallingPackId = ""
-        comfyPublicURL = ""
+        comfyPublicURL = initialComfyURL
+        simpaiComfyURL = ""
+        simpaiComfyReady = false
+        forgeNeoRunning = false
+        forgeNeoStarting = false
+        forgeNeoURL = ""
+        forgeNeoStatus = ""
+        remoteSimpAIMainPort = 28186
+        remoteSimpAIComfyPort = 8187
+        remoteForgeNeoPort = 27861
+        isTogglingForgeNeo = false
+        isSyncingSimpAIState = false
         comfyQueueRunning = 0
         comfyQueuePending = 0
+        comfyProgress = 0.0
+        comfyStatusMessage = L(Self.defaultComfyStatusZh, Self.defaultComfyStatusEn)
+        comfyPersistenceLabel = L(Self.defaultComfyPersistZh, Self.defaultComfyPersistEn)
+        comfyDrivePersisted = false
+        let normalizedProfile = Self.normalizeComfyWorkspaceProfile(comfyWorkspaceProfile)
+        if comfyWorkspaceProfile != normalizedProfile {
+            comfyWorkspaceProfile = normalizedProfile
+        }
+        comfyPersistRoot = Self.defaultComfyPersistRoot(for: normalizedProfile)
+        comfyCustomNodesCount = 0
+        comfyModelsCount = 0
+        comfyWorkflowsCount = 0
+        comfyLastSyncTS = 0
+        comfyRecentOutputs = []
+        comfyPullingOutputRelPath = nil
+        comfyPresetPacks = DEFAULT_COMFY_PRESET_PACKS
+        drivePersisted = false
+        bf16ShardsCount = 0
         progressValue = 0.0
         modelTaskProgress = 0.0
         vramUsedGB = 0.0
@@ -610,18 +1102,77 @@ class StudioViewModel: ObservableObject {
         ramHistoryPct = []
         diskHistoryPct = []
         lastTelemetrySampleDate = .distantPast
+        uptimeSeconds = 0
         cuBurnRatePerHour = 0.0
+        sessionCUUsed = 0.0
+        idleRemainingSeconds = idleTimeoutMinutes > 0 ? idleTimeoutMinutes * 60 : -1
         loadedContextLengthTokens = 0
         remoteContextSynced = false
         remoteIdleSynced = false
+        remoteComfyProfileSynced = false
         remoteApiKeySynced = false
         lastIdleSyncAttemptAt = .distantPast
         lastContextSyncAttemptAt = .distantPast
-        syncMacOSRuntimeActivityAssertion()
-        gpuName = L(Self.defaultGpuNameZh, Self.defaultGpuNameEn)
+        lastComfyProfileSyncAttemptAt = .distantPast
+        modelFiles = activeModelSpec.defaultFiles
+        downloadedCount = 0
+        totalFileCount = activeModelSpec.defaultFiles.count
+        allDownloaded = false
+        totalDiskSizeGB = 0.0
+        if let lines = clearConsoleToLines {
+            liveConsoleLines = lines
+        }
+    }
 
-        if hadActiveState && !reason.isEmpty {
+    func resetAllRemoteRuntimeFields(stopAllProxies: Bool = true) {
+        stopKeepaliveDaemon()
+        stopSSHForward()
+        if stopAllProxies {
+            stopAllLocalCanvasProxies()
+        }
+        stopLiveGenerationTimer()
+        activeGenerationToken = UUID()
+        consecutiveIdleZeroTicks = 0
+        idleAutoReleaseInFlight = false
+        clearActiveCardRuntimeFields()
+        syncMacOSRuntimeActivityAssertion()
+    }
+
+    func resetStaleRemoteRuntimeState(
+        reason: String,
+        alwaysShowReason: Bool = false,
+        refreshUsage: Bool = true,
+        stopAllProxies: Bool = false
+    ) {
+        let hadActiveState = isConnected
+            || !loadedModelsDetail.isEmpty
+            || !loadedModelIds.isEmpty
+            || modelLoaded
+            || isGenerating
+            || isLoadingModel
+            || isDownloadingWeights
+            || comfyRunning
+            || comfyStarting
+            || isSwitchingComfyProfile
+            || remoteComfySwitching
+            || comfyDownloadingWeight
+            || comfySyncingDrive
+            || !comfyInstallingPackId.isEmpty
+            || vramTotalGB > 0
+
+        if !stopAllProxies {
+            self.stopAllProxies(forEndpoint: proxyEndpointKey(for: nil))
+        }
+        resetAllRemoteRuntimeFields(stopAllProxies: stopAllProxies)
+
+        if (hadActiveState || alwaysShowReason) && !reason.isEmpty {
+            isShowingDisconnectStatusBanner = true
             statusMessage = reason
+        }
+        if hadActiveState && refreshUsage && cliLoggedIn && !isWakingColab && !isDisconnecting {
+            Task { [weak self] in
+                await self?.refreshOfficialColabAccountUsage()
+            }
         }
     }
 
@@ -665,6 +1216,10 @@ class StudioViewModel: ObservableObject {
         OPEN_MODEL_CATALOG + customModels
     }
 
+    var sidebarModels: [OpenModelSpec] {
+        OPEN_MODEL_CATALOG.filter { $0.modality == .comfyUI }
+    }
+
     var activeModelSpec: OpenModelSpec {
         allAvailableModels.first(where: { $0.id == selectedModelId }) ?? OPEN_MODEL_CATALOG[0]
     }
@@ -681,6 +1236,10 @@ class StudioViewModel: ObservableObject {
         selectedModelId == "minimax_h3_image" || activeModelSpec.repoId.lowercased() == "minimaxai/minimax-h3-image"
     }
 
+    var isComfyStudioSelected: Bool {
+        selectedModelId == "comfyui_studio" || selectedModelId == "comfyui" || activeModelSpec.modality == .comfyUI
+    }
+
     var activeImageResolutions: [ResolutionOption] {
         isMiniMaxH3ImageModel ? MINIMAX_H3_IMAGE_RESOLUTIONS : IMAGE_RESOLUTIONS
     }
@@ -693,9 +1252,93 @@ class StudioViewModel: ObservableObject {
     }
 
     let customModelsDefaultsKey = "easycolab.macos.custom_models.v1"
+    let managedCardsDefaultsKey = "easycolab.macos.managed_cards.v1"
+    let gpuPreferencesDefaultsKey = "easycolab.macos.gpu_preferences.v1"
 
-    init() {
+    var orderedGPUPreferenceRows: [(pref: GPUPreferenceItem, spec: ColabGPUSpec)] {
+        gpuPreferences.compactMap { pref in
+            guard let spec = ColabGPUSpec.spec(for: pref.id) else { return nil }
+            return (pref: pref, spec: spec)
+        }
+    }
+
+    var enabledGPUSpecs: [ColabGPUSpec] {
+        orderedGPUPreferenceRows.compactMap { row in
+            row.pref.enabled ? row.spec : nil
+        }
+    }
+
+    var autoGPUQueueSummary: String {
+        enabledGPUSpecs.map(\.compactShortName).joined(separator: " → ")
+    }
+
+    func persistGPUPreferences() {
+        let normalized = ColabGPUSpec.normalizedGPUPreferences(gpuPreferences)
+        if gpuPreferences != normalized {
+            gpuPreferences = normalized
+        }
+        if let data = try? JSONEncoder().encode(normalized) {
+            UserDefaults.standard.set(data, forKey: gpuPreferencesDefaultsKey)
+        }
+        ensureWakeGPUChoiceIsEnabled()
+    }
+
+    func ensureWakeGPUChoiceIsEnabled() {
+        let enabledIds = enabledGPUSpecs.map(\.id)
+        let current = ColabGPUSpec.normalizeChoice(wakeGPUChoice)
+        if !enabledIds.contains(current), let first = enabledIds.first {
+            wakeGPUChoice = first
+        } else if wakeGPUChoice != current {
+            wakeGPUChoice = current
+        }
+    }
+
+    func moveGPUPreference(id: String, direction: Int) {
+        guard direction == -1 || direction == 1 else { return }
+        var list = ColabGPUSpec.normalizedGPUPreferences(gpuPreferences)
+        guard let idx = list.firstIndex(where: { $0.id == id }) else { return }
+        let target = idx + direction
+        guard target >= 0 && target < list.count else { return }
+        list.swapAt(idx, target)
+        gpuPreferences = list
+        persistGPUPreferences()
+    }
+
+    func setGPUPreferenceEnabled(id: String, enabled: Bool) {
+        var list = ColabGPUSpec.normalizedGPUPreferences(gpuPreferences)
+        guard let idx = list.firstIndex(where: { $0.id == id }) else { return }
+        if !enabled {
+            let enabledCount = list.filter(\.enabled).count
+            if enabledCount <= 1 && list[idx].enabled {
+                return
+            }
+        }
+        list[idx].enabled = enabled
+        gpuPreferences = list
+        persistGPUPreferences()
+    }
+
+    func resetGPUPreferences() {
+        gpuPreferences = ColabGPUSpec.defaultGPUPreferences()
+        persistGPUPreferences()
+        if let first = enabledGPUSpecs.first {
+            wakeGPUChoice = first.id
+        }
+    }
+
+    init(skipAutoServices: Bool = false) {
+        let normalizedProfile = Self.normalizeComfyWorkspaceProfile(comfyWorkspaceProfile)
+        if comfyWorkspaceProfile != normalizedProfile {
+            comfyWorkspaceProfile = normalizedProfile
+        }
+        comfyPersistRoot = Self.defaultComfyPersistRoot(for: normalizedProfile)
+        if skipAutoServices {
+            return
+        }
+        refreshLocalHFTokenDetection()
         loadPersistedCustomModels()
+        loadPersistedManagedCards()
+        ensureWakeGPUChoiceIsEnabled()
         refreshLocalMedia()
         startBackgroundTelemetryLoop()
         localEventMonitor = NSEvent.addLocalMonitorForEvents(
@@ -712,6 +1355,8 @@ class StudioViewModel: ObservableObject {
             Task { @MainActor [weak self] in
                 self?.stopActiveWakeProcess()
                 self?.stopKeepaliveDaemon()
+                self?.stopSSHForward()
+                self?.stopAllLocalCanvasProxies()
             }
         }
         languageObserver = NotificationCenter.default.addObserver(
@@ -799,12 +1444,13 @@ class StudioViewModel: ObservableObject {
         let base = normalizedBaseURL
         guard !base.isEmpty, let url = URL(string: "\(base)/minimax_api/select_model") else { return }
         do {
-            var req = try adminRequest(url)
-            req.httpMethod = "POST"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try JSONSerialization.data(withJSONObject: ["model_id": modelId])
-            let (data, _) = try await adminSession.data(for: req)
-            let decoded = try JSONDecoder().decode(ColabStatusResponse.self, from: data)
+            let decoded: ColabStatusResponse = try await performAdminJSON(
+                url: url,
+                method: "POST",
+                jsonBody: ["model_id": modelId],
+                timeout: 20
+            )
+            guard base == normalizedBaseURL else { return }
             applyStatusResponse(decoded)
             if isSelectedModelLoadedInVRAM {
                 statusMessage = L(
@@ -822,18 +1468,115 @@ class StudioViewModel: ObservableObject {
                     "Switched to \(activeModelSpec.name) | Weights \(downloadedCount)/\(totalFileCount). Click 'Download Weights' first."
                 )
             }
-        } catch {}
+        } catch {
+            statusMessage = L(
+                "切换远端模型状态失败: \(error.localizedDescription)",
+                "Failed to sync selected model with Colab: \(error.localizedDescription)"
+            )
+        }
     }
 
-    let adminSession = URLSession(configuration: .ephemeral, delegate: SameOriginAdminRedirect(), delegateQueue: nil)
+    enum AdminAPIError: LocalizedError {
+        case missingServerURL
+        case insecureOrInvalidURL(String)
+        case missingPassword
+        case unauthorized(Int)
+        case httpStatus(Int, String)
+
+        var errorDescription: String? {
+            switch self {
+            case .missingServerURL:
+                return L("请先填入 Colab 服务端地址", "Please enter a Colab Server URL first")
+            case .insecureOrInvalidURL:
+                return L(
+                    "服务端地址格式无效或未使用 HTTPS 安全连接（需以 https:// 开头）",
+                    "Invalid Server URL or non-HTTPS scheme (must start with https://)"
+                )
+            case .missingPassword:
+                return L(
+                    "请先在左侧填入「管理密码」后再连接或操作",
+                    "Please enter the Management Password on the left before connecting"
+                )
+            case .unauthorized(let code):
+                return L(
+                    "管理密码错误或鉴权未通过 (HTTP \(code))，请核对左侧「管理密码」",
+                    "Invalid management password or unauthorized (HTTP \(code)). Check Management Password on the left."
+                )
+            case .httpStatus(let code, let detail):
+                if !detail.isEmpty {
+                    return L("服务端返回错误 (HTTP \(code)): \(detail)", "Server error (HTTP \(code)): \(detail)")
+                }
+                return L("服务端返回异常状态 (HTTP \(code))", "Server returned unexpected HTTP status (\(code))")
+            }
+        }
+    }
+
+    static func extractServerErrorDetail(from data: Data) -> String {
+        guard !data.isEmpty else { return "" }
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            for key in ["action_message", "detail", "message", "error"] {
+                if let s = obj[key] as? String {
+                    let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { return trimmed }
+                }
+            }
+        }
+        return ""
+    }
+
+    var adminSession = URLSession(configuration: .ephemeral, delegate: SameOriginAdminRedirect(), delegateQueue: nil)
 
     func adminRequest(_ url: URL) throws -> URLRequest {
-        guard SameOriginAdminRedirect.permits(url, from: URL(string: normalizedBaseURL)),
-              !adminPassword.isEmpty else { throw URLError(.userAuthenticationRequired) }
+        let base = normalizedBaseURL
+        guard !base.isEmpty, let origin = URL(string: base) else {
+            throw AdminAPIError.missingServerURL
+        }
+        guard SameOriginAdminRedirect.permits(url, from: origin) else {
+            throw AdminAPIError.insecureOrInvalidURL(url.absoluteString)
+        }
+        guard !adminPassword.isEmpty else {
+            throw AdminAPIError.missingPassword
+        }
         var request = URLRequest(url: url)
         let encoded = Data("easycolab:\(adminPassword)".utf8).base64EncodedString()
         request.setValue("Basic " + encoded, forHTTPHeaderField: "Authorization")
         return request
+    }
+
+    func performAdminData(
+        url: URL,
+        method: String = "POST",
+        jsonBody: Any? = nil,
+        timeout: TimeInterval = 30
+    ) async throws -> Data {
+        var req = try adminRequest(url)
+        req.httpMethod = method
+        req.timeoutInterval = timeout
+        if let jsonBody {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: jsonBody)
+        }
+        let (data, resp) = try await adminSession.data(for: req)
+        let statusCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        if statusCode == 401 || statusCode == 403 {
+            throw AdminAPIError.unauthorized(statusCode)
+        }
+        guard (200..<300).contains(statusCode) else {
+            let detail = Self.extractServerErrorDetail(from: data)
+            throw AdminAPIError.httpStatus(statusCode, detail)
+        }
+        return data
+    }
+
+    func performAdminJSON<T: Decodable>(
+        _ type: T.Type = T.self,
+        url: URL,
+        method: String = "POST",
+        jsonBody: Any? = nil,
+        timeout: TimeInterval = 30
+    ) async throws -> T {
+        let data = try await performAdminData(url: url, method: method, jsonBody: jsonBody, timeout: timeout)
+        return try JSONDecoder().decode(T.self, from: data)
     }
 
     var normalizedBaseURL: String {
@@ -859,9 +1602,14 @@ class StudioViewModel: ObservableObject {
         )
     }
 
-    var displayRemainingCU: Double {
-        if let official = officialCUBalance { return official }
-        return max(0.0, totalBudgetCU - sessionCUUsed)
+    var displayRemainingCU: Double? {
+        guard cliLoggedIn, let official = officialCUBalance else { return nil }
+        return max(0.0, official)
+    }
+
+    var displayRemainingCUText: String {
+        guard let bal = displayRemainingCU else { return "-- CU" }
+        return "\(fmt(bal)) CU"
     }
 
     var displayBurnRate: Double {
@@ -872,6 +1620,33 @@ class StudioViewModel: ObservableObject {
 
     func checkColabStatus(silent: Bool = false) async {
         let base = normalizedBaseURL
+        if silent, let existing = inFlightSilentStatusTask, inFlightSilentStatusBase == base {
+            await existing.value
+            return
+        }
+        if silent {
+            let token = UUID()
+            let task = Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.performCheckColabStatus(silent: true)
+            }
+            inFlightSilentStatusTask = task
+            inFlightSilentStatusBase = base
+            inFlightSilentStatusToken = token
+            await task.value
+            if inFlightSilentStatusToken == token {
+                inFlightSilentStatusTask = nil
+                inFlightSilentStatusBase = ""
+                inFlightSilentStatusToken = nil
+            }
+            return
+        }
+        await performCheckColabStatus(silent: false)
+    }
+
+    private func performCheckColabStatus(silent: Bool) async {
+        let base = normalizedBaseURL
+        let requestBase = base
         let now = Date()
         let shouldTouchActivity = !silent || (
             now.timeIntervalSince(lastLocalInteractionAt) < 30.0
@@ -894,27 +1669,45 @@ class StudioViewModel: ObservableObject {
         }
 
         if !silent {
+            isShowingDisconnectStatusBanner = false
             statusMessage = L(
                 "正在同步 Colab GPU 显存与 \(activeModelSpec.name) 权重状态...",
                 "Syncing Colab GPU VRAM & \(activeModelSpec.name) weight status..."
             )
         }
+        let busy = isBusyRemoteTransition
+        let failureLimit = busy ? 8 : 5
         do {
             var req = try adminRequest(url)
-            req.timeoutInterval = isGenerating ? 28 : (silent ? 20 : 22)
+            req.timeoutInterval = busy ? 28 : (silent ? 20 : 22)
             let (data, resp) = try await adminSession.data(for: req)
+            guard requestBase == normalizedBaseURL else { return }
             let statusCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
 
+            if statusCode == 401 || statusCode == 403 {
+                consecutiveStatusFailures += 1
+                if !silent || consecutiveStatusFailures >= 3 {
+                    consecutiveStatusFailures = 0
+                    resetStaleRemoteRuntimeState(
+                        reason: AdminAPIError.unauthorized(statusCode).localizedDescription,
+                        alwaysShowReason: !silent,
+                        refreshUsage: !silent
+                    )
+                }
+                return
+            }
+
             if statusCode == 404 {
-                // 生成视频高负载期间单次 404 可能为 Gradio FRP 隧道瞬断，需连续多次确认才判定进程已停止
-                consecutiveStatusFailures += (isGenerating ? 1 : 2)
+                // 生成视频或切区/拉起高负载期间单次 404 可能为 Gradio FRP 隧道瞬断，需连续多次确认才判定进程已停止
+                consecutiveStatusFailures += (busy ? 1 : 2)
                 if !silent || consecutiveStatusFailures >= 6 {
                     consecutiveStatusFailures = 0
                     resetStaleRemoteRuntimeState(
                         reason: L(
                             "云端 Colab 推理服务已停止（可能因显存溢出或实例释放），已自动重置本地显存状态；请点击左侧「唤醒实例并部署」重新启动。",
                             "Cloud Colab server has stopped (OOM or runtime released). Local VRAM state reset; click 'Wake & Deploy' on the left to restart."
-                        )
+                        ),
+                        alwaysShowReason: !silent
                     )
                 }
                 return
@@ -922,49 +1715,53 @@ class StudioViewModel: ObservableObject {
 
             guard statusCode == 200 else {
                 consecutiveStatusFailures += 1
-                let failureLimit = isGenerating ? 8 : 5
+                let detail = Self.extractServerErrorDetail(from: data)
                 if !silent || consecutiveStatusFailures >= failureLimit {
-                    resetStaleRemoteRuntimeState(
-                        reason: L(
+                    consecutiveStatusFailures = 0
+                    let reason = detail.isEmpty
+                        ? L(
                             "无法连接至 Colab 服务端 (HTTP \(statusCode))，实例可能已关闭或网络中断。",
                             "Unable to reach Colab server (HTTP \(statusCode)). Runtime may be stopped or network disconnected."
                         )
+                        : L(
+                            "Colab 服务端返回错误 (HTTP \(statusCode)): \(detail)",
+                            "Colab server returned error (HTTP \(statusCode)): \(detail)"
+                        )
+                    resetStaleRemoteRuntimeState(
+                        reason: reason,
+                        alwaysShowReason: !silent
                     )
                 }
                 return
             }
 
             consecutiveStatusFailures = 0
+            let wasConnected = isConnected
             let decoded = try JSONDecoder().decode(ColabStatusResponse.self, from: data)
+            guard requestBase == normalizedBaseURL else { return }
             applyStatusResponse(decoded)
 
-            if !silent {
-                if isSelectedModelLoadedInVRAM {
-                    statusMessage = L(
-                        "已连接 \(gpuName) | \(activeModelSpec.name) 已驻留显存，可立即开始生成！",
-                        "Connected to \(gpuName) | \(activeModelSpec.name) is in VRAM and ready to generate!"
-                    )
-                } else if allDownloaded {
-                    statusMessage = L(
-                        "已连接 \(gpuName) | \(activeModelSpec.name) 权重已就绪 (\(String(format: "%.1f", totalDiskSizeGB)) GB)，请点击「加载到显存」。",
-                        "Connected to \(gpuName) | \(activeModelSpec.name) weights ready (\(String(format: "%.1f", totalDiskSizeGB)) GB). Click 'Load to VRAM'."
-                    )
-                } else {
-                    statusMessage = L(
-                        "已连接 \(gpuName) | \(activeModelSpec.name) 权重进度 \(downloadedCount)/\(totalFileCount)，请先点击「下载权重」。",
-                        "Connected to \(gpuName) | \(activeModelSpec.name) weights \(downloadedCount)/\(totalFileCount). Click 'Download Weights' first."
-                    )
-                }
+            if !silent || !wasConnected || isShowingDisconnectStatusBanner || Self.isDisconnectOrErrorBanner(statusMessage) {
+                isShowingDisconnectStatusBanner = false
+                statusMessage = connectedStatusSummaryMessage()
             }
         } catch {
+            guard requestBase == normalizedBaseURL else { return }
             consecutiveStatusFailures += 1
-            let failureLimit = isGenerating ? 8 : 5
+            let busyAtCatch = isBusyRemoteTransition
+            let catchFailureLimit = busyAtCatch ? 8 : 5
             if !silent {
-                resetStaleRemoteRuntimeState(reason: L(
-                    "连接失败: \(error.localizedDescription)",
-                    "Connection failed: \(error.localizedDescription)"
-                ))
-            } else if consecutiveStatusFailures >= failureLimit && isConnected {
+                consecutiveStatusFailures = 0
+                resetStaleRemoteRuntimeState(
+                    reason: L(
+                        "连接失败: \(error.localizedDescription)",
+                        "Connection failed: \(error.localizedDescription)"
+                    ),
+                    alwaysShowReason: true,
+                    refreshUsage: false
+                )
+            } else if consecutiveStatusFailures >= catchFailureLimit && isConnected {
+                consecutiveStatusFailures = 0
                 resetStaleRemoteRuntimeState(
                     reason: L(
                         "与 Colab 服务端连接中断，已重置本地常驻状态；可点击「连接」重试或「唤醒实例并部署」。",
@@ -975,27 +1772,41 @@ class StudioViewModel: ObservableObject {
         }
     }
 
-    func updateIdleTimeoutConfig(_ minutes: Int) async {
+    func updateIdleTimeoutConfig(_ minutes: Int, silent: Bool = false) async {
         idleTimeoutMinutes = minutes
+        consecutiveIdleZeroTicks = 0
+        idleAutoReleaseInFlight = false
         remoteIdleSynced = false
         lastIdleSyncAttemptAt = Date()
         let base = normalizedBaseURL
         guard isConnected, !base.isEmpty, let url = URL(string: "\(base)/minimax_api/config_idle") else { return }
         do {
-            var req = try adminRequest(url)
-            req.httpMethod = "POST"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try JSONSerialization.data(withJSONObject: ["idle_timeout_minutes": minutes])
-            let (data, _) = try await adminSession.data(for: req)
-            let decoded = try JSONDecoder().decode(ColabStatusResponse.self, from: data)
+            let decoded: ColabStatusResponse = try await performAdminJSON(
+                url: url,
+                method: "POST",
+                jsonBody: ["idle_timeout_minutes": minutes],
+                timeout: 15
+            )
+            guard base == normalizedBaseURL else { return }
             if decoded.idle_timeout_minutes == minutes {
                 remoteIdleSynced = true
             }
             applyStatusResponse(decoded)
-        } catch {}
+        } catch {
+            guard base == normalizedBaseURL else { return }
+            if !silent {
+                statusMessage = L(
+                    "同步闲置自动休眠设置失败: \(error.localizedDescription)",
+                    "Failed to sync idle auto-sleep setting: \(error.localizedDescription)"
+                )
+            } else {
+                liveConsoleLines.append("[Colab] \(error.localizedDescription)")
+            }
+        }
     }
 
     func startRemoteDownloadWeights() async {
+        guard !isDownloadingWeights, !isLoadingModel else { return }
         let base = normalizedBaseURL
         guard !base.isEmpty, let url = URL(string: "\(base)/minimax_api/download_model") else {
             statusMessage = L("请先连接有效的 Colab 服务端地址。", "Please connect to a valid Colab Server URL first.")
@@ -1011,29 +1822,87 @@ class StudioViewModel: ObservableObject {
         )
 
         do {
-            var req = try adminRequest(url)
-            req.httpMethod = "POST"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try JSONSerialization.data(withJSONObject: [
-                "model_id": targetModel,
-                "hf_token": hfToken,
-                "repo_id": activeModelSpec.isCustom ? activeModelSpec.repoId : "",
-                "include_pattern": activeModelSpec.isCustom ? activeModelSpec.includePattern : "",
-                "custom_name": activeModelSpec.isCustom ? activeModelSpec.nameZh : ""
-            ])
-            let (data, _) = try await adminSession.data(for: req)
-            let decoded = try JSONDecoder().decode(ColabStatusResponse.self, from: data)
+            let decoded: ColabStatusResponse = try await performAdminJSON(
+                url: url,
+                method: "POST",
+                jsonBody: [
+                    "model_id": targetModel,
+                    "hf_token": hfToken,
+                    "repo_id": activeModelSpec.isCustom ? activeModelSpec.repoId : "",
+                    "include_pattern": activeModelSpec.isCustom ? activeModelSpec.includePattern : "",
+                    "custom_name": activeModelSpec.isCustom ? activeModelSpec.nameZh : ""
+                ],
+                timeout: 30
+            )
+            guard base == normalizedBaseURL else { return }
+            if decoded.action_ok == false {
+                isDownloadingWeights = false
+                modelTaskProgress = 0.0
+                statusMessage = decoded.action_message ?? L("下载权重请求被拒绝", "Weight download request failed")
+                return
+            }
+            let sawInitialDownloading = decoded.is_downloading ?? false
             applyStatusResponse(decoded)
+            if !sawInitialDownloading {
+                isDownloadingWeights = true
+            }
 
-            while isDownloadingWeights {
+            var pollIdx = 0
+            var consecutivePollErrors = 0
+            while isDownloadingWeights && base == normalizedBaseURL {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
-                if let statusURL = URL(string: "\(base)/minimax_api/status?model_id=\(targetModel)"),
-                   let (sData, _) = try? await adminSession.data(for: adminRequest(statusURL)),
-                   let sDecoded = try? JSONDecoder().decode(ColabStatusResponse.self, from: sData) {
+                guard isConnected, base == normalizedBaseURL else {
+                    if base == normalizedBaseURL {
+                        isDownloadingWeights = false
+                    }
+                    break
+                }
+                pollIdx += 1
+                guard let statusURL = URL(string: "\(base)/minimax_api/status?model_id=\(targetModel)") else {
+                    isDownloadingWeights = false
+                    break
+                }
+                do {
+                    let sDecoded: ColabStatusResponse = try await performAdminJSON(
+                        url: statusURL,
+                        method: "GET",
+                        timeout: 22
+                    )
+                    guard base == normalizedBaseURL else { break }
+                    consecutivePollErrors = 0
+                    let remoteActive = sDecoded.is_downloading ?? false
                     applyStatusResponse(sDecoded)
                     if let msg = sDecoded.task_message, !msg.isEmpty { statusMessage = msg }
-                    if !(sDecoded.is_downloading ?? false) {
+                    if !remoteActive && (sawInitialDownloading || pollIdx >= 2) {
                         isDownloadingWeights = false
+                        break
+                    }
+                    if remoteActive {
+                        isDownloadingWeights = true
+                    }
+                } catch let adminErr as AdminAPIError {
+                    if case .unauthorized = adminErr {
+                        isDownloadingWeights = false
+                        statusMessage = adminErr.localizedDescription
+                        break
+                    }
+                    consecutivePollErrors += 1
+                    if consecutivePollErrors >= 5 {
+                        isDownloadingWeights = false
+                        statusMessage = L(
+                            "轮询下载进度失败: \(adminErr.localizedDescription)",
+                            "Failed to poll weight download status: \(adminErr.localizedDescription)"
+                        )
+                        break
+                    }
+                } catch {
+                    consecutivePollErrors += 1
+                    if consecutivePollErrors >= 5 {
+                        isDownloadingWeights = false
+                        statusMessage = L(
+                            "轮询下载进度失败: \(error.localizedDescription)",
+                            "Failed to poll weight download status: \(error.localizedDescription)"
+                        )
                         break
                     }
                 }
@@ -1048,6 +1917,7 @@ class StudioViewModel: ObservableObject {
     }
 
     func loadRemoteModelToVRAM() async {
+        guard !isLoadingModel, !isDownloadingWeights else { return }
         let base = normalizedBaseURL
         guard !base.isEmpty, let url = URL(string: "\(base)/minimax_api/load_model") else {
             statusMessage = L("请先填入有效的 Colab 服务端地址。", "Please enter a valid Colab Server URL first.")
@@ -1078,9 +1948,6 @@ class StudioViewModel: ObservableObject {
         }
 
         do {
-            var req = try adminRequest(url)
-            req.httpMethod = "POST"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             let body: [String: Any] = [
                 "model_id": targetModel,
                 "precision_mode": "bf16",
@@ -1091,21 +1958,81 @@ class StudioViewModel: ObservableObject {
                 "include_pattern": activeModelSpec.isCustom ? activeModelSpec.includePattern : "",
                 "custom_name": activeModelSpec.isCustom ? activeModelSpec.nameZh : ""
             ]
-            req.httpBody = try JSONSerialization.data(withJSONObject: body)
-
-            let (data, _) = try await adminSession.data(for: req)
-            let decoded = try JSONDecoder().decode(ColabStatusResponse.self, from: data)
+            let decoded: ColabStatusResponse = try await performAdminJSON(
+                url: url,
+                method: "POST",
+                jsonBody: body,
+                timeout: 30
+            )
+            guard base == normalizedBaseURL else { return }
+            if decoded.action_ok == false {
+                isLoadingModel = false
+                modelTaskProgress = 0.0
+                statusMessage = decoded.action_message ?? L("加载模型请求被拒绝", "Load model request rejected")
+                return
+            }
+            let sawInitialLoading = decoded.is_loading_vram ?? false
             applyStatusResponse(decoded)
+            if !sawInitialLoading {
+                isLoadingModel = true
+            }
 
-            while isLoadingModel {
+            var pollIdx = 0
+            var consecutivePollErrors = 0
+            while isLoadingModel && base == normalizedBaseURL {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
-                if let statusURL = URL(string: "\(base)/minimax_api/status?model_id=\(targetModel)"),
-                   let (sData, _) = try? await adminSession.data(for: adminRequest(statusURL)),
-                   let sDecoded = try? JSONDecoder().decode(ColabStatusResponse.self, from: sData) {
+                guard isConnected, base == normalizedBaseURL else {
+                    if base == normalizedBaseURL {
+                        isLoadingModel = false
+                    }
+                    break
+                }
+                pollIdx += 1
+                guard let statusURL = URL(string: "\(base)/minimax_api/status?model_id=\(targetModel)") else {
+                    isLoadingModel = false
+                    break
+                }
+                do {
+                    let sDecoded: ColabStatusResponse = try await performAdminJSON(
+                        url: statusURL,
+                        method: "GET",
+                        timeout: 22
+                    )
+                    guard base == normalizedBaseURL else { break }
+                    consecutivePollErrors = 0
+                    let remoteLoading = sDecoded.is_loading_vram ?? false
                     applyStatusResponse(sDecoded)
                     if let msg = sDecoded.task_message, !msg.isEmpty { statusMessage = msg }
-                    if !(sDecoded.is_loading_vram ?? false) {
+                    if !remoteLoading && (sawInitialLoading || pollIdx >= 2) {
                         isLoadingModel = false
+                        break
+                    }
+                    if remoteLoading {
+                        isLoadingModel = true
+                    }
+                } catch let adminErr as AdminAPIError {
+                    if case .unauthorized = adminErr {
+                        isLoadingModel = false
+                        statusMessage = adminErr.localizedDescription
+                        break
+                    }
+                    consecutivePollErrors += 1
+                    if consecutivePollErrors >= 5 {
+                        isLoadingModel = false
+                        statusMessage = L(
+                            "轮询模型装载状态失败: \(adminErr.localizedDescription)",
+                            "Failed to poll model loading status: \(adminErr.localizedDescription)"
+                        )
+                        break
+                    }
+                } catch {
+                    consecutivePollErrors += 1
+                    if consecutivePollErrors >= 5 {
+                        isLoadingModel = false
+                        statusMessage = L(
+                            "轮询模型装载状态失败: \(error.localizedDescription)",
+                            "Failed to poll model loading status: \(error.localizedDescription)"
+                        )
                         break
                     }
                 }
@@ -1147,38 +2074,47 @@ class StudioViewModel: ObservableObject {
         )
 
         do {
-            var req = try adminRequest(url)
-            req.httpMethod = "POST"
-            req.timeoutInterval = 20
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try JSONSerialization.data(withJSONObject: ["model_id": modelId])
-            let (data, resp) = try await adminSession.data(for: req)
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            if code == 200 {
-                let decoded = try JSONDecoder().decode(ColabStatusResponse.self, from: data)
-                applyStatusResponse(decoded)
-                if let msg = decoded.task_message, !msg.isEmpty {
-                    statusMessage = msg
-                } else {
-                    statusMessage = L(
-                        "已从显存卸载 \(targetLabel)，当前可用显存 \(String(format: "%.1f", vramFreeGB)) GB。",
-                        "Unloaded \(targetLabel) from VRAM. Free VRAM: \(String(format: "%.1f", vramFreeGB)) GB."
-                    )
-                }
+            let decoded: ColabStatusResponse = try await performAdminJSON(
+                url: url,
+                method: "POST",
+                jsonBody: ["model_id": modelId],
+                timeout: 20
+            )
+            guard base == normalizedBaseURL else { return }
+            applyStatusResponse(decoded)
+            if let msg = decoded.task_message, !msg.isEmpty {
+                statusMessage = msg
             } else {
-                // 远端已离线或 404，直接清理本地残留状态，绝不卡死按钮
-                resetStaleRemoteRuntimeState(reason: L(
-                    "远端 Colab 服务已停止，已清理本地 \(targetLabel) 显存记录。",
-                    "Remote Colab server stopped; cleared local VRAM record for \(targetLabel)."
-                ))
+                statusMessage = L(
+                    "已从显存卸载 \(targetLabel)，当前可用显存 \(String(format: "%.1f", vramFreeGB)) GB。",
+                    "Unloaded \(targetLabel) from VRAM. Free VRAM: \(String(format: "%.1f", vramFreeGB)) GB."
+                )
+            }
+        } catch let adminErr as AdminAPIError {
+            if case .httpStatus(let code, _) = adminErr, code == 404 {
+                resetStaleRemoteRuntimeState(
+                    reason: L(
+                        "远端 Colab 服务已停止，已清理本地 \(targetLabel) 显存记录。",
+                        "Remote Colab server stopped; cleared local VRAM record for \(targetLabel)."
+                    ),
+                    alwaysShowReason: true
+                )
+            } else {
+                statusMessage = L(
+                    "卸载 \(targetLabel) 失败: \(adminErr.localizedDescription)",
+                    "Failed to unload \(targetLabel): \(adminErr.localizedDescription)"
+                )
             }
         } catch {
             clearLocalLoadedModelRecord(modelId)
             if !isConnected {
-                resetStaleRemoteRuntimeState(reason: L(
-                    "远端实例未连接，已移除本地 \(targetLabel) 常驻记录。",
-                    "Remote instance disconnected; removed local VRAM record for \(targetLabel)."
-                ))
+                resetStaleRemoteRuntimeState(
+                    reason: L(
+                        "远端实例未连接，已移除本地 \(targetLabel) 常驻记录。",
+                        "Remote instance disconnected; removed local VRAM record for \(targetLabel)."
+                    ),
+                    alwaysShowReason: true
+                )
             } else {
                 statusMessage = L(
                     "远端响应超时，已先移除本地 \(targetLabel) 常驻状态 (\(error.localizedDescription))。",
@@ -1203,14 +2139,12 @@ class StudioViewModel: ObservableObject {
         let base = normalizedBaseURL
         guard !base.isEmpty, let url = URL(string: "\(base)/minimax_api/cancel") else { return }
         do {
-            var req = try adminRequest(url)
-            req.httpMethod = "POST"
-            req.timeoutInterval = 12
-            let (data, resp) = try await adminSession.data(for: req)
-            if (resp as? HTTPURLResponse)?.statusCode == 200,
-               let decoded = try? JSONDecoder().decode(ColabStatusResponse.self, from: data) {
-                applyStatusResponse(decoded)
-            }
+            let decoded: ColabStatusResponse = try await performAdminJSON(
+                url: url,
+                method: "POST",
+                timeout: 12
+            )
+            applyStatusResponse(decoded)
             stripConsoleProgressBars()
             statusMessage = L(
                 "已停止当前推理任务，GPU 已恢复就绪。",
@@ -1218,8 +2152,8 @@ class StudioViewModel: ObservableObject {
             )
         } catch {
             statusMessage = L(
-                "本地已停止；远端连接异常: \(error.localizedDescription)",
-                "Stopped locally; remote connection error: \(error.localizedDescription)"
+                "本地已停止；远端确认异常: \(error.localizedDescription)",
+                "Stopped locally; remote abort error: \(error.localizedDescription)"
             )
         }
     }
@@ -1311,11 +2245,6 @@ class StudioViewModel: ObservableObject {
         }
 
         do {
-            var req = try adminRequest(submitURL)
-            req.httpMethod = "POST"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.timeoutInterval = 30
-
             var payload: [String: Any] = [
                 "model_id": selectedModelId,
                 "task_mode": taskModeId,
@@ -1357,10 +2286,13 @@ class StudioViewModel: ObservableObject {
                 }
             }
 
-            req.httpBody = try JSONSerialization.data(withJSONObject: payload)
-            let (data, _) = try await adminSession.data(for: req)
+            let job: ColabJobResponse = try await performAdminJSON(
+                url: submitURL,
+                method: "POST",
+                jsonBody: payload,
+                timeout: 30
+            )
             guard activeGenerationToken == myToken else { return }
-            let job = try JSONDecoder().decode(ColabJobResponse.self, from: data)
 
             if job.status == "failed" {
                 stopLiveGenerationTimer()
@@ -1404,15 +2336,21 @@ class StudioViewModel: ObservableObject {
         var consecutiveNotFound = 0
         let pollIntervalNs: UInt64 = assistantRowIndex != nil ? 600_000_000 : 1_000_000_000
 
-        while isGenerating && activeGenerationToken == token {
+        while isGenerating && activeGenerationToken == token && baseURL == normalizedBaseURL {
             try? await Task.sleep(nanoseconds: pollIntervalNs)
-            guard isGenerating && activeGenerationToken == token else { break }
+            guard isGenerating && activeGenerationToken == token && baseURL == normalizedBaseURL else { break }
             do {
                 var req = try adminRequest(pollURL)
                 req.timeoutInterval = 30
                 let (data, resp) = try await adminSession.data(for: req)
-                guard isGenerating && activeGenerationToken == token else { break }
+                guard isGenerating && activeGenerationToken == token && baseURL == normalizedBaseURL else { break }
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if code == 401 || code == 403 {
+                    stopLiveGenerationTimer()
+                    isGenerating = false
+                    statusMessage = AdminAPIError.unauthorized(code).localizedDescription
+                    break
+                }
                 if code == 404 {
                     consecutiveNotFound += 1
                     if consecutiveNotFound >= 5 {
@@ -1601,70 +2539,91 @@ class StudioViewModel: ObservableObject {
     }
 
     func disconnectRemoteColab() async {
+        guard !isDisconnecting else { return }
+        isDisconnecting = true
+        defer { isDisconnecting = false }
+
         stopActiveWakeProcess()
+        isWakingColab = false
         stopKeepaliveDaemon()
+        stopSSHForward()
+        stopAllLocalCanvasProxies()
         statusMessage = L(
             "正在释放云端 Colab 实例并同步账户计费状态...",
             "Terminating cloud Colab instances & syncing billing status..."
         )
         let base = normalizedBaseURL
+        var remoteDisconnectOK = false
         if !base.isEmpty, let url = URL(string: "\(base)/minimax_api/disconnect"), var req = try? adminRequest(url) {
             req.httpMethod = "POST"
             req.timeoutInterval = 8
-            _ = try? await adminSession.data(for: req)
+            if let (_, resp) = try? await adminSession.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               (200..<300).contains(http.statusCode) {
+                remoteDisconnectOK = true
+            }
         }
 
         if cliLoggedIn {
-            let out = await runBridgeCommand(["stop_all"])
+            let out = await runBridgeCommand(["stop_all"], timeoutSeconds: 95)
             if let data = out.data(using: .utf8),
                let decoded = try? JSONDecoder().decode(BridgeAuthStatusResponse.self, from: data) {
-                officialCUBalance = decoded.paid_balance ?? officialCUBalance
-                officialBurnRate = decoded.burn_rate_hourly ?? 0.0
-                activeVMCount = decoded.active_assignments ?? 0
-                statusMessage = decoded.message ?? L(
-                    "已彻底释放全部云端实例，计费速率归零。",
-                    "All cloud Colab instances terminated. Billing rate is now 0 CU/h."
+                if let bal = decoded.paid_balance {
+                    officialCUBalance = bal
+                    totalBudgetCU = bal
+                }
+                if let rate = decoded.burn_rate_hourly {
+                    officialBurnRate = rate
+                }
+                if let count = decoded.active_assignments {
+                    activeVMCount = count
+                }
+                let remaining = decoded.active_assignments ?? 0
+                if decoded.ok == true && remaining == 0 {
+                    clearAllMultiCardStateAndURL()
+                    resetAllRemoteRuntimeFields(stopAllProxies: true)
+                    statusMessage = decoded.message ?? L(
+                        "已彻底释放全部云端实例，计费速率归零。",
+                        "All cloud Colab instances terminated. Billing rate is now 0 CU/h."
+                    )
+                } else {
+                    applyBridgeSessionSync(decoded, allowPruneManaged: true)
+                    let errDetail = decoded.error ?? decoded.message ?? L(
+                        "仍有 \(remaining) 台云端实例处于活跃状态，请点击「释放全部实例」重试或前往 Colab 网页确认。",
+                        "\(remaining) cloud runtime(s) may still be active. Retry 'Release All Instances' or verify in Colab web UI."
+                    )
+                    let warnMsg = L(
+                        "释放云端实例未完全确认: \(errDetail)",
+                        "Could not confirm full runtime termination: \(errDetail)"
+                    )
+                    liveConsoleLines.append("[Colab-CLI] ERROR: \(warnMsg)")
+                    statusMessage = warnMsg
+                    await refreshOfficialColabAccountUsage()
+                }
+            } else {
+                let warnMsg = L(
+                    "释放指令返回异常（未能解析 Colab CLI 状态），云端实例可能仍在计费；请重试或查看右侧日志。",
+                    "Release command returned an unparseable response; cloud runtime may still be billing. Retry or check Run Logs."
                 )
+                liveConsoleLines.append("[Colab-CLI] ERROR: \(warnMsg)")
+                statusMessage = warnMsg
+                await refreshOfficialColabAccountUsage()
             }
         } else {
-            statusMessage = L(
-                "已发送释放指令，Colab 实例已停止计费。",
-                "Release command sent. Colab runtime billing stopped."
-            )
+            clearAllMultiCardStateAndURL()
+            resetAllRemoteRuntimeFields(stopAllProxies: true)
+            if remoteDisconnectOK || base.isEmpty {
+                statusMessage = L(
+                    "已发送释放指令，Colab 实例已停止计费。",
+                    "Release command sent. Colab runtime billing stopped."
+                )
+            } else {
+                statusMessage = L(
+                    "本地连接已重置，但未能从远端隧道确认停机（未绑定 Google 账号），请前往 Colab 网页确认实例已断开。",
+                    "Local session cleared, but remote tunnel could not confirm termination (Google account unbound). Verify in Colab web UI."
+                )
+            }
         }
-
-        stopKeepaliveDaemon()
-        stopLiveGenerationTimer()
-        isConnected = false
-        modelLoaded = false
-        loadedModelId = nil
-        loadedModelIds = []
-        loadedModelsDetail = []
-        loadedContextLengthTokens = 0
-        ramTotalGB = 0.0
-        ramUsedGB = 0.0
-        ramFreeGB = 0.0
-        diskTotalGB = 0.0
-        diskUsedGB = 0.0
-        diskFreeGB = 0.0
-        shmTotalGB = 0.0
-        shmUsedGB = 0.0
-        shmFreeGB = 0.0
-        driveTotalGB = 0.0
-        driveUsedGB = 0.0
-        driveFreeGB = 0.0
-        vramHistoryPct = []
-        ramHistoryPct = []
-        diskHistoryPct = []
-        lastTelemetrySampleDate = .distantPast
-        remoteContextSynced = false
-        remoteIdleSynced = false
-        remoteApiKeySynced = false
-        lastIdleSyncAttemptAt = .distantPast
-        lastContextSyncAttemptAt = .distantPast
-        uptimeSeconds = 0
-        cuBurnRatePerHour = 0.0
-        syncMacOSRuntimeActivityAssertion()
     }
 
     func encodeImageToBase64(_ image: NSImage) -> String? {

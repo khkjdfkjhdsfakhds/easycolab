@@ -831,6 +831,17 @@ struct AddCustomHFModelMacSheet: View {
                     }
                     .frame(maxWidth: .infinity, minHeight: 80)
                     .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.03)))
+                } else if filteredTrendingModels.isEmpty {
+                    HStack(spacing: 6) {
+                        Text(L(
+                            "当前列表未匹配「\(trendingFilterText)」，按回车或点「在线搜索」检索 HuggingFace 全站。",
+                            "No local match for \"\(trendingFilterText)\" — press Return or click 'Search HF' to query HuggingFace."
+                        ))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 80)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.03)))
                 } else {
                     ScrollView(.vertical, showsIndicators: true) {
                         LazyVGrid(
@@ -840,7 +851,7 @@ struct AddCustomHFModelMacSheet: View {
                             ],
                             spacing: 7
                         ) {
-                            ForEach(vm.trendingHFModels) { item in
+                            ForEach(filteredTrendingModels) { item in
                                 let isSel = vm.customRepoInput == item.repo_id
                                 Button {
                                     vm.customRepoInput = item.repo_id
@@ -1376,6 +1387,36 @@ struct HFModelDetailMacOverlayView: View {
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
                 }
+            } else {
+                VStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 26))
+                        .foregroundStyle(.orange)
+                    Text(vm.hfModelDetailErrorMessage.isEmpty
+                         ? L("未能加载模型详情，请返回重试。", "Could not load model details. Please go back and try again.")
+                         : vm.hfModelDetailErrorMessage)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 420)
+                    HStack(spacing: 10) {
+                        Button(L("返回模型列表", "Back to List")) {
+                            vm.showHFModelDetailOverlay = false
+                        }
+                        .controlSize(.regular)
+
+                        Button(L("重试", "Retry")) {
+                            let clean = vm.customRepoInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !clean.isEmpty {
+                                Task { await vm.fetchHFModelDetail(repoId: clean) }
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.regular)
+                        .disabled(vm.customRepoInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+                .frame(maxWidth: .infinity, minHeight: 360)
             }
         }
     }

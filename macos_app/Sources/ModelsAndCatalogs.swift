@@ -256,10 +256,10 @@ let OPEN_MODEL_CATALOG: [OpenModelSpec] = [
         nameZh: "ComfyUI 节点工作台",
         nameEn: "ComfyUI Node Studio",
         repoId: "comfyanonymous/ComfyUI",
-        badgeZh: "节点视频创作 · 云盘软链持久化",
-        badgeEn: "Node Video Studio · Drive Symlink Persist",
-        summaryZh: "一键拉起云端 ComfyUI + Manager 全屏节点画布，自定义节点、视频权重与工作流自动软链持久化至 Google Drive",
-        summaryEn: "1-click cloud ComfyUI + Manager fullscreen node canvas with Google Drive symlink persistence for custom nodes, weights & workflows",
+        badgeZh: "SimpAI · 全能整合 · Qwen 2.1 · H3 · SDXL",
+        badgeEn: "SimpAI · All-in-One · Qwen 2.1 · H3 · SDXL",
+        summaryZh: "一键拉起云端 SimpAI 全能工作台或 ComfyUI 全屏节点画布（含自定义节点、模型权重与工作流 Google Drive 持久化）",
+        summaryEn: "1-click cloud SimpAI Studio or ComfyUI fullscreen node canvas with Google Drive persistence for nodes, weights & workflows",
         approxSizeGB: 0.0,
         icon: "point.3.connected.trianglepath.dotted",
         modality: .comfyUI,
@@ -269,16 +269,16 @@ let OPEN_MODEL_CATALOG: [OpenModelSpec] = [
                 id: "comfy_canvas",
                 titleZh: "全屏节点画布",
                 titleEn: "Fullscreen Node Canvas",
-                subtitleZh: "一键部署并跳转浏览器全屏节点画布，复用 G4 保活、折线监控与自动休眠",
-                subtitleEn: "Deploy & open fullscreen canvas in browser with G4 keepalive, live telemetry & auto-sleep",
+                subtitleZh: "一键部署并在 Chrome 免密打开节点画布，支持 GPU 保活、资源监控与自动休眠",
+                subtitleEn: "Deploy & open the fullscreen canvas without password prompts, with GPU keepalive & auto-sleep",
                 icon: "macwindow.badge.plus"
             ),
             TaskModeItem(
                 id: "comfy_assets",
                 titleZh: "极速下权重与回传成片",
                 titleEn: "Fast Weights & Pull Outputs",
-                subtitleZh: "8 线程极速下载视频模型至云盘 models 目录，并将 output 成片一键回传 Mac",
-                subtitleEn: "8-thread fast model download to Drive models folder & 1-click output pull to Mac",
+                subtitleZh: "8 线程下载模型至云盘 models 目录，并将 output 成片一键回传 Mac",
+                subtitleEn: "8-thread model download to Drive models folder & 1-click output pull to Mac",
                 icon: "externaldrive.badge.icloud"
             )
         ],
@@ -644,6 +644,7 @@ struct ColabStatusResponse: Codable {
     var session_cu_used: Double?
     var idle_timeout_minutes: Int?
     var idle_remaining_seconds: Int?
+    var idle_auto_released: Bool?
     var api_key_enabled: Bool?
     var api_key_configured: Bool?
     var api_request_count: Int?
@@ -816,19 +817,36 @@ let DEFAULT_COMFY_PRESET_PACKS: [ComfyPresetPackItem] = [
 struct ComfyRemoteStatus: Codable {
     var is_running: Bool?
     var is_starting: Bool?
+    var is_switching: Bool?
+    var switch_seq: Int?
+    var status_seq: Int?
+    var target_profile: String?
     var is_syncing_drive: Bool?
     var is_downloading_weight: Bool?
     var installing_pack_id: String?
+    var is_building_cache: Bool?
+    var prewarm_state: String?
+    var prewarm_message: String?
+    var prewarm_groups: [String]?
     var progress: Double?
     var status_message: String?
     var public_url: String?
+    var simpai_comfy_url: String?
+    var simpai_comfy_ready: Bool?
+    var forge_neo_running: Bool?
+    var forge_neo_starting: Bool?
+    var forge_neo_url: String?
+    var forge_neo_status: String?
     var local_port: Int?
+    var simpai_comfy_port: Int?
+    var forge_neo_port: Int?
     var queue_running: Int?
     var queue_pending: Int?
     var persistence_mode: String?
     var persistence_label: String?
     var drive_persisted: Bool?
     var persist_root: String?
+    var active_profile: String?
     var custom_nodes_count: Int?
     var models_count: Int?
     var workflows_count: Int?
@@ -887,6 +905,255 @@ struct ColabJobResponse: Codable {
     var telemetry: LiveTelemetrySnapshot?
 }
 
+struct GPUPreferenceItem: Codable, Identifiable, Hashable {
+    var id: String
+    var enabled: Bool
+}
+
+struct ColabGPUSpec: Identifiable, Hashable {
+    let id: String
+    let accelerator: String
+    let labelZh: String
+    let labelEn: String
+    let shortName: String
+    let vramGB: Int
+    let estimatedCUHourly: Double
+
+    var label: String { L(labelZh, labelEn) }
+
+    var compactShortName: String {
+        switch id {
+        case "G4": return "G4"
+        case "H100": return "H100"
+        case "A100_80G": return "A100 80G"
+        case "A100_40G": return "A100 40G"
+        case "L4": return "L4"
+        case "T4": return "T4"
+        default: return shortName
+        }
+    }
+
+    var pickerLabel: String {
+        let rateText = String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), estimatedCUHourly)
+        return "\(label) (~\(rateText) CU/h)"
+    }
+
+    static func defaultGPUPreferences() -> [GPUPreferenceItem] {
+        COLAB_GPU_CATALOG.map { GPUPreferenceItem(id: $0.id, enabled: true) }
+    }
+
+    static func normalizedGPUPreferences(_ raw: [GPUPreferenceItem]) -> [GPUPreferenceItem] {
+        var result: [GPUPreferenceItem] = []
+        var seen = Set<String>()
+        for item in raw {
+            let normId = normalizeChoice(item.id)
+            guard spec(for: normId) != nil, !seen.contains(normId) else { continue }
+            seen.insert(normId)
+            result.append(GPUPreferenceItem(id: normId, enabled: item.enabled))
+        }
+        for spec in COLAB_GPU_CATALOG where !seen.contains(spec.id) {
+            seen.insert(spec.id)
+            result.append(GPUPreferenceItem(id: spec.id, enabled: true))
+        }
+        if result.isEmpty {
+            return defaultGPUPreferences()
+        }
+        if !result.contains(where: \.enabled) {
+            result[0].enabled = true
+        }
+        return result
+    }
+
+    static func normalizeChoice(_ raw: String) -> String {
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased()
+            .replacingOccurrences(of: "-", with: "_")
+            .replacingOccurrences(of: " ", with: "_")
+        switch cleaned {
+        case "G4":
+            return "G4"
+        case "H100":
+            return "H100"
+        case "A100", "A100_80G", "A100_80GB", "A10080G":
+            return "A100_80G"
+        case "A100_40G", "A100_40GB", "A10040G":
+            return "A100_40G"
+        case "L4":
+            return "L4"
+        case "T4":
+            return "T4"
+        default:
+            return COLAB_GPU_CATALOG.first(where: { $0.id.uppercased() == cleaned })?.id ?? "G4"
+        }
+    }
+
+    static func spec(for id: String) -> ColabGPUSpec? {
+        let cleaned = id.trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased()
+            .replacingOccurrences(of: "-", with: "_")
+            .replacingOccurrences(of: " ", with: "_")
+        let canonical: String
+        switch cleaned {
+        case "A100", "A100_80G", "A100_80GB", "A10080G":
+            canonical = "A100_80G"
+        case "A100_40G", "A100_40GB", "A10040G":
+            canonical = "A100_40G"
+        default:
+            canonical = cleaned
+        }
+        return COLAB_GPU_CATALOG.first(where: { $0.id.uppercased() == canonical })
+    }
+
+    static func spec(forAccelerator accelerator: String, shape: String? = nil) -> ColabGPUSpec? {
+        let acc = accelerator.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        switch acc {
+        case "G4":
+            return spec(for: "G4")
+        case "H100":
+            return spec(for: "H100")
+        case "L4":
+            return spec(for: "L4")
+        case "T4":
+            return spec(for: "T4")
+        case "A100":
+            let sh = (shape ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            if ["STANDARD", "STD", "NONE", "40G", "40GB"].contains(sh) {
+                return spec(for: "A100_40G")
+            }
+            return spec(for: "A100_80G")
+        default:
+            return nil
+        }
+    }
+}
+
+let COLAB_GPU_CATALOG: [ColabGPUSpec] = [
+    ColabGPUSpec(
+        id: "G4",
+        accelerator: "G4",
+        labelZh: "G4 · 96G",
+        labelEn: "G4 · 96G",
+        shortName: "G4 · 96GB",
+        vramGB: 96,
+        estimatedCUHourly: 8.90
+    ),
+    ColabGPUSpec(
+        id: "H100",
+        accelerator: "H100",
+        labelZh: "H100 · 80G",
+        labelEn: "H100 · 80G",
+        shortName: "H100 · 80GB",
+        vramGB: 80,
+        estimatedCUHourly: 11.80
+    ),
+    ColabGPUSpec(
+        id: "A100_80G",
+        accelerator: "A100",
+        labelZh: "A100 · 80G",
+        labelEn: "A100 · 80G",
+        shortName: "A100 · 80GB",
+        vramGB: 80,
+        estimatedCUHourly: 6.77
+    ),
+    ColabGPUSpec(
+        id: "A100_40G",
+        accelerator: "A100",
+        labelZh: "A100 · 40G",
+        labelEn: "A100 · 40G",
+        shortName: "A100 · 40GB",
+        vramGB: 40,
+        estimatedCUHourly: 5.30
+    ),
+    ColabGPUSpec(
+        id: "L4",
+        accelerator: "L4",
+        labelZh: "L4 · 24G",
+        labelEn: "L4 · 24G",
+        shortName: "L4 · 24GB",
+        vramGB: 24,
+        estimatedCUHourly: 1.54
+    ),
+    ColabGPUSpec(
+        id: "T4",
+        accelerator: "T4",
+        labelZh: "T4 · 16G",
+        labelEn: "T4 · 16G",
+        shortName: "T4 · 16GB",
+        vramGB: 16,
+        estimatedCUHourly: 1.17
+    )
+]
+
+struct BridgeSessionItem: Codable, Identifiable, Hashable {
+    var id: String { endpoint }
+    var name: String
+    var endpoint: String
+    var accelerator: String
+    var variant: String?
+    var shape: String?
+    var gpu_choice: String?
+    var display_name: String?
+    var estimated_cu_hourly: Double?
+    var display_cu_hourly: Double?
+    var is_rate_estimated: Bool?
+
+    var resolvedGPUChoice: String {
+        if let gc = gpu_choice?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !gc.isEmpty,
+           let spec = ColabGPUSpec.spec(for: gc) {
+            return spec.id
+        }
+        if let spec = ColabGPUSpec.spec(forAccelerator: accelerator, shape: shape) {
+            return spec.id
+        }
+        return ColabGPUSpec.normalizeChoice(gpu_choice ?? accelerator)
+    }
+
+    var resolvedDisplayName: String {
+        if let dn = display_name?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !dn.isEmpty {
+            return stripEmoji(dn)
+        }
+        if let spec = ColabGPUSpec.spec(for: resolvedGPUChoice) {
+            return spec.shortName
+        }
+        return accelerator
+    }
+
+    var resolvedHourlyCU: Double {
+        if let dcu = display_cu_hourly, dcu > 0 {
+            return dcu
+        }
+        if let ecu = estimated_cu_hourly, ecu > 0 {
+            return ecu
+        }
+        if let spec = ColabGPUSpec.spec(for: resolvedGPUChoice) {
+            return spec.estimatedCUHourly
+        }
+        return 0.0
+    }
+
+    var resolvedIsRateEstimated: Bool {
+        if let est = is_rate_estimated {
+            return est
+        }
+        return true
+    }
+
+    var shortTag: String {
+        let clean = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(clean.suffix(6))
+    }
+}
+
+struct SavedGoogleAccountItem: Codable, Hashable, Identifiable {
+    var id: String { email.lowercased() }
+    var email: String
+    var last_used_ts: Int?
+    var last_known_balance: Double?
+    var active: Bool?
+}
+
 struct BridgeAuthStatusResponse: Codable {
     var ok: Bool?
     var logged_in: Bool?
@@ -895,9 +1162,108 @@ struct BridgeAuthStatusResponse: Codable {
     var paid_balance: Double?
     var burn_rate_hourly: Double?
     var active_assignments: Int?
+    var sessions: [BridgeSessionItem]?
+    var saved_accounts: [SavedGoogleAccountItem]?
+    var needs_reauth: Bool?
+    var stopped_endpoint: String?
     var message: String?
     var warning: String?
     var error: String?
+}
+
+struct ManagedCardConnection: Codable, Hashable {
+    var endpoint: String
+    var serverURL: String
+    var adminPassword: String
+    var gpuChoice: String
+    var displayName: String
+    var comfyPublicURL: String
+    var comfyWorkspaceProfile: String? = nil
+    var createdAt: Date = Date()
+}
+
+struct CardRuntimeSnapshot {
+    var gpuName: String
+    var isConnected: Bool
+    var vramFreeGB: Double
+    var vramTotalGB: Double
+    var vramUsedGB: Double
+    var ramTotalGB: Double
+    var ramUsedGB: Double
+    var ramFreeGB: Double
+    var diskTotalGB: Double
+    var diskUsedGB: Double
+    var diskFreeGB: Double
+    var shmTotalGB: Double
+    var shmUsedGB: Double
+    var shmFreeGB: Double
+    var driveTotalGB: Double
+    var driveUsedGB: Double
+    var driveFreeGB: Double
+    var vramHistoryPct: [Double]
+    var ramHistoryPct: [Double]
+    var diskHistoryPct: [Double]
+    var uptimeSeconds: Int
+    var cuBurnRatePerHour: Double
+    var sessionCUUsed: Double
+    var idleRemainingSeconds: Int
+    var comfyRunning: Bool
+    var comfyStarting: Bool
+    var remoteComfySwitching: Bool = false
+    var remoteSwitchTargetProfile: String = ""
+    var comfySwitchSeq: Int = 0
+    var comfyPublicURL: String
+    var simpaiComfyURL: String = ""
+    var simpaiComfyReady: Bool = false
+    var forgeNeoRunning: Bool = false
+    var forgeNeoStarting: Bool = false
+    var forgeNeoURL: String = ""
+    var forgeNeoStatus: String = ""
+    var remoteSimpAIMainPort: Int = 28186
+    var remoteSimpAIComfyPort: Int = 8187
+    var remoteForgeNeoPort: Int = 27861
+    var comfyProgress: Double
+    var comfyStatusMessage: String
+    var comfyWorkspaceProfile: String
+    var lastRemoteActiveProfile: String? = nil
+    var comfyCustomNodesCount: Int
+    var comfyModelsCount: Int
+    var comfyWorkflowsCount: Int
+    var comfyRecentOutputs: [ComfyOutputMediaItem]
+    var liveConsoleLines: [String]
+    var comfyQueueRunning: Int = 0
+    var comfyQueuePending: Int = 0
+    var comfyPersistenceLabel: String = ""
+    var comfyDrivePersisted: Bool = false
+    var comfyPersistRoot: String = ""
+    var comfyPrewarmState: String = "idle"
+    var comfyPrewarmMessage: String = ""
+    var comfyLastSyncTS: Int = 0
+    var comfySyncingDrive: Bool = false
+    var comfyDownloadingWeight: Bool = false
+    var comfyInstallingPackId: String = ""
+    var comfyPresetPacks: [ComfyPresetPackItem] = DEFAULT_COMFY_PRESET_PACKS
+    var drivePersisted: Bool = false
+    var bf16ShardsCount: Int = 0
+    var modelLoaded: Bool = false
+    var loadedModelId: String? = nil
+    var loadedModelIds: [String] = []
+    var loadedModelsDetail: [LoadedModelSummary] = []
+    var currentModelName: String = ""
+    var modelFiles: [ModelFileItem] = []
+    var downloadedCount: Int = 0
+    var totalFileCount: Int = 0
+    var allDownloaded: Bool = false
+    var totalDiskSizeGB: Double = 0.0
+    var isDownloadingWeights: Bool = false
+    var isLoadingModel: Bool = false
+    var isUnloadingModel: Bool = false
+    var modelTaskProgress: Double = 0.0
+    var loadedContextLengthTokens: Int = 0
+    var remoteApiKeySynced: Bool = false
+    var remoteIdleSynced: Bool = false
+    var remoteContextSynced: Bool = false
+    var remoteComfyProfileSynced: Bool = false
 }
 
 struct LocalMediaItem: Identifiable, Hashable {

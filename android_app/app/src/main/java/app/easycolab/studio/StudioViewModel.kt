@@ -28,6 +28,7 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -43,6 +44,8 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URLEncoder
 import java.util.Locale
@@ -85,16 +88,99 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         private set
 
     fun updateColabServerURL(url: String) {
+        val prev = normalizedBaseURL
         colabServerURL = url
         prefs.edit().putString("colabServerURL", url).apply()
+        if (prev != normalizedBaseURL) {
+            localSwitchGeneration += 1
+            localStartGeneration += 1
+            localStopGeneration += 1
+            isSwitchingComfyProfile = false
+            switchingTargetProfile = null
+            isStoppingComfyUI = false
+            comfyStarting = false
+            remoteApiKeySynced = false
+            remoteIdleSynced = false
+            remoteContextSynced = false
+            remoteComfyProfileSynced = false
+            remotePrewarmGroupsSynced = false
+            lastRemotePrewarmGroups = null
+            remoteSwitchSeq = 0
+            remoteStatusSeq = 0
+            remoteIsSwitching = false
+            remoteTargetProfile = ""
+            pendingStartTargetProfile = null
+            pendingStartRequestedAtMs = 0L
+            pendingStartBaseSwitchSeq = 0
+            pendingStartAwaitingServerAck = false
+            remoteManifestFetchedForUrl = ""
+            closeAndClearEmbeddedWebView()
+        }
     }
 
-    var hfToken by mutableStateOf(prefs.getString("hfToken", "") ?: "")
+    var adminPassword by mutableStateOf(
+        prefs.getString("adminPassword", null)?.takeIf { isValidAdminPassword(it) } ?: run {
+            val gen = generateUrlSafeAdminPassword(24)
+            prefs.edit().putString("adminPassword", gen).apply()
+            gen
+        }
+    )
+        private set
+
+    fun updateAdminPassword(newPassword: String) {
+        val prev = adminPassword
+        val clean = newPassword.trim()
+        if (clean.isEmpty()) {
+            val gen = generateUrlSafeAdminPassword(24)
+            adminPassword = gen
+            prefs.edit().putString("adminPassword", gen).apply()
+            if (prev != gen) clearEmbeddedWebViewAuthAndCache()
+            return
+        }
+        adminPassword = clean
+        prefs.edit().putString("adminPassword", clean).apply()
+        if (prev != clean) clearEmbeddedWebViewAuthAndCache()
+    }
+
+    fun regenerateAdminPassword(): String {
+        val gen = generateUrlSafeAdminPassword(24)
+        adminPassword = gen
+        prefs.edit().putString("adminPassword", gen).apply()
+        clearEmbeddedWebViewAuthAndCache()
+        return gen
+    }
+
+    fun ensureValidAdminPassword(): String {
+        if (!isValidAdminPassword(adminPassword)) {
+            return regenerateAdminPassword()
+        }
+        return adminPassword
+    }
+
+    var hfToken by mutableStateOf(
+        prefs.getString("hfToken", "")?.takeIf { it.isNotBlank() }
+            ?: bridge.loadHfMirrorConfig().second
+    )
         private set
 
     fun updateHfToken(token: String) {
         hfToken = token
         prefs.edit().putString("hfToken", token).apply()
+        bridge.saveHfMirrorConfig(comfyHFModelRepo, token)
+        refreshPortableChannelStatus()
+    }
+
+    var comfyHFModelRepo by mutableStateOf(
+        prefs.getString("comfyHFModelRepo", "")?.takeIf { it.isNotBlank() }
+            ?: bridge.loadHfMirrorConfig().first
+    )
+        private set
+
+    fun updateComfyHFModelRepo(repo: String) {
+        comfyHFModelRepo = repo
+        prefs.edit().putString("comfyHFModelRepo", repo).apply()
+        bridge.saveHfMirrorConfig(repo, hfToken)
+        refreshPortableChannelStatus()
     }
 
     var autoSaveToGallery by mutableStateOf(prefs.getBoolean("autoSaveToGallery", true))
@@ -118,28 +204,60 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     // Native Google OAuth & Cloud Billing State
     var cliLoggedIn by mutableStateOf(false)
     var isAuthenticatingGoogle by mutableStateOf(false)
+    var isSwitchingGoogleAccount by mutableStateOf(false)
     var accountEmail by mutableStateOf("")
+    var savedGoogleAccounts by mutableStateOf(bridge.listSavedAccounts())
     var showOAuthCodeDialog by mutableStateOf(false)
     var oauthCodeText by mutableStateOf("")
     var officialCUBalance by mutableStateOf<Double?>(null)
     var officialBurnRate by mutableStateOf<Double?>(null)
     var activeVMCount by mutableIntStateOf(0)
+    var activeCloudAssignments by mutableStateOf<List<CloudAssignmentItem>>(emptyList())
+    var releasingAssignmentEndpoints by mutableStateOf<Set<String>>(emptySet())
+    var pendingReleaseAssignment by mutableStateOf<CloudAssignmentItem?>(null)
     var hasCustomOAuth by mutableStateOf(bridge.hasCustomOAuthConfig())
+    var hasDriveDirectChannel by mutableStateOf(bridge.hasRcloneDriveConf())
+    var hasHfMirrorChannel by mutableStateOf(bridge.hasHfMirrorConfig())
+    var hfMirrorRepoDisplay by mutableStateOf(bridge.loadHfMirrorConfig().first)
+    var enableDriveHotUpdate by mutableStateOf(prefs.getBoolean("enableDriveHotUpdate", true))
+        private set
+
+    fun updateEnableDriveHotUpdate(enabled: Boolean) {
+        enableDriveHotUpdate = enabled
+        prefs.edit().putBoolean("enableDriveHotUpdate", enabled).apply()
+    }
+
+    var showGpuPriorityDialog by mutableStateOf(false)
+    internal var hasEditedGpuPrefsInSession = false
+
+    var gpuPreferences by mutableStateOf(
+        parseGpuPreferencesJson(prefs.getString("gpuPreferencesJsonV1", null), DEFAULT_GPU_OPTIONS)
+    )
+        private set
 
     var wakeGPUChoice by mutableStateOf(
-        (prefs.getString("wakeGPUChoiceV2", "G4") ?: "G4").let {
-            if (it in listOf("G4", "H100", "A100", "L4", "T4")) it else "G4"
-        }
+        ensureSelectedGpuEnabled(
+            prefs.getString("wakeGPUChoiceV3", "L4") ?: "L4",
+            gpuPreferences,
+            DEFAULT_GPU_OPTIONS
+        )
     )
         private set
 
     fun updateWakeGPUChoice(gpu: String) {
-        wakeGPUChoice = gpu
-        prefs.edit().putString("wakeGPUChoiceV2", gpu).apply()
+        val norm = normalizeGpuChoiceId(gpu, availableGpuOptions).ifEmpty {
+            ensureSelectedGpuEnabled(gpu, gpuPreferences, availableGpuOptions)
+        }
+        wakeGPUChoice = norm
+        prefs.edit().putString("wakeGPUChoiceV3", norm).apply()
     }
 
     var isWakingColab by mutableStateOf(false)
+    var isAutoFallbackWake by mutableStateOf(false)
+    var autoWakeRound by mutableIntStateOf(0)
+    var isDisconnecting by mutableStateOf(false)
     var showDisconnectConfirm by mutableStateOf(false)
+    internal var activeWakeJob: Job? = null
 
     // Remote GPU & Telemetry State
     var isConnected by mutableStateOf(false)
@@ -162,8 +280,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     var combinedTelemetryChartMode by mutableStateOf(true)
 
     // Active Model & VRAM Residency
-    var selectedModelId by mutableStateOf("minimax_h3")
+    var selectedModelId by mutableStateOf(
+        prefs.getString("selectedModelIdV2", "comfyui_studio") ?: "comfyui_studio"
+    )
+        internal set
     var customModels by mutableStateOf<List<OpenModelSpec>>(emptyList())
+    var clientManifest by mutableStateOf(ClientManifestData())
+    var runtimeVersion by mutableStateOf("")
+    var runtimeSource by mutableStateOf("")
+    var isRefreshingManifest by mutableStateOf(false)
     var showAddCustomModelDialog by mutableStateOf(false)
     var customRepoInput by mutableStateOf("")
     var customIncludePatternInput by mutableStateOf("")
@@ -210,6 +335,41 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     var selectedOffload by mutableStateOf("disk")
 
     // ComfyUI Cloud State
+    var comfyWorkspaceProfile by mutableStateOf(
+        normalizeComfyProfileId(prefs.getString("comfyWorkspaceProfileV1", "qwen21"))
+    )
+    var autoStartComfyOnWake by mutableStateOf(prefs.getBoolean("autoStartComfyOnWake", true))
+        private set
+
+    fun updateAutoStartComfyOnWake(enabled: Boolean) {
+        autoStartComfyOnWake = enabled
+        prefs.edit().putBoolean("autoStartComfyOnWake", enabled).apply()
+    }
+
+    var prewarmComfyModelsOnStart by mutableStateOf(prefs.getBoolean("prewarmComfyModelsOnStart", false))
+        private set
+
+    fun updatePrewarmComfyModelsOnStart(enabled: Boolean) {
+        prewarmComfyModelsOnStart = enabled
+        prefs.edit().putBoolean("prewarmComfyModelsOnStart", enabled).apply()
+    }
+
+    var isSwitchingComfyProfile by mutableStateOf(false)
+    var switchingTargetProfile by mutableStateOf<String?>(null)
+    var remoteIsSwitching by mutableStateOf(false)
+    var remoteSwitchSeq by mutableIntStateOf(0)
+    internal var remoteStatusSeq: Int = 0
+    var remoteTargetProfile by mutableStateOf("")
+    var isStoppingComfyUI by mutableStateOf(false)
+    var pendingStartTargetProfile by mutableStateOf<String?>(null)
+    internal var pendingStartRequestedAtMs: Long = 0L
+    internal var pendingStartBaseSwitchSeq: Int = 0
+    internal var pendingStartAwaitingServerAck: Boolean = false
+    internal var localSwitchGeneration: Int = 0
+    internal var localStartGeneration: Int = 0
+    internal var localStopGeneration: Int = 0
+    internal var remotePrewarmGroupsSynced: Boolean = false
+    internal var lastRemotePrewarmGroups: List<String>? = null
     var comfyRunning by mutableStateOf(false)
     var comfyStarting by mutableStateOf(false)
     var comfySyncingDrive by mutableStateOf(false)
@@ -219,12 +379,51 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     var comfyProgress by mutableFloatStateOf(0f)
     var comfyStatusMessage by mutableStateOf(L("尚未启动云端 ComfyUI 工作台", "Cloud ComfyUI Studio Not Started"))
     var comfyPublicURL by mutableStateOf("")
+    var simpaiComfyURL by mutableStateOf("")
+    var simpaiComfyReady by mutableStateOf(false)
+    var forgeNeoRunning by mutableStateOf(false)
+    var forgeNeoStarting by mutableStateOf(false)
+    var forgeNeoURL by mutableStateOf("")
+    var forgeNeoStatus by mutableStateOf("")
+    var isTogglingForgeNeo by mutableStateOf(false)
+    var isSyncingSimpAIState by mutableStateOf(false)
     var comfyQueueRunning by mutableIntStateOf(0)
     var comfyQueuePending by mutableIntStateOf(0)
     var comfyPersistenceLabel by mutableStateOf(L("Google Drive 自动软链持久化", "Google Drive Auto-Symlink Persistence"))
+    var comfyPersistRoot by mutableStateOf("/content/drive/MyDrive/${defaultComfyPersistDir(comfyWorkspaceProfile)}")
+    var comfyLastSyncTs by mutableIntStateOf(0)
     var comfyCustomNodesCount by mutableIntStateOf(0)
     var comfyModelsCount by mutableIntStateOf(0)
     var comfyWorkflowsCount by mutableIntStateOf(0)
+    var comfyActiveWorkflows by mutableStateOf<List<String>>(emptyList())
+    var comfyAvailableProfiles by mutableStateOf<List<ComfyProfileItem>>(DEFAULT_COMFY_PROFILES)
+    var comfyPrewarmState by mutableStateOf("idle")
+    var comfyPrewarmMessage by mutableStateOf("")
+    var isTriggeringComfyPrewarm by mutableStateOf(false)
+    var isFreeingComfyVRAM by mutableStateOf(false)
+    var allInOnePrewarmGroups by mutableStateOf(
+        if (prefs.contains("allInOnePrewarmGroupsV1")) {
+            parseAllInOnePrewarmGroupsCsv(prefs.getString("allInOnePrewarmGroupsV1", ""))
+        } else {
+            listOf("qwen21")
+        }
+    )
+        internal set
+
+    fun toggleAllInOnePrewarmGroup(groupId: String) {
+        if (groupId !in ALLINONE_PREWARM_GROUP_ORDER) return
+        val current = allInOnePrewarmGroups.toMutableSet()
+        if (groupId in current) {
+            current.remove(groupId)
+        } else {
+            current.add(groupId)
+        }
+        val ordered = normalizeAllInOnePrewarmGroups(current)
+        allInOnePrewarmGroups = ordered
+        prefs.edit().putString("allInOnePrewarmGroupsV1", ordered.joinToString(",")).apply()
+    }
+    var comfyIsBuildingCache by mutableStateOf(false)
+    var comfyCacheBuildMessage by mutableStateOf("")
     var comfyRecentOutputs by mutableStateOf<List<ComfyOutputMediaItem>>(emptyList())
     var comfyUnloadOthersOnStart by mutableStateOf(false)
     var comfyWeightSourceInput by mutableStateOf("")
@@ -232,8 +431,117 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     var comfyWeightSubfolder by mutableStateOf("diffusion_models")
     var comfyPullingOutputRelPath by mutableStateOf<String?>(null)
 
+    // Embedded In-App Authenticated WebView Modal
+    var embeddedWebUrl by mutableStateOf<String?>(null)
+    var embeddedWebTitle by mutableStateOf("")
+    var webViewSessionEpoch by mutableIntStateOf(0)
+
+    val isWorkspaceSwitching: Boolean
+        get() = isSwitchingComfyProfile || remoteIsSwitching
+
+    fun closeAndClearEmbeddedWebView() {
+        embeddedWebUrl = null
+        webViewSessionEpoch += 1
+        clearEmbeddedWebViewStorage(appContext)
+    }
+
+    internal fun clearEmbeddedWebViewAuthAndCache() {
+        webViewSessionEpoch += 1
+        clearEmbeddedWebViewStorage(appContext)
+    }
+
+    internal fun snapshotWorkspaceClientState(): WorkspaceClientState {
+        return WorkspaceClientState(
+            comfyWorkspaceProfile = comfyWorkspaceProfile,
+            isSwitchingComfyProfile = isSwitchingComfyProfile,
+            switchingTargetProfile = switchingTargetProfile,
+            remoteIsSwitching = remoteIsSwitching,
+            remoteSwitchSeq = remoteSwitchSeq,
+            remoteStatusSeq = remoteStatusSeq,
+            remoteTargetProfile = remoteTargetProfile,
+            isStoppingComfyUI = isStoppingComfyUI,
+            pendingStartTargetProfile = pendingStartTargetProfile,
+            pendingStartRequestedAtMs = pendingStartRequestedAtMs,
+            pendingStartBaseSwitchSeq = pendingStartBaseSwitchSeq,
+            pendingStartAwaitingServerAck = pendingStartAwaitingServerAck,
+            comfyRunning = comfyRunning,
+            comfyStarting = comfyStarting,
+            comfyPublicURL = comfyPublicURL,
+            simpaiComfyURL = simpaiComfyURL,
+            simpaiComfyReady = simpaiComfyReady,
+            forgeNeoRunning = forgeNeoRunning,
+            forgeNeoStarting = forgeNeoStarting,
+            forgeNeoURL = forgeNeoURL,
+            forgeNeoStatus = forgeNeoStatus,
+            comfyProgress = comfyProgress,
+            comfyStatusMessage = comfyStatusMessage,
+            comfyPrewarmState = comfyPrewarmState,
+            comfyPrewarmMessage = comfyPrewarmMessage,
+            comfyQueueRunning = comfyQueueRunning,
+            comfyQueuePending = comfyQueuePending,
+            comfyPersistenceLabel = comfyPersistenceLabel,
+            comfyPersistRoot = comfyPersistRoot,
+            remoteComfyProfileSynced = remoteComfyProfileSynced,
+            allInOnePrewarmGroups = allInOnePrewarmGroups,
+            remotePrewarmGroupsSynced = remotePrewarmGroupsSynced,
+            lastRemotePrewarmGroups = lastRemotePrewarmGroups
+        )
+    }
+
+    internal fun applyWorkspaceClientState(
+        state: WorkspaceClientState,
+        persistProfile: Boolean = false,
+        persistPrewarmGroups: Boolean = false
+    ) {
+        comfyWorkspaceProfile = state.comfyWorkspaceProfile
+        if (persistProfile) {
+            prefs.edit().putString("comfyWorkspaceProfileV1", state.comfyWorkspaceProfile).apply()
+        }
+        isSwitchingComfyProfile = state.isSwitchingComfyProfile
+        switchingTargetProfile = state.switchingTargetProfile
+        remoteIsSwitching = state.remoteIsSwitching
+        remoteSwitchSeq = state.remoteSwitchSeq
+        remoteStatusSeq = state.remoteStatusSeq
+        remoteTargetProfile = state.remoteTargetProfile
+        isStoppingComfyUI = state.isStoppingComfyUI
+        pendingStartTargetProfile = state.pendingStartTargetProfile
+        pendingStartRequestedAtMs = state.pendingStartRequestedAtMs
+        pendingStartBaseSwitchSeq = state.pendingStartBaseSwitchSeq
+        pendingStartAwaitingServerAck = state.pendingStartAwaitingServerAck
+        comfyRunning = state.comfyRunning
+        comfyStarting = state.comfyStarting
+        comfyPublicURL = state.comfyPublicURL
+        simpaiComfyURL = state.simpaiComfyURL
+        simpaiComfyReady = state.simpaiComfyReady
+        forgeNeoRunning = state.forgeNeoRunning
+        forgeNeoStarting = state.forgeNeoStarting
+        forgeNeoURL = state.forgeNeoURL
+        forgeNeoStatus = state.forgeNeoStatus
+        comfyProgress = state.comfyProgress
+        comfyStatusMessage = stripEmoji(state.comfyStatusMessage)
+        comfyPrewarmState = state.comfyPrewarmState
+        comfyPrewarmMessage = stripEmoji(state.comfyPrewarmMessage)
+        comfyQueueRunning = state.comfyQueueRunning
+        comfyQueuePending = state.comfyQueuePending
+        if (state.comfyPersistenceLabel.isNotEmpty()) {
+            comfyPersistenceLabel = state.comfyPersistenceLabel
+        }
+        if (state.comfyPersistRoot.isNotEmpty()) {
+            comfyPersistRoot = state.comfyPersistRoot
+        }
+        remoteComfyProfileSynced = state.remoteComfyProfileSynced
+        allInOnePrewarmGroups = state.allInOnePrewarmGroups
+        if (persistPrewarmGroups) {
+            prefs.edit().putString("allInOnePrewarmGroupsV1", state.allInOnePrewarmGroups.joinToString(",")).apply()
+        }
+        remotePrewarmGroupsSynced = state.remotePrewarmGroupsSynced
+        lastRemotePrewarmGroups = state.lastRemotePrewarmGroups
+    }
+
     // Generation Parameters
-    var taskModeId by mutableStateOf("t2va")
+    var taskModeId by mutableStateOf(
+        if (selectedModelId == "comfyui_studio") "comfy_canvas" else "t2va"
+    )
     var visualPrompt by mutableStateOf(PRESET_TEMPLATES[0].visual)
     var negativePrompt by mutableStateOf("")
     var soundscapePrompt by mutableStateOf(PRESET_TEMPLATES[0].soundscape)
@@ -316,11 +624,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     var lastCompletedElapsed by mutableStateOf<Double?>(null)
     var statusMessage by mutableStateOf(
         L(
-            "就绪：可在「云算力」页绑定账号一键唤醒 G4，或粘贴已有 gradio.live 地址连接。",
-            "Ready: Bind Google account in Cloud tab for 1-tap G4 wake, or paste an active gradio.live URL."
+            "就绪：可在「云算力」页绑定账号一键唤醒 L4/G4，或粘贴已有 gradio.live 地址连接。",
+            "Ready: Bind Google account in Cloud tab for 1-tap L4/G4 wake, or paste an active gradio.live URL."
         )
     )
     var toastBanner by mutableStateOf<String?>(null)
+    var persistentAlertBanner by mutableStateOf<String?>(null)
 
     var currentMediaFile by mutableStateOf<File?>(null)
     var currentPreviewBitmap by mutableStateOf<Bitmap?>(null)
@@ -340,16 +649,162 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     internal var toastJob: Job? = null
     internal var generationStartedAtMs: Long = 0L
     internal var consecutiveStatusFailures: Int = 0
+    internal var silentStatusCheckJob: Job? = null
+    internal var silentStatusCheckBase: String = ""
     internal var lastTelemetrySampleMs: Long = 0L
     internal var remoteContextSynced = false
     internal var remoteIdleSynced = false
     internal var remoteApiKeySynced = false
+    internal var remoteComfyProfileSynced = false
+    internal var lastComfyProfileSyncAttemptMs = 0L
+    internal var remoteManifestFetchedForUrl = ""
+    internal var idleAutoReleaseInFlight = false
+    internal var consecutiveIdleZeroTicks = 0
 
     val normalizedBaseURL: String
         get() = colabServerURL.trim().trimEnd('/')
 
+    val availableGpuOptions: List<ManifestGpuOption>
+        get() = clientManifest.gpuOptions.takeIf { it.isNotEmpty() } ?: DEFAULT_GPU_OPTIONS
+
+    val orderedGpuPriorityRows: List<GpuPriorityRow>
+        get() = buildGpuPriorityRows(gpuPreferences, availableGpuOptions)
+
+    val enabledGpuOptions: List<ManifestGpuOption>
+        get() = resolveEnabledGpuOptions(gpuPreferences, availableGpuOptions)
+
+    val autoGpuQueueSummary: String
+        get() = formatAutoGpuQueueSummary(gpuPreferences, availableGpuOptions)
+
+    internal fun persistGpuPreferences(updated: List<GpuPreferenceItem>) {
+        hasEditedGpuPrefsInSession = true
+        val catalog = availableGpuOptions
+        val normalized = normalizeGpuPreferences(updated, catalog)
+        if (gpuPreferences != normalized) {
+            gpuPreferences = normalized
+        }
+        prefs.edit().putString("gpuPreferencesJsonV1", serializeGpuPreferencesJson(normalized)).apply()
+        val nextSelected = ensureSelectedGpuEnabled(wakeGPUChoice, normalized, catalog)
+        if (wakeGPUChoice != nextSelected) {
+            updateWakeGPUChoice(nextSelected)
+        }
+    }
+
+    fun syncGpuPreferencesWithCatalog(reloadFromPrefs: Boolean = false) {
+        val catalog = availableGpuOptions
+        val base = if (reloadFromPrefs) {
+            parseGpuPreferencesJson(prefs.getString("gpuPreferencesJsonV1", null), catalog)
+        } else {
+            normalizeGpuPreferences(gpuPreferences, catalog)
+        }
+        if (gpuPreferences != base) {
+            gpuPreferences = base
+        }
+        val nextSelected = ensureSelectedGpuEnabled(wakeGPUChoice, base, catalog)
+        if (wakeGPUChoice != nextSelected) {
+            updateWakeGPUChoice(nextSelected)
+        }
+    }
+
+    fun setGpuPreferenceEnabled(id: String, enabled: Boolean) {
+        persistGpuPreferences(toggleGpuPreference(gpuPreferences, id, enabled, availableGpuOptions))
+    }
+
+    fun moveGpuPreference(id: String, direction: Int) {
+        persistGpuPreferences(app.easycolab.studio.moveGpuPreference(gpuPreferences, id, direction, availableGpuOptions))
+    }
+
+    fun resetGpuPreferences() {
+        val catalog = availableGpuOptions
+        val defaults = defaultGpuPreferences(catalog)
+        hasEditedGpuPrefsInSession = true
+        gpuPreferences = defaults
+        prefs.edit().putString("gpuPreferencesJsonV1", serializeGpuPreferencesJson(defaults)).apply()
+        defaults.firstOrNull()?.id?.let { updateWakeGPUChoice(it) }
+    }
+
+    val availableComfyProfiles: List<ComfyProfileItem>
+        get() {
+            val baseList = DEFAULT_COMFY_PROFILES.associateBy { it.id }.toMutableMap()
+            clientManifest.comfyProfiles.forEach { baseList[it.id] = it }
+            comfyAvailableProfiles.forEach { baseList[it.id] = it }
+            val preferredOrder = listOf("simpai", "allinone", "qwen21", "h3", "sdxl")
+            val ordered = preferredOrder.mapNotNull { baseList.remove(it) } + baseList.values
+            return ordered
+        }
+
+    val activeComfyProfileSpec: ComfyProfileItem
+        get() {
+            val norm = normalizeComfyProfileId(comfyWorkspaceProfile)
+            return availableComfyProfiles.firstOrNull { it.id == norm } ?: DEFAULT_COMFY_PROFILES[0]
+        }
+
+    val isSimpAIProfileSelected: Boolean
+        get() = normalizeComfyProfileId(comfyWorkspaceProfile) == "simpai"
+
     val allAvailableModels: List<OpenModelSpec>
-        get() = OPEN_MODEL_CATALOG + customModels
+        get() {
+            val builtinIds = OPEN_MODEL_CATALOG.mapTo(mutableSetOf()) { it.id }
+            val extras = clientManifest.modelCatalogExtras
+                .filter { it.id !in builtinIds }
+                .map { it.toOpenModelSpec() }
+            return OPEN_MODEL_CATALOG + extras + customModels
+        }
+
+    val allPromptTemplates: List<PresetTemplate>
+        get() {
+            val builtinIds = PRESET_TEMPLATES.mapTo(mutableSetOf()) { it.id }
+            val extras = clientManifest.promptTemplates
+                .filter { it.id !in builtinIds }
+                .map { it.toPresetTemplate() }
+            return PRESET_TEMPLATES + extras
+        }
+
+    val manifestAnnouncements: List<ManifestAnnouncement>
+        get() = clientManifest.announcements
+
+    val effectiveRuntimeVersion: String
+        get() = runtimeVersion.ifEmpty { clientManifest.runtimeVersion }
+
+    val effectiveRuntimeSource: String
+        get() = runtimeSource.ifEmpty { clientManifest.runtimeSource }
+
+    fun refreshPortableChannelStatus() {
+        hasDriveDirectChannel = bridge.hasRcloneDriveConf()
+        hasHfMirrorChannel = bridge.hasHfMirrorConfig() || hfToken.isNotBlank() || comfyHFModelRepo.isNotBlank()
+        hfMirrorRepoDisplay = comfyHFModelRepo.ifBlank { bridge.loadHfMirrorConfig().first }
+    }
+
+    fun adminRequestBuilder(url: String): Request.Builder {
+        val base = normalizedBaseURL
+        val trusted = listOfNotNull(
+            base.takeIf { it.isNotEmpty() },
+            comfyPublicURL.trim().trimEnd('/').takeIf { it.isNotEmpty() },
+            simpaiComfyURL.trim().trimEnd('/').takeIf { it.isNotEmpty() },
+            forgeNeoURL.trim().trimEnd('/').takeIf { it.isNotEmpty() }
+        )
+        if (!isTrustedTunnelUrl(url, trusted)) {
+            throw ColabBridgeException(
+                L(
+                    "服务端地址无效或未使用 HTTPS 安全隧道",
+                    "Invalid or non-HTTPS Colab server URL"
+                )
+            )
+        }
+        val pwd = ensureValidAdminPassword()
+        return Request.Builder()
+            .url(url)
+            .header("Authorization", encodeBasicAuthHeader("easycolab", pwd))
+    }
+
+    internal fun handleAdminAuthFailure(code: Int, alsoUpdateComfy: Boolean = false) {
+        val msg = L(
+            "管理密码错误或鉴权未通过 (HTTP $code)，请核对「设置 / 云算力」中的管理密码。",
+            "Invalid management password or unauthorized (HTTP $code). Check your Management Password."
+        )
+        statusMessage = msg
+        if (alsoUpdateComfy) comfyStatusMessage = msg
+    }
 
     val activeModelSpec: OpenModelSpec
         get() = allAvailableModels.firstOrNull { it.id == selectedModelId } ?: OPEN_MODEL_CATALOG[0]
@@ -426,9 +881,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         LanguageManager.init(appContext)
         loadPersistedCustomModels()
         refreshLocalMedia()
+        refreshPortableChannelStatus()
+        bridge.loadCachedClientManifest()?.let { cached ->
+            applyClientManifestJson(cached)
+        }
         startBackgroundTelemetryLoop()
         viewModelScope.launch {
             hasCustomOAuth = bridge.hasCustomOAuthConfig()
+            refreshDriveClientManifest(silent = true)
             refreshOfficialColabAccountUsage()
             if (!pendingJobId.isNullOrEmpty() && normalizedBaseURL.isNotEmpty()) {
                 resumePendingJobIfNeeded()
@@ -447,6 +907,57 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun dismissPersistentAlertBanner() {
+        persistentAlertBanner = null
+    }
+
+    internal fun notifyGpuAllocated(gpuId: String, endpoint: String, round: Int?) {
+        val opt = availableGpuOptions.firstOrNull { it.id.equals(gpuId, ignoreCase = true) }
+        val gpuLabel = opt?.let { L(it.labelZh, it.labelEn) } ?: gpuId
+        val shortTag = endpoint.trim().takeLast(6)
+        val tagSuffix = if (shortTag.isNotEmpty()) " (#$shortTag)" else ""
+        val bannerText = if (round != null && round > 1) {
+            L(
+                "第 $round 轮已申请到 $gpuLabel$tagSuffix，已开始计费并正在启动服务",
+                "Round $round: $gpuLabel$tagSuffix allocated — billing started"
+            )
+        } else {
+            L(
+                "已申请到云端显卡：$gpuLabel$tagSuffix，已开始计费并正在启动服务",
+                "Cloud GPU allocated: $gpuLabel$tagSuffix — billing started"
+            )
+        }
+        persistentAlertBanner = bannerText
+        GpuNotificationHelper.showGpuAllocatedNotification(
+            context = getApplication(),
+            gpuLabel = gpuLabel,
+            endpoint = endpoint,
+            round = round
+        )
+    }
+
+    val isTaskStreaming: Boolean
+        get() = isAuthenticatingGoogle ||
+            isSwitchingGoogleAccount ||
+            isWakingColab ||
+            isDisconnecting ||
+            isDownloadingWeights ||
+            isLoadingModel ||
+            isUnloadingModel ||
+            isGenerating ||
+            isWorkspaceSwitching ||
+            isStoppingComfyUI ||
+            comfyStarting ||
+            comfyPrewarmState == "warming" ||
+            isTriggeringComfyPrewarm ||
+            isFreeingComfyVRAM ||
+            forgeNeoStarting ||
+            isTogglingForgeNeo ||
+            isSyncingSimpAIState ||
+            comfyDownloadingWeight ||
+            comfySyncingDrive ||
+            comfyQueueRunning > 0
+
     internal fun appendConsoleLine(line: String) {
         val cleaned = stripEmoji(line)
         if (cleaned.isNotEmpty()) {
@@ -455,6 +966,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 liveConsoleLines.removeRange(0, liveConsoleLines.size - 160)
             }
         }
+    }
+
+    fun clearConsoleLogs() {
+        liveConsoleLines.clear()
+        liveConsoleLines.add(L("运行日志已清空。", "Console logs cleared."))
     }
 
     internal fun loadElapsedMap(): MutableMap<String, Double> {
@@ -593,13 +1109,26 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         } else if (!res.loggedIn) {
             accountEmail = ""
         }
+        savedGoogleAccounts = res.savedAccounts
         res.paidBalance?.let { officialCUBalance = it }
         res.burnRateHourly?.let { officialBurnRate = it }
         activeVMCount = res.activeAssignments
+        activeCloudAssignments = if (res.loggedIn) res.assignments else emptyList()
         if (res.activeAssignments == 0 && !isConnected && (loadedModelsDetail.isNotEmpty() || vramTotalGB > 0.0)) {
             resetStaleRemoteRuntimeState(
                 L("云端实例当前未运行，已清理旧显存记录。", "No active cloud runtime detected; cleared stale VRAM state.")
             )
+        }
+    }
+
+    fun refreshAccountAndRemoteStatus() {
+        viewModelScope.launch {
+            refreshOfficialColabAccountUsage()
+            if (normalizedBaseURL.isNotEmpty()) {
+                checkColabStatus(silent = false)
+            } else {
+                showToast(L("已刷新账号额度与实例列表", "Account quota & instances refreshed"))
+            }
         }
     }
 
@@ -637,6 +1166,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             statusMessage = L("正在验证 Google 授权令牌...", "Verifying Google authorization token...")
             val res = bridge.exchangeAuthCode(fullCallback)
             isAuthenticatingGoogle = false
+            if (res.savedAccounts.isNotEmpty()) {
+                savedGoogleAccounts = res.savedAccounts
+            }
             if (res.ok && res.loggedIn) {
                 showOAuthCodeDialog = false
                 oauthCodeText = ""
@@ -694,6 +1226,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             isAuthenticatingGoogle = true
             val res = bridge.exchangeAuthCode(code)
             isAuthenticatingGoogle = false
+            if (res.savedAccounts.isNotEmpty()) {
+                savedGoogleAccounts = res.savedAccounts
+            }
             if (res.ok && res.loggedIn) {
                 showOAuthCodeDialog = false
                 oauthCodeText = ""
@@ -713,13 +1248,106 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun logoutGoogleAccount() {
         viewModelScope.launch {
-            bridge.logout()
+            val remainingAccounts = bridge.logout()
             cliLoggedIn = false
             accountEmail = ""
+            savedGoogleAccounts = remainingAccounts
             officialCUBalance = null
             officialBurnRate = null
             activeVMCount = 0
-            statusMessage = L("已解绑本地 Google 授权凭证。", "Unbound local Google OAuth credentials.")
+            activeCloudAssignments = emptyList()
+            pendingJobId = null
+            resetStaleRemoteRuntimeState(
+                L("已退出当前 Google 账号绑定；可从「绑定」直接切换已记住账号。", "Signed out of Google account. Pick a saved account or sign in.")
+            )
+        }
+    }
+
+    fun switchSavedGoogleAccount(context: Context, email: String) {
+        val target = email.trim()
+        if (target.isEmpty() || isSwitchingGoogleAccount) return
+        if (cliLoggedIn && accountEmail.equals(target, ignoreCase = true)) {
+            viewModelScope.launch { refreshOfficialColabAccountUsage() }
+            return
+        }
+        viewModelScope.launch {
+            isSwitchingGoogleAccount = true
+            pendingJobId = null
+            resetStaleRemoteRuntimeState(
+                L(
+                    "正在切换至 Google 账号 ${formatSavedAccountLabel(target, null, maskServerURL)}...",
+                    "Switching to ${formatSavedAccountLabel(target, null, maskServerURL)}..."
+                )
+            )
+            try {
+                val res = bridge.switchSavedAccount(target)
+                savedGoogleAccounts = res.savedAccounts
+                if (res.needsReauth) {
+                    cliLoggedIn = false
+                    accountEmail = ""
+                    officialCUBalance = null
+                    officialBurnRate = null
+                    activeVMCount = 0
+                    activeCloudAssignments = emptyList()
+                    val msg = L(
+                        "账号 ${formatSavedAccountLabel(target, null, maskServerURL)} 授权已过期，请重新登录。",
+                        "Session expired for ${formatSavedAccountLabel(target, null, maskServerURL)}. Please sign in again."
+                    )
+                    statusMessage = msg
+                    showToast(msg)
+                    startGoogleOAuthLogin(context)
+                } else if (res.ok && res.loggedIn) {
+                    cliLoggedIn = true
+                    accountEmail = res.email.ifEmpty { target }
+                    officialCUBalance = res.paidBalance
+                    officialBurnRate = res.burnRateHourly
+                    activeVMCount = res.activeAssignments
+                    activeCloudAssignments = res.assignments
+                    val label = formatSavedAccountLabel(accountEmail, res.paidBalance, maskServerURL)
+                    val msg = L("已切换至 $label", "Switched to $label")
+                    statusMessage = msg
+                    showToast(msg)
+                } else {
+                    val err = res.error ?: "Switch error"
+                    val msg = L("切换账号失败: $err", "Account switch failed: $err")
+                    statusMessage = msg
+                    showToast(msg)
+                    refreshOfficialColabAccountUsage()
+                }
+            } finally {
+                isSwitchingGoogleAccount = false
+            }
+        }
+    }
+
+    fun removeSavedGoogleAccount(email: String) {
+        val target = email.trim()
+        if (target.isEmpty() || isSwitchingGoogleAccount) return
+        viewModelScope.launch {
+            isSwitchingGoogleAccount = true
+            try {
+                val wasActive = cliLoggedIn && accountEmail.equals(target, ignoreCase = true)
+                val res = bridge.removeSavedAccount(target)
+                savedGoogleAccounts = res.savedAccounts
+                if (wasActive || !res.loggedIn) {
+                    cliLoggedIn = false
+                    accountEmail = ""
+                    officialCUBalance = null
+                    officialBurnRate = null
+                    activeVMCount = 0
+                    activeCloudAssignments = emptyList()
+                    pendingJobId = null
+                    resetStaleRemoteRuntimeState(
+                        L("已忘记并退出账号 ${formatSavedAccountLabel(target, null, maskServerURL)}。", "Forgot and signed out of ${formatSavedAccountLabel(target, null, maskServerURL)}.")
+                    )
+                } else {
+                    val msg = L("已忘记账号 ${formatSavedAccountLabel(target, null, maskServerURL)}", "Forgot ${formatSavedAccountLabel(target, null, maskServerURL)}")
+                    statusMessage = msg
+                    showToast(msg)
+                }
+            } finally {
+                isSwitchingGoogleAccount = false
+            }
         }
     }
 
@@ -740,81 +1368,496 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     // MARK: - Headless Wake & Cloud Shutdown
 
-    fun wakeColabHeadless() {
+    fun wakeColabAutoByPriority() {
+        wakeColabHeadless(autoFallback = true)
+    }
+
+    fun cancelActiveWake() {
+        activeWakeJob?.cancel()
+        activeWakeJob = null
+        isWakingColab = false
+        isAutoFallbackWake = false
+        autoWakeRound = 0
+        val msg = L("已停止当前云端 GPU 唤醒尝试。", "Stopped cloud GPU wake attempt.")
+        statusMessage = msg
+        appendConsoleLine(msg)
+    }
+
+    fun wakeColabHeadless(autoFallback: Boolean = false) {
         if (!cliLoggedIn) {
             statusMessage = L("请先点击「一键绑定 Google 账号」完成授权。", "Please sign in with Google first.")
             return
         }
         if (isWakingColab) return
 
-        viewModelScope.launch {
-            val appPyBytes = try {
+        activeWakeJob = viewModelScope.launch {
+            val (appPyBytes, runtimeAuthBytes) = try {
                 withContext(Dispatchers.IO) {
-                    appContext.assets.open("app.py").use { it.readBytes() }
+                    val appBytes = appContext.assets.open("app.py").use { it.readBytes() }
+                    val authBytes = appContext.assets.open("runtime_auth.py").use { it.readBytes() }
+                    appBytes to authBytes
                 }
             } catch (e: Exception) {
-                statusMessage = L("读取内置 app.py 失败: ${e.message}", "Missing bundled app.py in APK assets: ${e.message}")
+                statusMessage = L("读取内置服务端资产失败: ${e.message}", "Missing bundled server assets in APK: ${e.message}")
                 return@launch
             }
 
-            isWakingColab = true
-            statusMessage = L(
-                "正在云端免网页申请 $wakeGPUChoice GPU 并部署多模态服务端...",
-                "Allocating $wakeGPUChoice GPU & deploying server headlessly..."
-            )
-            appendConsoleLine(L("=== 启动原生免网页唤醒 ($wakeGPUChoice) ===", "=== Starting Native Headless Wake ($wakeGPUChoice) ==="))
+            val deployPassword = ensureValidAdminPassword()
+            val autostartProf = if (autoStartComfyOnWake && activeModelSpec.modality == ModelModality.COMFY_UI) {
+                normalizeComfyProfileId(comfyWorkspaceProfile)
+            } else {
+                ""
+            }
+            val wakePrewarmGroups = if (normalizeComfyProfileId(comfyWorkspaceProfile) == "allinone" && prewarmComfyModelsOnStart) {
+                val ordered = normalizeAllInOnePrewarmGroups(allInOnePrewarmGroups)
+                if (ordered.isEmpty()) "none" else ordered.joinToString(",")
+            } else {
+                ""
+            }
 
+            val candidateQueue = if (autoFallback) {
+                buildAutoWakeCandidateQueue(gpuPreferences, availableGpuOptions)
+            } else {
+                listOf(wakeGPUChoice)
+            }
+
+            isWakingColab = true
+            isAutoFallbackWake = autoFallback
+            autoWakeRound = if (autoFallback) 1 else 0
+            idleAutoReleaseInFlight = false
+            consecutiveIdleZeroTicks = 0
             try {
-                val tunnelUrl = bridge.wakeAndDeploy(wakeGPUChoice, appPyBytes) { logLine ->
+                var succeeded = false
+                var lastErr: Exception? = null
+                if (!autoFallback) {
+                    val gpuTarget = candidateQueue.first()
+                    statusMessage = L("正在云端免网页申请 $gpuTarget GPU 并部署多模态服务端...", "Allocating $gpuTarget GPU & deploying server headlessly...")
+                    appendConsoleLine(L("=== 启动原生免网页唤醒 ($gpuTarget) ===", "=== Starting Native Headless Wake ($gpuTarget) ==="))
+                    try {
+                        val tunnelUrl = bridge.wakeAndDeploy(
+                            gpuType = gpuTarget,
+                            appPyBytes = appPyBytes,
+                            runtimeAuthBytes = runtimeAuthBytes,
+                            adminPassword = deployPassword,
+                            idleTimeoutMinutes = idleTimeoutMinutes,
+                            autostartComfyProfile = autostartProf,
+                            prewarmModel = prewarmComfyModelsOnStart,
+                            prewarmGroups = wakePrewarmGroups,
+                            enableDriveHotUpdate = enableDriveHotUpdate,
+                            hfToken = hfToken,
+                            hfRepo = comfyHFModelRepo,
+                            maxAssignAttempts = 3,
+                            onGpuAssigned = { assignedGpu, ep ->
+                                viewModelScope.launch { notifyGpuAllocated(assignedGpu, ep, null) }
+                            }
+                        ) { logLine ->
+                            viewModelScope.launch {
+                                val localized = localizeServerText(stripEmoji(logLine))
+                                appendConsoleLine(localized)
+                                statusMessage = localized
+                            }
+                        }
+                        if (wakeGPUChoice != gpuTarget) {
+                            updateWakeGPUChoice(gpuTarget)
+                        }
+                        updateColabServerURL(tunnelUrl)
+                        showToast(L("云端 $gpuTarget 已唤醒并自动连接！", "Cloud $gpuTarget Ready & Connected!"))
+                        checkColabStatus(silent = false)
+                        fetchRemoteClientManifest()
+                        refreshOfficialColabAccountUsage()
+                        if (autostartProf.isNotEmpty() && normalizedBaseURL == tunnelUrl.trim().trimEnd('/')) {
+                            viewModelScope.launch {
+                                awaitAutostartReadinessAfterWake(
+                                    base = normalizedBaseURL,
+                                    requestedProfile = autostartProf,
+                                    allowFallbackStart = true
+                                )
+                            }
+                        }
+                        succeeded = true
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        lastErr = e
+                    }
+                } else {
+                    val activeQueue = candidateQueue.toMutableList()
+                    val perm400Errors = mutableListOf<String>()
+                    val queueDesc = activeQueue.joinToString(" -> ")
+                    appendConsoleLine(
+                        L(
+                            "启动持续按序自动申请：$queueDesc（防风控节奏：每轮约 35±5 秒自动重试，遇限流阶梯降速，点「停止」可随时取消）",
+                            "Starting continuous priority auto-request: $queueDesc (anti-rate-limit pacing: ~35±5s/round with backoff)"
+                        )
+                    )
+                    var consecutiveRateLimitRounds = 0
+                    var consecutiveAll412Rounds = 0
+                    val rateLimitBackoffMs = longArrayOf(60_000L, 120_000L, 300_000L)
+                    var round = 1
+                    while (activeQueue.isNotEmpty()) {
+                        autoWakeRound = round
+                        if (round > 1) {
+                            val roundOrderDesc = activeQueue.joinToString(" -> ")
+                            appendConsoleLine(
+                                L(
+                                    "开始第 $round 轮按序自动申请：$roundOrderDesc",
+                                    "Starting priority auto-request Round $round: $roundOrderDesc"
+                                )
+                            )
+                        }
+                        val roundQueue = activeQueue.toList()
+                        val roundFailures = mutableListOf<String>()
+                        var hitRateLimit = false
+                        var authBlocked = false
+                        var round412Count = 0
+
+                        for ((idx, gpuTarget) in roundQueue.withIndex()) {
+                            statusMessage = if (round == 1 && idx == 0) {
+                                L(
+                                    "正在按优先级持续申请显卡 ($gpuTarget)...",
+                                    "Continuously requesting GPU ($gpuTarget)..."
+                                )
+                            } else {
+                                L(
+                                    "第 $round 轮按序申请中 · 当前尝试 $gpuTarget...",
+                                    "Round $round auto-trying · $gpuTarget..."
+                                )
+                            }
+                            appendConsoleLine(L("=== 第 $round 轮原生免网页唤醒 ($gpuTarget) ===", "=== Round $round Native Headless Wake ($gpuTarget) ==="))
+                            try {
+                                val tunnelUrl = bridge.wakeAndDeploy(
+                                    gpuType = gpuTarget,
+                                    appPyBytes = appPyBytes,
+                                    runtimeAuthBytes = runtimeAuthBytes,
+                                    adminPassword = deployPassword,
+                                    idleTimeoutMinutes = idleTimeoutMinutes,
+                                    autostartComfyProfile = autostartProf,
+                                    prewarmModel = prewarmComfyModelsOnStart,
+                                    prewarmGroups = wakePrewarmGroups,
+                                    enableDriveHotUpdate = enableDriveHotUpdate,
+                                    hfToken = hfToken,
+                                    hfRepo = comfyHFModelRepo,
+                                    maxAssignAttempts = 1,
+                                    onGpuAssigned = { assignedGpu, ep ->
+                                        viewModelScope.launch { notifyGpuAllocated(assignedGpu, ep, round) }
+                                    }
+                                ) { logLine ->
+                                    viewModelScope.launch {
+                                        val localized = localizeServerText(stripEmoji(logLine))
+                                        appendConsoleLine(localized)
+                                        statusMessage = localized
+                                    }
+                                }
+                                if (wakeGPUChoice != gpuTarget) {
+                                    updateWakeGPUChoice(gpuTarget)
+                                }
+                                updateColabServerURL(tunnelUrl)
+                                showToast(L("第 $round 轮已唤醒云端 $gpuTarget 并自动连接！", "Round $round: Cloud $gpuTarget Ready & Connected!"))
+                                checkColabStatus(silent = false)
+                                fetchRemoteClientManifest()
+                                refreshOfficialColabAccountUsage()
+                                if (autostartProf.isNotEmpty() && normalizedBaseURL == tunnelUrl.trim().trimEnd('/')) {
+                                    viewModelScope.launch {
+                                        awaitAutostartReadinessAfterWake(
+                                            base = normalizedBaseURL,
+                                            requestedProfile = autostartProf,
+                                            allowFallbackStart = true
+                                        )
+                                    }
+                                }
+                                succeeded = true
+                                break
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                lastErr = e
+                                val errMsg = e.message.orEmpty()
+                                val errLower = errMsg.lowercase(Locale.US)
+                                val code = (e as? ColabBridgeException)?.httpCode ?: 0
+                                val isAuthErr = code in setOf(401, 403) ||
+                                    errLower.contains("invalid_grant") ||
+                                    errLower.contains("unauthorized") ||
+                                    errLower.contains("token expired") ||
+                                    errLower.contains("尚未绑定") ||
+                                    errLower.contains("登录凭证已过期") ||
+                                    errLower.contains("not bound") ||
+                                    errLower.contains("session expired")
+                                if (isAuthErr) {
+                                    authBlocked = true
+                                    lastErr = ColabBridgeException(
+                                        L("Google 账号授权已失效，已停止持续申请：$errMsg", "Google account authorization expired; stopped auto-requesting: $errMsg"),
+                                        code
+                                    )
+                                    break
+                                }
+                                if (code == 429 || errMsg.contains("429")) {
+                                    hitRateLimit = true
+                                }
+                                if (code == 412 || errMsg.contains("HTTP 412") || errMsg.contains("412")) {
+                                    round412Count += 1
+                                }
+                                if (code == 400 || errMsg.contains("HTTP 400")) {
+                                    activeQueue.remove(gpuTarget)
+                                    perm400Errors.add("$gpuTarget: HTTP 400")
+                                } else {
+                                    roundFailures.add("$gpuTarget: ${errMsg.ifBlank { "HTTP $code" }}")
+                                }
+                                if (idx + 1 < roundQueue.size) {
+                                    val nextGpu = roundQueue[idx + 1]
+                                    appendConsoleLine(
+                                        L(
+                                            "$gpuTarget 暂不可用 (${errMsg})，顺延下一张：$nextGpu...",
+                                            "$gpuTarget unavailable (${errMsg}); trying next GPU: $nextGpu..."
+                                        )
+                                    )
+                                    delay(2_000L + kotlin.random.Random.nextLong(0L, 1_001L))
+                                }
+                            }
+                        }
+
+                        if (succeeded || authBlocked) {
+                            break
+                        }
+                        if (activeQueue.isEmpty()) {
+                            lastErr = ColabBridgeException(
+                                L(
+                                    "所有启用显卡均返回 HTTP 400（当前账号订阅暂不支持或计算单元不足），已停止持续申请：${perm400Errors.joinToString("；")}",
+                                    "All enabled GPUs returned HTTP 400 (unsupported tier or insufficient CU balance); stopped auto-requesting: ${perm400Errors.joinToString("; ")}"
+                                ),
+                                400
+                            )
+                            break
+                        }
+
+                        if (round412Count == roundQueue.size && (activeVMCount > 0 || activeCloudAssignments.isNotEmpty())) {
+                            consecutiveAll412Rounds += 1
+                            if (consecutiveAll412Rounds >= 2) {
+                                lastErr = ColabBridgeException(
+                                    L(
+                                        "连续 2 轮全部启用显卡均触发并发配额上限 (HTTP 412)，当前账号已有运行中实例，已自动停止持续申请；请先释放一张已有实例后再试。",
+                                        "All enabled GPUs hit concurrent quota limit (HTTP 412) for 2 consecutive rounds while VMs are active; stopped auto-requesting."
+                                    ),
+                                    412
+                                )
+                                break
+                            }
+                        } else {
+                            consecutiveAll412Rounds = 0
+                        }
+
+                        if (hitRateLimit) {
+                            consecutiveRateLimitRounds += 1
+                        } else {
+                            consecutiveRateLimitRounds = (consecutiveRateLimitRounds - 1).coerceAtLeast(0)
+                        }
+                        val baseCooldownMs = if (hitRateLimit) {
+                            rateLimitBackoffMs[minOf(consecutiveRateLimitRounds - 1, rateLimitBackoffMs.lastIndex)]
+                        } else {
+                            35_000L
+                        }
+                        val jitterMs = kotlin.random.Random.nextLong(-5_000L, 5_001L)
+                        val cooldownMs = (baseCooldownMs + jitterMs).coerceAtLeast(10_000L)
+                        val backoffNoteZh = if (hitRateLimit) "（触发 429 限流，已阶梯降速）" else ""
+                        val backoffNoteEn = if (hitRateLimit) " (429 backoff)" else ""
+                        val waitMsg = L(
+                            "第 $round 轮暂未分到显卡；${cooldownMs / 1000} 秒后开始第 ${round + 1} 轮$backoffNoteZh（点「停止」可随时取消）...",
+                            "Round $round did not allocate a GPU; starting Round ${round + 1} in ${cooldownMs / 1000}s$backoffNoteEn (click Stop anytime)..."
+                        )
+                        statusMessage = waitMsg
+                        appendConsoleLine(waitMsg)
+                        delay(cooldownMs)
+                        round += 1
+                    }
+                }
+                if (!succeeded && lastErr != null) {
+                    val msg = lastErr.message ?: "Wake error"
+                    appendConsoleLine(L("唤醒失败: $msg", "Wake failed: $msg"))
+                    statusMessage = L("唤醒失败: $msg", "Wake failed: $msg")
+                    refreshOfficialColabAccountUsage()
+                }
+            } finally {
+                isWakingColab = false
+                isAutoFallbackWake = false
+                autoWakeRound = 0
+                activeWakeJob = null
+            }
+        }
+    }
+
+    fun reloadOrAttachCloudAssignment(item: CloudAssignmentItem) {
+        val cleanEp = item.endpoint.trim()
+        if (cleanEp.isEmpty() || isWakingColab || isDisconnecting || cleanEp in releasingAssignmentEndpoints) return
+        val gpuTarget = item.accelerator.trim().ifEmpty { wakeGPUChoice }
+        val isHotReload = item.isCurrent && isConnected
+
+        activeWakeJob = viewModelScope.launch {
+            val deployPassword = ensureValidAdminPassword()
+            val (appPyBytes, runtimeAuthBytes) = try {
+                withContext(Dispatchers.IO) {
+                    val appBytes = appContext.assets.open("app.py").use { it.readBytes() }
+                    val authBytes = appContext.assets.open("runtime_auth.py").use { it.readBytes() }
+                    appBytes to authBytes
+                }
+            } catch (e: Exception) {
+                statusMessage = L("读取内置服务端资产失败: ${e.message}", "Missing bundled server assets in APK: ${e.message}")
+                return@launch
+            }
+
+            // Preserve/adopt existing VM's active workspace on attach/hot-reload instead of forcing local profile
+            val autostartProf = ""
+            val wakePrewarmGroups = ""
+
+            isWakingColab = true
+            isAutoFallbackWake = false
+            autoWakeRound = 0
+            idleAutoReleaseInFlight = false
+            consecutiveIdleZeroTicks = 0
+            val actionZh = if (isHotReload) "重载" else "接入"
+            val actionEn = if (isHotReload) "reloading" else "attaching"
+            statusMessage = L(
+                "正在${actionZh}云端 ${item.displayName} (#${item.shortTag})...",
+                "Hot-${actionEn} cloud ${item.displayName} (#${item.shortTag})..."
+            )
+            appendConsoleLine(
+                L(
+                    "=== ${actionZh}云端实例 (${item.displayName} #${item.shortTag}) ===",
+                    "=== ${if (isHotReload) "Reloading" else "Attaching"} Cloud Runtime (${item.displayName} #${item.shortTag}) ==="
+                )
+            )
+            try {
+                val tunnelUrl = bridge.wakeAndDeploy(
+                    gpuType = gpuTarget,
+                    appPyBytes = appPyBytes,
+                    runtimeAuthBytes = runtimeAuthBytes,
+                    adminPassword = deployPassword,
+                    idleTimeoutMinutes = idleTimeoutMinutes,
+                    autostartComfyProfile = autostartProf,
+                    prewarmModel = prewarmComfyModelsOnStart,
+                    prewarmGroups = wakePrewarmGroups,
+                    enableDriveHotUpdate = enableDriveHotUpdate,
+                    hfToken = hfToken,
+                    hfRepo = comfyHFModelRepo,
+                    maxAssignAttempts = 1,
+                    targetEndpoint = cleanEp,
+                    onGpuAssigned = null
+                ) { logLine ->
                     viewModelScope.launch {
                         val localized = localizeServerText(stripEmoji(logLine))
                         appendConsoleLine(localized)
                         statusMessage = localized
                     }
                 }
-                isWakingColab = false
+                if (wakeGPUChoice != gpuTarget) {
+                    updateWakeGPUChoice(gpuTarget)
+                }
                 updateColabServerURL(tunnelUrl)
-                showToast(L("云端 $wakeGPUChoice 已唤醒并自动连接！", "Cloud $wakeGPUChoice Ready & Connected!"))
+                showToast(
+                    if (isHotReload) L("云端实例服务端已热重载并重连！", "Cloud runtime server hot-reloaded & reconnected!")
+                    else L("已接入云端 ${item.displayName} 并自动连接！", "Attached cloud ${item.displayName} & connected!")
+                )
                 checkColabStatus(silent = false)
+                fetchRemoteClientManifest()
                 refreshOfficialColabAccountUsage()
+                if ((comfyStarting || remoteIsSwitching) && normalizedBaseURL == tunnelUrl.trim().trimEnd('/')) {
+                    val adoptedProfile = if (remoteIsSwitching && remoteTargetProfile.isNotBlank()) {
+                        normalizeComfyProfileId(remoteTargetProfile)
+                    } else {
+                        normalizeComfyProfileId(comfyWorkspaceProfile)
+                    }
+                    viewModelScope.launch {
+                        awaitAutostartReadinessAfterWake(
+                            base = normalizedBaseURL,
+                            requestedProfile = adoptedProfile,
+                            allowFallbackStart = false
+                        )
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
-                isWakingColab = false
-                val msg = e.message ?: "Wake error"
-                appendConsoleLine(L("唤醒失败: $msg", "Wake failed: $msg"))
-                statusMessage = L("唤醒失败: $msg", "Wake failed: $msg")
+                val msg = e.message ?: "Attach/Reload error"
+                appendConsoleLine(L("${actionZh}失败: $msg", "${if (isHotReload) "Reload" else "Attach"} failed: $msg"))
+                statusMessage = L("${actionZh}失败: $msg", "${if (isHotReload) "Reload" else "Attach"} failed: $msg")
                 refreshOfficialColabAccountUsage()
+            } finally {
+                isWakingColab = false
+                isAutoFallbackWake = false
+                autoWakeRound = 0
+                activeWakeJob = null
+            }
+        }
+    }
+
+    fun releaseSingleAssignment(item: CloudAssignmentItem) {
+        val ep = item.endpoint.trim()
+        if (ep.isEmpty() || ep in releasingAssignmentEndpoints) return
+        viewModelScope.launch {
+            releasingAssignmentEndpoints = releasingAssignmentEndpoints + ep
+            statusMessage = L(
+                "正在同步云盘并仅释放 ${item.displayName} (#${item.shortTag})...",
+                "Syncing Drive & releasing ${item.displayName} (#${item.shortTag})..."
+            )
+            try {
+                val (res, releasedCurrent) = bridge.releaseAssignment(ep, adminPassword)
+                res.paidBalance?.let { officialCUBalance = it }
+                officialBurnRate = res.burnRateHourly
+                activeVMCount = res.activeAssignments
+                activeCloudAssignments = res.assignments
+                if (releasedCurrent || res.activeAssignments == 0) {
+                    pendingJobId = null
+                    resetStaleRemoteRuntimeState(
+                        L("已释放实例 ${item.displayName} (#${item.shortTag})。", "Released ${item.displayName} (#${item.shortTag}).")
+                    )
+                } else {
+                    val msg = L("已释放实例 ${item.displayName} (#${item.shortTag})。", "Released ${item.displayName} (#${item.shortTag}).")
+                    statusMessage = msg
+                    showToast(msg)
+                }
+            } catch (e: Exception) {
+                val err = L("释放单个实例失败: ${e.message}", "Failed to release instance: ${e.message}")
+                statusMessage = err
+                showToast(err)
+            } finally {
+                releasingAssignmentEndpoints = releasingAssignmentEndpoints - ep
             }
         }
     }
 
     fun disconnectRemoteColab() {
+        if (isDisconnecting) return
         viewModelScope.launch {
-            statusMessage = L("正在释放全部云端 Colab 实例并归零计费...", "Terminating all cloud Colab VMs & stopping billing...")
-            val base = normalizedBaseURL
-            if (base.isNotEmpty()) {
-                withContext(Dispatchers.IO) {
-                    try {
-                        val req = Request.Builder()
-                            .url("$base/minimax_api/disconnect")
-                            .post("{}".toRequestBody("application/json".toMediaType()))
-                            .build()
-                        apiClient.newCall(req).execute().close()
-                    } catch (_: Exception) {
+            isDisconnecting = true
+            try {
+                statusMessage = L("正在释放全部云端 Colab 实例并归零计费...", "Terminating all cloud Colab VMs & stopping billing...")
+                val base = normalizedBaseURL
+                if (base.isNotEmpty()) {
+                    withContext(Dispatchers.IO) {
+                        try {
+                            val req = adminRequestBuilder("$base/minimax_api/disconnect")
+                                .post("{}".toRequestBody("application/json".toMediaType()))
+                                .build()
+                            apiClient.newCall(req).execute().close()
+                        } catch (_: Exception) {
+                        }
                     }
                 }
+                if (cliLoggedIn) {
+                    val res = bridge.stopAll(adminPassword = adminPassword)
+                    res.paidBalance?.let { officialCUBalance = it }
+                    officialBurnRate = res.burnRateHourly ?: 0.0
+                    activeVMCount = res.activeAssignments
+                    activeCloudAssignments = res.assignments
+                    statusMessage = res.message ?: L("已彻底释放全部云端实例，计费归零。", "All cloud instances terminated (0 CU/h).")
+                    showToast(L("已释放实例 · 0.00 CU/h", "Instances Terminated · 0 CU/h"))
+                } else {
+                    activeCloudAssignments = emptyList()
+                    statusMessage = L("已向服务端发送释放关机指令。", "Sent shutdown command to cloud runtime.")
+                }
+                pendingJobId = null
+                resetStaleRemoteRuntimeState("")
+            } finally {
+                isDisconnecting = false
             }
-            if (cliLoggedIn) {
-                val res = bridge.stopAll()
-                res.paidBalance?.let { officialCUBalance = it }
-                officialBurnRate = res.burnRateHourly ?: 0.0
-                activeVMCount = res.activeAssignments
-                statusMessage = res.message ?: L("已彻底释放全部云端实例，计费归零。", "All cloud instances terminated (0 CU/h).")
-                showToast(L("已释放实例 · 0.00 CU/h", "Instances Terminated · 0 CU/h"))
-            } else {
-                statusMessage = L("已向服务端发送释放关机指令。", "Sent shutdown command to cloud runtime.")
-            }
-            pendingJobId = null
-            resetStaleRemoteRuntimeState("")
         }
     }
 
@@ -881,11 +1924,27 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         isLoadingModel = false
         isDownloadingWeights = false
         isUnloadingModel = false
-        comfyRunning = false
-        comfyStarting = false
+        localSwitchGeneration += 1
+        localStopGeneration += 1
+        applyWorkspaceClientState(
+            createResetWorkspaceClientState(
+                currentProfile = comfyWorkspaceProfile,
+                defaultStatusMessage = L("尚未启动云端 ComfyUI 工作台", "Cloud ComfyUI Studio Not Started"),
+                currentPrewarmGroups = allInOnePrewarmGroups
+            )
+        )
+        comfySyncingDrive = false
         comfyDownloadingWeight = false
         comfyInstallingPackId = ""
-        comfyPublicURL = ""
+        comfyIsBuildingCache = false
+        comfyCacheBuildMessage = ""
+        comfyActiveWorkflows = emptyList()
+        comfyRecentOutputs = emptyList()
+        comfyPullingOutputRelPath = null
+        isTriggeringComfyPrewarm = false
+        isFreeingComfyVRAM = false
+        isTogglingForgeNeo = false
+        isSyncingSimpAIState = false
         progressValue = 0f
         modelTaskProgress = 0f
         vramUsedGB = 0.0; vramFreeGB = 0.0; vramTotalGB = 0.0
@@ -895,6 +1954,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         lastTelemetrySampleMs = 0L
         cuBurnRatePerHour = 0.0
         remoteContextSynced = false; remoteIdleSynced = false; remoteApiKeySynced = false
+        remoteManifestFetchedForUrl = ""
+        idleAutoReleaseInFlight = false
+        consecutiveIdleZeroTicks = 0
+        closeAndClearEmbeddedWebView()
         gpuName = L("未连接 Colab 服务端", "Colab Server Disconnected")
         if (reason.isNotEmpty()) statusMessage = stripEmoji(reason)
     }
@@ -902,6 +1965,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun switchSelectedModel(spec: OpenModelSpec) {
         if (selectedModelId == spec.id) return
         selectedModelId = spec.id
+        prefs.edit().putString("selectedModelIdV2", spec.id).apply()
         taskModeId = spec.modes[0].id
         inferenceSteps = spec.defaultSteps
         modelFiles = spec.defaultFiles
@@ -911,7 +1975,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         totalDiskSizeGB = 0.0
         modelLoaded = loadedModelIds.contains(spec.id) || (loadedModelId == spec.id)
 
-        PRESET_TEMPLATES.firstOrNull { it.category == spec.modality }?.let { sample ->
+        allPromptTemplates.firstOrNull { it.category == spec.modality }?.let { sample ->
             visualPrompt = sample.visual
             soundscapePrompt = sample.soundscape
             musicPrompt = sample.music
@@ -922,17 +1986,102 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-
-    internal suspend fun postJsonForStatus(url: String, bodyObj: JSONObject, timeoutSec: Long = 30L): JSONObject? =
-        withContext(Dispatchers.IO) {
-            val client = if (timeoutSec == 30L) apiClient else apiClient.newBuilder()
-                .readTimeout(timeoutSec, TimeUnit.SECONDS)
+    internal suspend fun postJsonForStatusDetailed(
+        url: String,
+        bodyObj: JSONObject,
+        timeoutSec: Long = 30L,
+        alsoUpdateComfyOnAuthFail: Boolean = true
+    ): ApiJsonResult = withContext(Dispatchers.IO) {
+        try {
+            val effectiveTimeout = timeoutSec.coerceAtLeast(1L)
+            val client = if (effectiveTimeout == 90L) apiClient else apiClient.newBuilder()
+                .readTimeout(effectiveTimeout, TimeUnit.SECONDS)
                 .build()
-            val req = Request.Builder()
-                .url(url)
+            val req = adminRequestBuilder(url)
                 .post(bodyObj.toString().toRequestBody("application/json".toMediaType()))
                 .build()
             client.newCall(req).execute().use { resp ->
+                val txt = resp.body?.string().orEmpty()
+                if (resp.code == 401 || resp.code == 403) {
+                    withContext(Dispatchers.Main) {
+                        handleAdminAuthFailure(resp.code, alsoUpdateComfy = alsoUpdateComfyOnAuthFail)
+                    }
+                    return@withContext ApiJsonResult(
+                        httpCode = resp.code,
+                        rawBody = txt,
+                        errorMessage = "HTTP ${resp.code}",
+                        authFailed = true
+                    )
+                }
+                val parsed = if (txt.isNotBlank()) {
+                    try {
+                        JSONObject(txt)
+                    } catch (_: Exception) {
+                        null
+                    }
+                } else {
+                    null
+                }
+                if (!resp.isSuccessful) {
+                    return@withContext ApiJsonResult(
+                        httpCode = resp.code,
+                        json = parsed,
+                        rawBody = txt,
+                        errorMessage = extractHttpErrorSummary(resp.code, txt)
+                    )
+                }
+                if (parsed == null) {
+                    return@withContext ApiJsonResult(
+                        httpCode = resp.code,
+                        rawBody = txt,
+                        errorMessage = "HTTP ${resp.code}: Empty or invalid JSON response"
+                    )
+                }
+                ApiJsonResult(
+                    httpCode = resp.code,
+                    json = parsed,
+                    rawBody = txt
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: SocketTimeoutException) {
+            ApiJsonResult(
+                httpCode = 0,
+                errorMessage = e.message?.takeIf { it.isNotBlank() } ?: "Request timed out",
+                timedOut = true,
+                networkError = true
+            )
+        } catch (e: InterruptedIOException) {
+            ApiJsonResult(
+                httpCode = 0,
+                errorMessage = e.message?.takeIf { it.isNotBlank() } ?: "Request timed out",
+                timedOut = true,
+                networkError = true
+            )
+        } catch (e: Exception) {
+            ApiJsonResult(
+                httpCode = 0,
+                errorMessage = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName,
+                networkError = true
+            )
+        }
+    }
+
+    internal suspend fun postJsonForStatus(url: String, bodyObj: JSONObject, timeoutSec: Long = 30L): JSONObject? =
+        withContext(Dispatchers.IO) {
+            val effectiveTimeout = timeoutSec.coerceAtLeast(1L)
+            val client = if (effectiveTimeout == 90L) apiClient else apiClient.newBuilder()
+                .readTimeout(effectiveTimeout, TimeUnit.SECONDS)
+                .build()
+            val req = adminRequestBuilder(url)
+                .post(bodyObj.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (resp.code == 401 || resp.code == 403) {
+                    withContext(Dispatchers.Main) { handleAdminAuthFailure(resp.code) }
+                    return@withContext null
+                }
                 if (!resp.isSuccessful) return@withContext null
                 val txt = resp.body?.string().orEmpty()
                 if (txt.isEmpty()) null else JSONObject(txt)
@@ -1052,56 +2201,176 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             liveConsoleLines.addAll(parsed)
         }
 
-        json.optJSONObject("comfyui")?.let { cf ->
-            comfyRunning = cf.optBoolean("is_running", false)
-            comfyStarting = cf.optBoolean("is_starting", false)
-            comfySyncingDrive = cf.optBoolean("is_syncing_drive", false)
-            comfyDownloadingWeight = cf.optBoolean("is_downloading_weight", false)
-            comfyInstallingPackId = cf.optString("installing_pack_id", "")
-            comfyProgress = cf.optDouble("progress", 0.0).toFloat()
-            cf.optStringOrNull("status_message")?.takeIf { it.isNotEmpty() }?.let { comfyStatusMessage = stripEmoji(it) }
-            comfyPublicURL = cf.optString("public_url", "")
-            comfyQueueRunning = cf.optInt("queue_running", 0)
-            comfyQueuePending = cf.optInt("queue_pending", 0)
-            cf.optStringOrNull("persistence_label")?.takeIf { it.isNotEmpty() }?.let { comfyPersistenceLabel = it }
-            comfyCustomNodesCount = cf.optInt("custom_nodes_count", 0)
-            comfyModelsCount = cf.optInt("models_count", 0)
-            comfyWorkflowsCount = cf.optInt("workflows_count", 0)
+        json.optStringOrNull("runtime_version")?.takeIf { it.isNotEmpty() }?.let { runtimeVersion = it }
+        json.optStringOrNull("runtime_source")?.takeIf { it.isNotEmpty() }?.let { runtimeSource = it }
 
-            cf.optJSONArray("recent_outputs")?.let { outArr ->
-                comfyRecentOutputs = (0 until outArr.length()).mapNotNull { i ->
-                    val o = outArr.optJSONObject(i) ?: return@mapNotNull null
-                    ComfyOutputMediaItem(
-                        relPath = o.optString("rel_path", ""),
-                        filename = o.optString("filename", ""),
-                        mediaType = o.optStringOrNull("media_type"),
-                        sizeMb = o.optDoubleOrNull("size_mb")
+        json.optJSONObject("comfyui")?.let { cf ->
+            val snap = parseRemoteComfyStatusSnapshot(json)
+            if (snap != null) {
+                val transition = reconcileWorkspaceStatus(
+                    current = snapshotWorkspaceClientState(),
+                    snapshot = snap,
+                    nowMs = System.currentTimeMillis()
+                )
+                if (!transition.ignoredStalePacket) {
+                    applyWorkspaceClientState(
+                        state = transition.state,
+                        persistProfile = transition.profileChanged,
+                        persistPrewarmGroups = transition.prewarmGroupsUpdated
                     )
+                    if (transition.shouldClearEmbeddedWebView) {
+                        closeAndClearEmbeddedWebView()
+                    }
+                    comfySyncingDrive = cf.optBoolean("is_syncing_drive", false)
+                    comfyDownloadingWeight = cf.optBoolean("is_downloading_weight", false)
+                    comfyInstallingPackId = cf.optString("installing_pack_id", "")
+                    comfyIsBuildingCache = cf.optBoolean("is_building_cache", comfyIsBuildingCache)
+                    cf.optStringOrNull("cache_build_error")?.takeIf { it.isNotEmpty() }?.let { comfyCacheBuildMessage = it }
+                    cf.optStringOrNull("runtime_version")?.takeIf { it.isNotEmpty() }?.let { runtimeVersion = it }
+                    cf.optStringOrNull("runtime_source")?.takeIf { it.isNotEmpty() }?.let { runtimeSource = it }
+
+                    cf.optJSONArray("available_profiles")?.takeIf { it.length() > 0 }?.let { profArr ->
+                        val parsed = parseClientManifestJson(JSONObject().put("comfy_profiles", profArr).toString()).comfyProfiles
+                        if (parsed.isNotEmpty()) comfyAvailableProfiles = parsed
+                    }
+
+                    if (!isWorkspaceSwitching) {
+                        comfyCustomNodesCount = cf.optInt("custom_nodes_count", 0)
+                        comfyModelsCount = cf.optInt("models_count", 0)
+                        comfyWorkflowsCount = cf.optInt("workflows_count", 0)
+                        cf.optIntOrNull("last_sync_ts")?.let { comfyLastSyncTs = it }
+                        cf.optJSONArray("active_workflows")?.let { wfArr ->
+                            comfyActiveWorkflows = wfArr.toStringList().filter { it.isNotBlank() }
+                        }
+                        cf.optJSONArray("recent_outputs")?.let { outArr ->
+                            comfyRecentOutputs = (0 until outArr.length()).mapNotNull { i ->
+                                val o = outArr.optJSONObject(i) ?: return@mapNotNull null
+                                ComfyOutputMediaItem(
+                                    relPath = o.optString("rel_path", ""),
+                                    filename = o.optString("filename", ""),
+                                    mediaType = o.optStringOrNull("media_type"),
+                                    sizeMb = o.optDoubleOrNull("size_mb")
+                                )
+                            }
+                        }
+                        cf.optJSONArray("preset_packs")?.takeIf { it.length() > 0 }?.let { pArr ->
+                            comfyPresetPacks = (0 until pArr.length()).mapNotNull { i ->
+                                val p = pArr.optJSONObject(i) ?: return@mapNotNull null
+                                ComfyPresetPackItem(
+                                    id = p.optString("id", ""),
+                                    title = p.optString("title", ""),
+                                    badge = p.optString("badge", ""),
+                                    scenario = p.optString("scenario", ""),
+                                    approxSizeGb = p.optDouble("approx_size_gb", 0.0),
+                                    installedModels = p.optInt("installed_models", 0),
+                                    totalModels = p.optInt("total_models", 0),
+                                    ready = p.optBoolean("ready", false)
+                                )
+                            }
+                        }
+                    }
                 }
             }
-            cf.optJSONArray("preset_packs")?.takeIf { it.length() > 0 }?.let { pArr ->
-                comfyPresetPacks = (0 until pArr.length()).mapNotNull { i ->
-                    val p = pArr.optJSONObject(i) ?: return@mapNotNull null
-                    ComfyPresetPackItem(
-                        id = p.optString("id", ""),
-                        title = p.optString("title", ""),
-                        badge = p.optString("badge", ""),
-                        scenario = p.optString("scenario", ""),
-                        approxSizeGb = p.optDouble("approx_size_gb", 0.0),
-                        installedModels = p.optInt("installed_models", 0),
-                        totalModels = p.optInt("total_models", 0),
-                        ready = p.optBoolean("ready", false)
-                    )
+        }
+
+        val remoteIdleReleased = json.optBoolean("idle_auto_released", false)
+        val isRemoteBusy = isDownloadingWeights ||
+            isLoadingModel ||
+            isGenerating ||
+            comfyStarting ||
+            comfyDownloadingWeight ||
+            comfyQueueRunning > 0 ||
+            comfyQueuePending > 0
+        if (idleTimeoutMinutes > 0 && idleRemainingSeconds == 0 && !isRemoteBusy) {
+            consecutiveIdleZeroTicks += 1
+        } else {
+            consecutiveIdleZeroTicks = 0
+        }
+        val shouldAutoRelease = remoteIdleReleased ||
+            (idleTimeoutMinutes > 0 && idleRemainingSeconds == 0 && !isRemoteBusy && consecutiveIdleZeroTicks >= 2)
+        if (shouldAutoRelease && !idleAutoReleaseInFlight && !isDisconnecting && !isWakingColab) {
+            triggerIdleAutoReleaseFromClient()
+        }
+    }
+
+    internal fun triggerIdleAutoReleaseFromClient() {
+        if (idleAutoReleaseInFlight) return
+        idleAutoReleaseInFlight = true
+        val timeoutMins = idleTimeoutMinutes
+        viewModelScope.launch {
+            try {
+                if (cliLoggedIn) {
+                    val activeEp = bridge.currentSessionEndpoint()
+                        ?: activeCloudAssignments.firstOrNull { it.isCurrent }?.endpoint?.takeIf { it.isNotBlank() }
+                        ?: activeCloudAssignments.firstOrNull()?.endpoint?.takeIf { it.isNotBlank() }
+                    if (!activeEp.isNullOrBlank()) {
+                        val (res, releasedCurrent) = bridge.releaseAssignment(activeEp, adminPassword)
+                        res.paidBalance?.let { officialCUBalance = it }
+                        officialBurnRate = res.burnRateHourly
+                        activeVMCount = res.activeAssignments
+                        activeCloudAssignments = res.assignments
+                        if (releasedCurrent || res.activeAssignments == 0) {
+                            pendingJobId = null
+                            resetStaleRemoteRuntimeState("")
+                        }
+                    } else {
+                        val res = bridge.stopAll(adminPassword = adminPassword)
+                        res.paidBalance?.let { officialCUBalance = it }
+                        officialBurnRate = res.burnRateHourly ?: 0.0
+                        activeVMCount = res.activeAssignments
+                        activeCloudAssignments = res.assignments
+                        pendingJobId = null
+                        resetStaleRemoteRuntimeState("")
+                    }
+                } else {
+                    pendingJobId = null
+                    resetStaleRemoteRuntimeState("")
                 }
+                val msg = L(
+                    "已达闲置上限（${timeoutMins} 分钟），已自动释放云端实例以节省额度。",
+                    "Idle timeout (${timeoutMins}m) reached; cloud instance auto-released to save CU."
+                )
+                statusMessage = msg
+                appendConsoleLine("[Idle-Guard] $msg")
+            } catch (_: Exception) {
+            } finally {
+                idleAutoReleaseInFlight = false
+                consecutiveIdleZeroTicks = 0
             }
         }
     }
 
     suspend fun checkColabStatus(silent: Boolean = false) {
         val base = normalizedBaseURL
+        if (silent) {
+            val existing = silentStatusCheckJob
+            if (existing?.isActive == true && silentStatusCheckBase == base) {
+                existing.join()
+                return
+            }
+            val job = viewModelScope.launch {
+                performCheckColabStatus(silent = true)
+            }
+            silentStatusCheckJob = job
+            silentStatusCheckBase = base
+            try {
+                job.join()
+            } finally {
+                if (silentStatusCheckJob === job) {
+                    silentStatusCheckJob = null
+                    silentStatusCheckBase = ""
+                }
+            }
+            return
+        }
+        performCheckColabStatus(silent = false)
+    }
+
+    private suspend fun performCheckColabStatus(silent: Boolean) {
+        val base = normalizedBaseURL
         if (base.isEmpty()) {
             if (!silent) {
-                statusMessage = L("请先绑定账号一键唤醒，或填入 gradio.live 服务地址。", "Bind Google account to wake G4, or enter a gradio.live URL.")
+                statusMessage = L("请先绑定账号一键唤醒，或填入 gradio.live 服务地址。", "Bind Google account to wake GPU, or enter a gradio.live URL.")
             }
             isConnected = false
             return
@@ -1109,39 +2378,76 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (!silent) {
             statusMessage = L("正在连接并同步云端 GPU 状态...", "Connecting & syncing cloud GPU status...")
         }
+        val failureLimit = resolveStatusFailureLimit(
+            isGenerating || comfyStarting || isSwitchingComfyProfile || remoteIsSwitching || isDownloadingWeights || isLoadingModel
+        )
         try {
             val (code, bodyStr) = withContext(Dispatchers.IO) {
-                val req = Request.Builder()
-                    .url("$base/minimax_api/status?model_id=$selectedModelId")
+                val req = adminRequestBuilder("$base/minimax_api/status?model_id=$selectedModelId")
                     .get()
                     .build()
                 apiClient.newCall(req).execute().use { resp ->
                     resp.code to resp.body?.string().orEmpty()
                 }
             }
+            if (normalizedBaseURL != base) return
+            if (code == 401 || code == 403) {
+                consecutiveStatusFailures += 1
+                if (!silent || consecutiveStatusFailures >= 3) {
+                    consecutiveStatusFailures = 0
+                    val authMsg = L(
+                        "管理密码错误或鉴权未通过 (HTTP $code)，请核对「设置 / 云算力」中的管理密码。",
+                        "Invalid management password or unauthorized (HTTP $code). Check your Management Password."
+                    )
+                    resetStaleRemoteRuntimeState(authMsg)
+                }
+                return
+            }
             if (code != 200) {
                 consecutiveStatusFailures += 1
-                if (!silent || consecutiveStatusFailures >= 6) {
+                if (!silent || consecutiveStatusFailures >= failureLimit) {
+                    consecutiveStatusFailures = 0
                     resetStaleRemoteRuntimeState(L("云端连接不可用 (HTTP $code)，实例可能已休眠或释放。", "Cloud runtime unreachable (HTTP $code)."))
                 }
                 return
             }
             consecutiveStatusFailures = 0
+            val wasConnected = isConnected
             val json = JSONObject(bodyStr)
             applyStatusJson(json)
+            if (remoteManifestFetchedForUrl != base) {
+                remoteManifestFetchedForUrl = base
+                viewModelScope.launch { fetchRemoteClientManifest() }
+            }
             if (!silent) {
                 showToast(L("已连接 $gpuName", "Connected to $gpuName"))
-                statusMessage = if (isSelectedModelLoadedInVRAM) {
+            }
+            if (shouldRefreshStatusMessageOnRecovery(silent, wasConnected, statusMessage)) {
+                statusMessage = if (activeModelSpec.modality == ModelModality.COMFY_UI) {
+                    if (comfyRunning && comfyPublicURL.isNotEmpty()) {
+                        L("已连接 $gpuName · ComfyUI 画布在线就绪！", "Connected to $gpuName · ComfyUI canvas ready!")
+                    } else {
+                        L("已连接 $gpuName · ${localizeServerText(comfyStatusMessage)}", "Connected to $gpuName · ${localizeServerText(comfyStatusMessage)}")
+                    }
+                } else if (isSelectedModelLoadedInVRAM) {
                     L("已连接 $gpuName · ${activeModelSpec.name} 已驻留显存！", "Connected to $gpuName · ${activeModelSpec.name} ready in VRAM!")
                 } else {
                     L("已连接 $gpuName · 可下载并加载模型至显存。", "Connected to $gpuName · Ready to download & load models.")
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
+            if (normalizedBaseURL != base) return
             consecutiveStatusFailures += 1
+            val catchFailureLimit = resolveStatusFailureLimit(
+                isGenerating || comfyStarting || isSwitchingComfyProfile || remoteIsSwitching || isDownloadingWeights || isLoadingModel
+            )
             if (!silent) {
+                consecutiveStatusFailures = 0
                 resetStaleRemoteRuntimeState(L("连接失败: ${e.message}", "Connection failed: ${e.message}"))
-            } else if (consecutiveStatusFailures >= 6 && isConnected) {
+            } else if (consecutiveStatusFailures >= catchFailureLimit && isConnected) {
+                consecutiveStatusFailures = 0
                 resetStaleRemoteRuntimeState(L("与云端连接中断，可点「连接」重试。", "Lost connection to cloud server."))
             }
         }
@@ -1170,15 +2476,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 }
 
                 if (tick % 16 == 0 && cliLoggedIn && !isWakingColab) {
-                    val shouldKeepalive = isConnected && (
-                        isGenerating || isDownloadingWeights || isLoadingModel || comfyRunning || comfyStarting ||
-                            comfyQueueRunning > 0 || idleTimeoutMinutes <= 0 || idleRemainingSeconds > 75
+                    val shouldKeepalive = isConnected && !idleAutoReleaseInFlight && (
+                        isGenerating || isDownloadingWeights || isLoadingModel || comfyStarting ||
+                            comfyQueueRunning > 0 || comfyQueuePending > 0 || idleTimeoutMinutes <= 0 || idleRemainingSeconds > 75
                         )
                     if (shouldKeepalive) {
                         val st = bridge.keepalive()
                         st.paidBalance?.let { officialCUBalance = it }
                         st.burnRateHourly?.let { officialBurnRate = it }
                         activeVMCount = st.activeAssignments
+                        activeCloudAssignments = if (st.loggedIn) st.assignments else emptyList()
                     } else {
                         refreshOfficialColabAccountUsage()
                     }
@@ -1205,11 +2512,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 postJsonForStatus("$base/minimax_api/download_model", payload)?.let(::applyStatusJson)
                 while (isDownloadingWeights && isActive) {
                     delay(1500)
-                    val sJson = withContext(Dispatchers.IO) {
-                        val req = Request.Builder().url("$base/minimax_api/status?model_id=$targetModel").build()
+                    val (sCode, sJson) = withContext(Dispatchers.IO) {
+                        val req = adminRequestBuilder("$base/minimax_api/status?model_id=$targetModel").build()
                         apiClient.newCall(req).execute().use { r ->
-                            if (r.isSuccessful) JSONObject(r.body?.string().orEmpty()) else null
+                            r.code to (if (r.isSuccessful) JSONObject(r.body?.string().orEmpty()) else null)
                         }
+                    }
+                    if (sCode == 401 || sCode == 403) {
+                        isDownloadingWeights = false
+                        handleAdminAuthFailure(sCode)
+                        break
                     }
                     if (sJson != null) {
                         applyStatusJson(sJson)
@@ -1257,11 +2569,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 postJsonForStatus("$base/minimax_api/load_model", payload)?.let(::applyStatusJson)
                 while (isLoadingModel && isActive) {
                     delay(1500)
-                    val sJson = withContext(Dispatchers.IO) {
-                        val req = Request.Builder().url("$base/minimax_api/status?model_id=$targetModel").build()
+                    val (sCode, sJson) = withContext(Dispatchers.IO) {
+                        val req = adminRequestBuilder("$base/minimax_api/status?model_id=$targetModel").build()
                         apiClient.newCall(req).execute().use { r ->
-                            if (r.isSuccessful) JSONObject(r.body?.string().orEmpty()) else null
+                            r.code to (if (r.isSuccessful) JSONObject(r.body?.string().orEmpty()) else null)
                         }
+                    }
+                    if (sCode == 401 || sCode == 403) {
+                        isLoadingModel = false
+                        handleAdminAuthFailure(sCode)
+                        break
                     }
                     if (sJson != null) {
                         applyStatusJson(sJson)
@@ -1312,6 +2629,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     internal suspend fun updateIdleTimeoutConfig(minutes: Int) {
         idleTimeoutMinutes = minutes
+        consecutiveIdleZeroTicks = 0
+        idleAutoReleaseInFlight = false
         prefs.edit().putInt("idleTimeoutMinutes", minutes).apply()
         val base = normalizedBaseURL.takeIf { it.isNotEmpty() && isConnected } ?: return
         try {
@@ -1485,16 +2804,22 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     obj
                 }
 
-                val jobJson = withContext(Dispatchers.IO) {
-                    val req = Request.Builder()
-                        .url("$base/minimax_api/generate")
+                val (submitCode, jobJson) = withContext(Dispatchers.IO) {
+                    val req = adminRequestBuilder("$base/minimax_api/generate")
                         .post(payload.toString().toRequestBody("application/json".toMediaType()))
                         .build()
                     apiClient.newCall(req).execute().use { resp ->
-                        JSONObject(resp.body?.string().orEmpty())
+                        val body = resp.body?.string().orEmpty()
+                        resp.code to (try { JSONObject(body) } catch (_: Exception) { JSONObject() })
                     }
                 }
                 if (activeGenerationToken != myToken) return@launch
+                if (submitCode == 401 || submitCode == 403) {
+                    stopLiveGenerationTimer()
+                    isGenerating = false
+                    handleAdminAuthFailure(submitCode)
+                    return@launch
+                }
 
                 val st = jobJson.optString("status", "")
                 val msg = jobJson.optString("message", "")
@@ -1532,12 +2857,18 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             if (!isGenerating || activeGenerationToken != token) break
             try {
                 val (code, bodyStr) = withContext(Dispatchers.IO) {
-                    val req = Request.Builder().url(pollUrl).get().build()
+                    val req = adminRequestBuilder(pollUrl).get().build()
                     apiClient.newCall(req).execute().use { resp ->
                         resp.code to resp.body?.string().orEmpty()
                     }
                 }
                 if (!isGenerating || activeGenerationToken != token) break
+                if (code == 401 || code == 403) {
+                    isGenerating = false
+                    stopLiveGenerationTimer()
+                    handleAdminAuthFailure(code)
+                    break
+                }
 
                 if (code == 404) {
                     consecutiveErrors += 2

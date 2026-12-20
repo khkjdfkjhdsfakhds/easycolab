@@ -74,10 +74,62 @@ func localizeServerText(_ text: String) -> String {
         "尚未启动（支持一键拉起 ComfyUI + Google Drive 自动软链持久化）": "Not started (1-click ComfyUI + Google Drive auto-symlink persistence ready)",
         "Google Drive 自动软链持久化": "Google Drive Auto-Symlink Persistence",
         "Google Drive 实时软链挂载": "Google Drive Live Symlink Mount",
+        "Google Drive 实时软链直连": "Google Drive Live Symlink",
         "Google Drive 云盘自动持久化": "Google Drive Auto-Persistence",
         "实例本地高速存储": "Instance Local NVMe Storage",
+        "全能整合工作区 (Google Drive 直连共享三区模型)": "All-in-One Workspace (Drive Live · Shared Models)",
+        "全能整合工作区 (Google Drive 直连)": "All-in-One Workspace (Google Drive Live)",
+        "全能整合工作区 (Google Drive 自动同步)": "All-in-One Workspace (Google Drive Auto-Sync)",
+        "全能整合工作区 实例本地存储": "All-in-One Local NVMe Storage",
+        "全能整合工作区实例本地存储": "All-in-One Local NVMe Storage",
+        "全能整合实例本地存储": "All-in-One Local NVMe Storage",
+        "正在切换至全能整合工作区...": "Switching to All-in-One workspace...",
+        "SimpAI 全能工作台 (Google Drive 共享权重 + 状态快照)": "SimpAI Studio (Shared Drive Weights + State Snapshot)",
+        "SimpAI 全能工作台 (Google Drive 直连)": "SimpAI Studio (Google Drive Live)",
+        "SimpAI 全能工作台 实例本地存储": "SimpAI Studio Local NVMe Storage",
+        "正在切换至 SimpAI 全能工作台...": "Switching to SimpAI Studio workspace...",
+        "Forge Neo 已启动并就绪": "Forge Neo started and ready",
+        "Forge Neo 已停止并释放显存": "Forge Neo stopped and VRAM released",
+        "SimpAI 云盘状态已完成同步": "SimpAI Drive state synced",
+        "MiniMax H3 独立工作区 (Google Drive 直连)": "MiniMax H3 Workspace (Google Drive Live)",
+        "MiniMax H3 独立工作区 (Google Drive 自动同步)": "MiniMax H3 Workspace (Google Drive Auto-Sync)",
+        "MiniMax H3 实例本地存储": "MiniMax H3 Local NVMe Storage",
+        "Qwen 2.1 独立工作区 (Google Drive 直连)": "Qwen 2.1 Workspace (Google Drive Live)",
+        "Qwen 2.1 独立工作区 (Google Drive 自动同步)": "Qwen 2.1 Workspace (Google Drive Auto-Sync)",
+        "Qwen 2.1 实例本地存储": "Qwen 2.1 Local NVMe Storage",
+        "Qwen2.1 独立工作区 (Google Drive 直连)": "Qwen 2.1 Workspace (Google Drive Live)",
+        "Qwen2.1 独立工作区 (Google Drive 自动同步)": "Qwen 2.1 Workspace (Google Drive Auto-Sync)",
+        "Qwen2.1 实例本地存储": "Qwen 2.1 Local NVMe Storage",
+        "正在切换至 Qwen 2.1 独立工作区...": "Switching to Qwen 2.1 workspace...",
+        "已释放 ComfyUI 驻留模型与显存缓存（画布保持在线）": "Released ComfyUI resident models & VRAM cache (canvas stays online)",
+        "已释放 ComfyUI 显存缓存": "Released ComfyUI VRAM cache",
+        "正在清理 ComfyUI 显存缓存...": "Clearing ComfyUI VRAM cache...",
+        "请至少勾选一个要预热的模型": "Please select at least one model group to prewarm",
+        "正在后台同步 ComfyUI 数据到 Google Drive...": "Syncing ComfyUI data to Google Drive in background...",
+        "ComfyUI 尚未初始化": "ComfyUI is not initialized yet",
+        "ComfyUI 尚未初始化或 main.py 不存在，请先启动一次 ComfyUI": "ComfyUI is not initialized (main.py missing); start ComfyUI once first",
+        "ComfyUI 当前未运行": "ComfyUI is not running",
+        "请输入 HuggingFace 仓库/直链或模型下载 URL": "Please enter a HuggingFace repo/link or model download URL",
+        "当前已有 ComfyUI 权重正在下载中，请稍候": "A ComfyUI weight download is already in progress; please wait",
+        "当前已有模型或工作流包正在高速下载配齐中，请稍候...": "Another model or preset pack download is already in progress; please wait...",
+        "填写 HuggingFace 仓库 ID (如 Comfy-Org/Wan_2.1_ComfyUI_repackaged) 时请同时填写文件路径": "Please also specify the file subpath when entering a HuggingFace Repo ID (e.g. Comfy-Org/Wan_2.1_ComfyUI_repackaged)",
         "就绪：默认已选 G4 (RTX PRO 6000 · 96GB)，可在左侧一键唤醒实例并部署模型。": "Ready: G4 (RTX PRO 6000 · 96GB) selected by default. Wake & deploy from the left sidebar.",
         "已彻底释放全部云端实例，计费速率归零。": "All cloud Colab instances terminated. Billing rate is now 0 CU/h.",
+        "尚未登录 Google Colab CLI": "Not signed in to Google Colab CLI",
+        "缺少 --endpoint 参数": "Missing --endpoint argument",
+        "释放指定实例失败": "Failed to terminate target instance",
+        "尚未授权登录 Google 账号，请先点击「🔑 绑定账号」": "Google account not authorized yet. Click 'Bind' first.",
+        "尚未授权登录 Google 账号，请先点击「 绑定账号」": "Google account not authorized yet. Click 'Bind' first.",
+        "正在检查账号下已有的 Colab 实例...": "Checking existing Colab instances under your account...",
+        "正在云端并行配置系统组件、Google Drive 挂载与多模型引擎...": "Configuring system packages, Google Drive mount & multi-model engine in parallel...",
+        "等待远端初始化与隧道就绪超时 (540s)": "Timed out waiting for remote initialization & tunnel (540s)",
+        "检测到账号下残留未释放实例占用并发名额，正在自动清理后重试...": "Detected lingering runtime holding concurrency quota; cleaning up and retrying...",
+        "检测到自有 Google Drive 独立通道，已开启高并发提速模式！": "Private Google Drive channel detected; high-concurrency boost enabled!",
+        "已通过自定义 OAuth 自动挂载 Google Drive (/content/drive/MyDrive)！": "Mounted Google Drive (/content/drive/MyDrive) via custom OAuth!",
+        "未检测到 CUDA GPU！请在 Colab 中切换为 G4 / A100 / L4 GPU。": "No CUDA GPU detected! Switch runtime to G4 / A100 / L4 GPU in Colab.",
+        "未检测到 GPU（请在 Colab 中切换为 A100 / L4 GPU）": "No GPU detected (switch runtime to A100 / L4 GPU in Colab)",
+        "请切换至 G4 (96GB，推荐)、H100 (80GB)、A100 或 L4 (24GB) 实例。": "Switch to G4 (96GB, recommended), H100 (80GB), A100, or L4 (24GB).",
+        "Qwen3.8-27B BF16 原生权重（需约 52 GB 显存，推荐 A100 80GB）。": "Qwen3.8-27B native BF16 weights (~52 GB VRAM required; A100 80GB recommended).",
         "正在初始化 ComfyUI 环境与 Google Drive 持久化目录...": "Initializing ComfyUI environment & Google Drive persistence folders...",
         "正在释放现有常驻模型显存，为 ComfyUI 腾出完整 96GB 空间...": "Releasing resident models from VRAM to free full 96GB for ComfyUI...",
         "正在从 Google Drive 恢复历史持久化的 ComfyUI 节点、模型与工作流...": "Restoring persisted ComfyUI nodes, models & workflows from Google Drive...",
@@ -87,6 +139,7 @@ func localizeServerText(_ text: String) -> String {
         "正在检查并安装已保存自定义节点的 Python 依赖包...": "Checking & installing Python packages for saved custom nodes...",
         "正在拉起 ComfyUI 节点推理引擎 (端口 8188)...": "Starting ComfyUI node inference engine (Port 8188)...",
         "ComfyUI 内核已就绪，正在建立 Cloudflare 高速全屏画布隧道...": "ComfyUI engine ready. Opening Cloudflare Quick Tunnel for fullscreen canvas...",
+        "ComfyUI 内核已就绪，正在建立高速全屏画布公网隧道...": "ComfyUI engine ready. Building fullscreen canvas public tunnel...",
         "ComfyUI 已停止（节点、模型与工作流已持久化保存至 Google Drive）": "ComfyUI stopped (nodes, models & workflows persisted to Google Drive)",
         "正在先从 Google Drive 检查已持久化的历史模型权重...": "Checking Google Drive for previously persisted model weights...",
         "正在将配齐的模型与中文工作流持久化同步至 Google Drive...": "Syncing installed models & workflow templates to Google Drive...",
@@ -105,6 +158,7 @@ func localizeServerText(_ text: String) -> String {
         "容器仍在初始化，继续尝试连接内核...": "Container still initializing, retrying kernel connection...",
         "旧实例已失效或正在销毁，正在自动清理并重新分配新实例...": "Previous runtime expired; cleaning up and provisioning a fresh GPU instance...",
         "已手动停止当前推理任务": "Inference cancelled by user",
+        "已取消启动（工作区已切换）": "Startup cancelled (workspace switched)",
         "首尾帧模式下请至少提供首帧或尾帧图片": "Please provide at least a start frame or end frame image in First/Last Frame mode",
         "图像编辑/重绘模式下请至少拖入一张输入图片": "Please drop at least one reference image in Image Edit / Restyle mode"
     ]
@@ -163,14 +217,248 @@ func localizeServerText(_ text: String) -> String {
         (" 连通性...", " connectivity..."),
         ("已通过 Google OAuth 自动挂载 Google Drive", "Mounted Google Drive automatically via Google OAuth"),
         ("启动超时，日志尾部: ", "Startup timed out, log tail: "),
+        ("Google Drive 实时软链直连", "Google Drive Live Symlink"),
         ("Google Drive 实时软链挂载", "Google Drive Live Symlink"),
         ("Google Drive 云盘自动持久化", "Google Drive Auto-Persist"),
-        ("实例本地高速存储", "Local NVMe Storage")
+        ("实例本地高速存储", "Local NVMe Storage"),
+        ("全能整合工作区 (Google Drive 直连共享三区模型)", "All-in-One Workspace (Drive Live · Shared Models)"),
+        ("全能整合工作区 (Google Drive 直连)", "All-in-One Workspace (Google Drive Live)"),
+        ("全能整合工作区 (Google Drive 自动同步)", "All-in-One Workspace (Google Drive Auto-Sync)"),
+        ("全能整合工作区 (Qwen 2.1 + SDXL + MiniMax H3)", "All-in-One Workspace (Qwen 2.1 + SDXL + MiniMax H3)"),
+        ("全能整合工作区 实例本地存储", "All-in-One Local NVMe Storage"),
+        ("全能整合工作区实例本地存储", "All-in-One Local NVMe Storage"),
+        ("全能整合实例本地存储", "All-in-One Local NVMe Storage"),
+        ("全能整合工作区", "All-in-One Workspace"),
+        ("SimpAI 全能工作台", "SimpAI Studio"),
+        ("正在启动 Forge Neo", "Starting Forge Neo"),
+        ("正在停止 Forge Neo", "Stopping Forge Neo"),
+        ("Forge Neo 已就绪", "Forge Neo is ready"),
+        ("Forge Neo 已停止", "Forge Neo stopped"),
+        ("正在快照同步 SimpAI 状态", "Snapshotting SimpAI state"),
+        ("SimpAI 状态已同步至云盘", "SimpAI state synced to Drive"),
+        ("MiniMax H3 独立工作区 (Google Drive 直连)", "MiniMax H3 Workspace (Google Drive Live)"),
+        ("MiniMax H3 独立工作区 (Google Drive 自动同步)", "MiniMax H3 Workspace (Google Drive Auto-Sync)"),
+        ("MiniMax H3 独立工作区 (24G 图像+有声视频)", "MiniMax H3 Workspace (24G Image + Video+Audio)"),
+        ("MiniMax H3 独立工作区 (图像+有声视频)", "MiniMax H3 Workspace (Image + Video+Audio)"),
+        ("MiniMax H3 实例本地存储", "MiniMax H3 Local NVMe Storage"),
+        ("Qwen 2.1 独立工作区 (Google Drive 直连)", "Qwen 2.1 Workspace (Google Drive Live)"),
+        ("Qwen 2.1 独立工作区 (Google Drive 自动同步)", "Qwen 2.1 Workspace (Google Drive Auto-Sync)"),
+        ("Qwen 2.1 独立工作区 (图像编辑/扩图/消除/重绘/生图)", "Qwen 2.1 Workspace (Edit/Outpaint/Remove/Inpaint/T2I)"),
+        ("Qwen 2.1 独立工作区 (5合1全能图像)", "Qwen 2.1 Workspace (5-in-1 All-in-One Image)"),
+        ("Qwen 2.1 独立工作区 (文生图/修图/重绘/扩图/消除)", "Qwen 2.1 Workspace (T2I/Edit/Inpaint/Outpaint/Remove)"),
+        ("Qwen 2.1 独立工作区", "Qwen 2.1 Workspace"),
+        ("Qwen 2.1 实例本地存储", "Qwen 2.1 Local NVMe Storage"),
+        ("Qwen2.1 独立工作区 (Google Drive 直连)", "Qwen 2.1 Workspace (Google Drive Live)"),
+        ("Qwen2.1 独立工作区 (Google Drive 自动同步)", "Qwen 2.1 Workspace (Google Drive Auto-Sync)"),
+        ("Qwen2.1 独立工作区 (5合1全能图像)", "Qwen 2.1 Workspace (5-in-1 All-in-One Image)"),
+        ("Qwen2.1 独立工作区 (文生图/修图/重绘/扩图/消除)", "Qwen 2.1 Workspace (T2I/Edit/Inpaint/Outpaint/Remove)"),
+        ("Qwen2.1 独立工作区", "Qwen 2.1 Workspace"),
+        ("Qwen2.1 实例本地存储", "Qwen 2.1 Local NVMe Storage"),
+        ("SDXL 主力工作区", "SDXL Main Workspace"),
+        ("已切换至 ", "Switched to "),
+        ("已彻底释放全部云端实例！当前计费速率: ", "All cloud instances terminated! Current billing rate: "),
+        ("已释放实例 ", "Terminated instance "),
+        ("！当前计费速率: ", "! Current billing rate: "),
+        (" CU/小时", " CU/h"),
+        ("尚未登录 Google Colab CLI", "Not signed in to Google Colab CLI"),
+        ("缺少 --endpoint 参数", "Missing --endpoint argument"),
+        ("尚未授权登录 Google 账号，请先点击「🔑 绑定账号」", "Google account not authorized yet. Click 'Bind' first."),
+        ("尚未授权登录 Google 账号，请先点击「 绑定账号」", "Google account not authorized yet. Click 'Bind' first."),
+        ("正在检查账号下已有的 Colab 实例...", "Checking existing Colab instances under your account..."),
+        ("正在云端并行配置系统组件、Google Drive 挂载与多模型引擎...", "Configuring system packages, Google Drive mount & multi-model engine in parallel..."),
+        ("等待远端初始化与隧道就绪超时 (540s)", "Timed out waiting for remote initialization & tunnel (540s)"),
+        ("检测到账号下残留未释放实例占用并发名额，正在自动清理后重试...", "Detected lingering runtime holding concurrency quota; cleaning up and retrying..."),
+        ("检测到自有 Google Drive 独立通道，已开启高并发提速模式！", "Private Google Drive channel detected; high-concurrency boost enabled!"),
+        ("已通过自定义 OAuth 自动挂载 Google Drive (/content/drive/MyDrive)！", "Mounted Google Drive (/content/drive/MyDrive) via custom OAuth!"),
+        ("rclone mount 未就绪: ", "rclone mount not ready: "),
+        ("Drive 运行时热更新校验未通过，回退客户端内置版本: ", "Drive runtime hot-update check failed, falling back to bundled version: "),
+        ("已启用 Drive 运行时热更新 ", "Enabled Drive runtime hot-update "),
+        ("启动按序自动申请：", "Starting priority auto-request: "),
+        ("启动持续按序自动申请：", "Starting continuous priority auto-request: "),
+        ("未启用任何可申请的显卡，请先在排序面板开启至少一张卡", "No GPUs are enabled; turn on at least one GPU in the priority settings first"),
+        ("按优先级顺序尝试全部启用显卡均未分配成功：", "All enabled GPUs in your priority list failed to allocate: "),
+        ("所有启用显卡均返回 HTTP 400（当前账号订阅暂不支持或计算单元不足），已停止持续申请：", "All enabled GPUs returned HTTP 400 (unsupported tier or insufficient CU balance); stopped auto-requesting: "),
+        ("Google 账号授权已失效，已停止持续申请：", "Google account authorization expired; stopped auto-requesting: "),
+        ("已取消当前显卡唤醒申请。", "Cancelled active GPU wake request."),
+        ("已停止当前显卡唤醒申请。", "Stopped active GPU wake request."),
+        ("可部署 · 需A100(40G)", "Fit: A100 40G"),
+        ("需A100(40G)", "Needs A100 40G"),
+        ("需A100(80G)+CPU卸载", "A100 80G + Offload"),
+        ("需A100(80G)", "Needs A100 80G"),
+        ("A100 40GB / L4 24GB", "A100 40GB / L4 24GB"),
+        ("已释放 ComfyUI 驻留模型与显存缓存（画布保持在线）", "Released ComfyUI resident models & VRAM cache (canvas stays online)"),
+        ("已释放 ComfyUI 显存缓存", "Released ComfyUI VRAM cache"),
+        ("请至少勾选一个要预热的模型", "Please select at least one model group to prewarm"),
+        ("正在触发后台预热", "Triggering background prewarm"),
+        ("已触发后台预热", "Triggered background prewarm"),
+        ("已开始后台预热所选模型：", "Started background prewarm for selected models: "),
+        ("已开始后台预热 ", "Started background prewarm for "),
+        (" 工作区模型", " workspace models"),
+        ("H3 图像", "H3 Image"),
+        ("H3 视频", "H3 Video"),
+        ("正在后台高速预热 ", "Prewarming "),
+        ("正在从 ", "Prewarming from "),
+        ("HuggingFace 公共库", "HuggingFace Public"),
+        ("HuggingFace 私有库", "HuggingFace Private"),
+        ("Google Drive 多流", "Google Drive Multi-Stream"),
+        (" 高速预热 ", ": "),
+        (" 主模型至内存盘 RAMDisk", " primary model to RAMDisk"),
+        (" 主模型至本地高速盘", " primary model to local SSD"),
+        (" 主模型已在内存盘 RAMDisk缓存就绪（", " primary model ready in RAMDisk cache ("),
+        (" 主模型已在本地高速盘缓存就绪（", " primary model ready in local SSD cache ("),
+        ("，免重复下载）", ", skip re-download)"),
+        (" 主模型已从 ", " primary model prewarmed from "),
+        (" 预热至内存盘 RAMDisk（", " to RAMDisk ("),
+        (" 预热至本地高速盘（", " to local SSD ("),
+        ("，首图秒进显存）", ", instant first load)"),
+        ("模型预热中断（不影响正常生图）: ", "Model prewarm interrupted (generation unaffected): "),
+        ("ComfyUI 启动出错: ", "ComfyUI startup error: "),
+        ("释放 ComfyUI 显存失败: ", "Failed to free ComfyUI VRAM: "),
+        ("正在后台同步 ComfyUI 数据到 Google Drive...", "Syncing ComfyUI data to Google Drive in background..."),
+        ("ComfyUI 尚未初始化", "ComfyUI is not initialized yet"),
+        ("填写 HuggingFace 仓库 ID", "Enter HuggingFace Repo ID"),
+        ("（在画布按 R 键即可刷新选用）", " (press R in canvas to refresh)"),
+        (" 已下载至 models/", " downloaded to models/"),
+        (" 并持久化到 ", " and persisted to "),
+        ("下载 ComfyUI 权重失败: ", "Failed to download ComfyUI weight: "),
+        ("配齐预置工作流包失败: ", "Failed to install preset workflow pack: "),
+        ("未找到预置工作流包: ", "Preset workflow pack not found: "),
+        ("」已全部配齐！打开画布左侧「工作流」点击 ", "\" installed! Open 'Workflows' on the left of the canvas and pick "),
+        (" 即可直接传图运行", " to run"),
+        ("」已配齐且画布已启动！在左侧「工作流」打开中文模板即可直接出片", "\" installed and canvas started! Open a template from 'Workflows' on the left")
     ]
+    s = s.replacingOccurrences(
+        of: #"ComfyUI 已就绪（(.*?) · 节点 (\d+) 个 · 权重 (\d+) 个）"#,
+        with: "ComfyUI ready ($1 · $2 nodes · $3 weights)",
+        options: .regularExpression
+    )
+    s = s.replacingOccurrences(
+        of: #"已持久化至 (.*?)（节点 (\d+) 个 · 权重 (\d+) 个 · 工作流 (\d+) 个）"#,
+        with: "Persisted to $1 ($2 nodes · $3 weights · $4 workflows)",
+        options: .regularExpression
+    )
+    s = s.replacingOccurrences(
+        of: #"已释放实例 (.*?)！当前计费速率: ([0-9.]+) CU/小时"#,
+        with: "Terminated instance $1! Current billing rate: $2 CU/h",
+        options: .regularExpression
+    )
+    s = s.replacingOccurrences(
+        of: #"未找到目标云端实例 \((.*?)\)，可能已释放或过期"#,
+        with: "Target cloud instance ($1) not found; it may have expired or been released",
+        options: .regularExpression
+    )
+    s = s.replacingOccurrences(
+        of: #"正在检查目标实例 \[(.*?)\] \((.*?)\) 连通性\.\.\."#,
+        with: "Checking target instance [$1] ($2) connectivity...",
+        options: .regularExpression
+    )
+    s = s.replacingOccurrences(
+        of: #"目标实例 \((.*?)\) 当前不可达或已失效"#,
+        with: "Target instance ($1) is unreachable or expired",
+        options: .regularExpression
+    )
+    s = s.replacingOccurrences(
+        of: #"正在检查已有实例 \[(.*?)\] \((.*?)\) 连通性\.\.\."#,
+        with: "Checking existing instance [$1] ($2) connectivity...",
+        options: .regularExpression
+    )
+    s = s.replacingOccurrences(
+        of: #"旧实例 \((.*?)\) 已失效或正在销毁，准备清理\.\.\."#,
+        with: "Old instance ($1) expired or terminating; cleaning up...",
+        options: .regularExpression
+    )
+    s = s.replacingOccurrences(
+        of: #"当前已占用实例 \[(.*?)\]，正在彻底释放并等待配额就绪以切换为 \[(.*?)\]\.\.\."#,
+        with: "Releasing occupied instance(s) [$1] and waiting for quota to switch to [$2]...",
+        options: .regularExpression
+    )
+    s = s.replacingOccurrences(
+        of: #"正在向 Google Colab 申请分配 (.*?) 实例\.\.\."#,
+        with: "Requesting Google Colab to allocate $1 instance...",
+        options: .regularExpression
+    )
+    s = s.replacingOccurrences(
+        of: #"检测到云端已在后台完成 (.*?) 实例分配，直接接管！"#,
+        with: "Detected background allocation of $1 instance; adopting directly!",
+        options: .regularExpression
+    )
+    s = s.replacingOccurrences(
+        of: #"检测到云端已完成 (.*?) 实例分配，直接接管！"#,
+        with: "Detected completed allocation of $1 instance; adopting directly!",
+        options: .regularExpression
+    )
+    s = s.replacingOccurrences(
+        of: #"成功分配 (.*?) 云端虚拟机！正在等待容器内核就绪\.\.\."#,
+        with: "Allocated $1 cloud VM! Waiting for runtime kernel...",
+        options: .regularExpression
+    )
+    s = s.replacingOccurrences(
+        of: #"远端初始化异常退出 \(code=(.*?)\)"#,
+        with: "Remote initialization exited abnormally (code=$1)",
+        options: .regularExpression
+    )
+    s = s.replacingOccurrences(
+        of: #"Google Colab 拒绝分配 (.*?) \(HTTP 412\)：当前账号已运行实例或并发配额已达上限（多卡模式已保护现有实例，未自动清理）。请先释放一张已有实例后再试。"#,
+        with: "Google Colab denied $1 allocation (HTTP 412): Active instance or concurrency limit reached (existing GPUs protected in multi-GPU mode; none were terminated). Release an existing GPU first and retry.",
+        options: .regularExpression
+    )
+    s = s.replacingOccurrences(
+        of: #"Google Colab 拒绝分配 (.*?) \(HTTP 412\)：当前账号并发实例数已达上限，或该时段高配机型触发临时配额限制。请确认未在其他浏览器标签页占用实例，稍后重试或临时切换为 A100 / L4。"#,
+        with: "Google Colab denied $1 allocation (HTTP 412): Concurrent instance limit or temporary high-tier GPU quota reached. Close other Colab tabs or switch to A100 / L4.",
+        options: .regularExpression
+    )
+    s = s.replacingOccurrences(
+        of: #"Google Colab 后端拒绝分配 (.*?) \(HTTP 400\)：当前账号订阅等级可能暂不支持该机型或可用计算单元不足，建议切换为 A100 / L4 / T4 实例。"#,
+        with: "Google Colab denied $1 allocation (HTTP 400): Account tier or remaining CU may not support this GPU. Try A100 / L4 / T4.",
+        options: .regularExpression
+    )
+    s = s.replacingOccurrences(
+        of: #"Google Colab 当前区域 (.*?) 算力池繁忙 \((.*?)\)，(\d+) 秒后进行第 (\d+)/(\d+) 次申请\.\.\."#,
+        with: "Google Colab $1 pool busy ($2); retrying attempt $4/$5 in $3s...",
+        options: .regularExpression
+    )
+    s = s.replacingOccurrences(
+        of: #"（未分到将每 (\d+) 秒自动重试，点「停止」可随时取消）"#,
+        with: " (retrying every $1s until allocated; click Stop anytime)",
+        options: .regularExpression
+    )
+    s = s.replacingOccurrences(
+        of: #"开始第 (\d+) 轮按序自动申请："#,
+        with: "Starting priority auto-request Round $1: ",
+        options: .regularExpression
+    )
+    s = s.replacingOccurrences(
+        of: #"第 (\d+) 轮自动按序命中第 (\d+)/(\d+) 顺位：(.*?)！"#,
+        with: "Priority auto-request Round $1 matched #$2/$3: $4!",
+        options: .regularExpression
+    )
+    s = s.replacingOccurrences(
+        of: #"第 (\d+) 轮暂未分到显卡（(.*?)）；(\d+) 秒后开始第 (\d+) 轮（点「停止」可随时取消）\.\.\."#,
+        with: "Round $1 did not allocate a GPU ($2); starting Round $4 in $3s (click Stop anytime)...",
+        options: .regularExpression
+    )
+    s = s.replacingOccurrences(
+        of: #"自动按序命中第 (\d+)/(\d+) 顺位：(.*?)！"#,
+        with: "Priority auto-request matched #$1/$2: $3!",
+        options: .regularExpression
+    )
+    s = s.replacingOccurrences(
+        of: #"⏭️?\s*(.*?) 未申请到 \((.*?)\)，自动顺延下一张：(.*?)\.\.\."#,
+        with: "$1 unavailable ($2), falling back to next: $3...",
+        options: .regularExpression
+    )
+    s = s.replacingOccurrences(
+        of: #"Google Colab 云端当前时段 (.*?) 算力池库存不足 \((.*?)\)，连续 (\d+) 次申请均未分到机器（属于 Colab 官方高配机型时段性缺货，非本地客户端故障）。建议稍等几分钟再试，或在左侧临时切换为 A100 / L4 实例。"#,
+        with: "Google Colab $1 capacity exhausted ($2) after $3 attempts (temporary Colab high-tier stock shortage, not a local issue). Wait a few minutes or switch to A100 / L4.",
+        options: .regularExpression
+    )
     for (zhSub, enSub) in replacements {
         if s.contains(zhSub) {
             s = s.replacingOccurrences(of: zhSub, with: enSub)
         }
+    }
+    if s.hasPrefix("权重 ") {
+        s = "Weight " + String(s.dropFirst("权重 ".count))
     }
     return s
 }

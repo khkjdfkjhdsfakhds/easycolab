@@ -530,7 +530,41 @@ extension IOSStudioViewModel {
         showToast(L("已移除 \(spec.shortTitle)", "Removed \(spec.shortTitle)"))
     }
 
+    private static func isDisconnectOrErrorBanner(_ msg: String) -> Bool {
+        let lower = msg.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let markers = [
+            "连接中断", "连接不可用", "连接失败", "lost connection", "unreachable", "connection failed"
+        ]
+        return markers.contains { lower.contains($0) }
+    }
+
     func checkColabStatus(silent: Bool = false) async {
+        let base = normalizedBaseURL
+        if silent, let existing = inFlightSilentStatusTask, inFlightSilentStatusBase == base {
+            await existing.value
+            return
+        }
+        if silent {
+            let token = UUID()
+            let task = Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.performCheckColabStatus(silent: true)
+            }
+            inFlightSilentStatusTask = task
+            inFlightSilentStatusBase = base
+            inFlightSilentStatusToken = token
+            await task.value
+            if inFlightSilentStatusToken == token {
+                inFlightSilentStatusTask = nil
+                inFlightSilentStatusBase = ""
+                inFlightSilentStatusToken = nil
+            }
+            return
+        }
+        await performCheckColabStatus(silent: false)
+    }
+
+    private func performCheckColabStatus(silent: Bool) async {
         let base = normalizedBaseURL
         guard !base.isEmpty, let url = URL(string: "\(base)/minimax_api/status?model_id=\(selectedModelId)") else {
             if !silent {
@@ -540,34 +574,49 @@ extension IOSStudioViewModel {
             return
         }
         if !silent {
+            isShowingDisconnectStatusBanner = false
             statusMessage = L("正在连接并同步云端 GPU 状态...", "Connecting & syncing cloud GPU status...")
         }
+        let busy = isGenerating || comfyStarting || isDownloadingWeights || isLoadingModel
+        let failureLimit = busy ? 8 : 6
         do {
             var req = URLRequest(url: url)
-            req.timeoutInterval = isGenerating ? 28 : 20
+            req.timeoutInterval = busy ? 28 : 20
             let (data, resp) = try await URLSession.shared.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard code == 200 else {
                 consecutiveStatusFailures += 1
-                if !silent || consecutiveStatusFailures >= 6 {
+                if !silent || consecutiveStatusFailures >= failureLimit {
+                    consecutiveStatusFailures = 0
+                    isShowingDisconnectStatusBanner = true
                     resetStaleRemoteRuntimeState(reason: L("云端连接不可用 (HTTP \(code))，实例可能已休眠或释放。", "Cloud runtime unreachable (HTTP \(code))."))
                 }
                 return
             }
             consecutiveStatusFailures = 0
+            let wasConnected = isConnected
             let decoded = try JSONDecoder().decode(ColabStatusResponse.self, from: data)
             applyStatusResponse(decoded)
             if !silent {
                 showToast(L("已连接 \(gpuName)", "Connected to \(gpuName)"))
+            }
+            if !silent || !wasConnected || isShowingDisconnectStatusBanner || Self.isDisconnectOrErrorBanner(statusMessage) {
+                isShowingDisconnectStatusBanner = false
                 statusMessage = isSelectedModelLoadedInVRAM
                     ? L("已连接 \(gpuName) · \(activeModelSpec.name) 已驻留显存！", "Connected to \(gpuName) · \(activeModelSpec.name) ready in VRAM!")
                     : L("已连接 \(gpuName) · 可下载并加载模型至显存。", "Connected to \(gpuName) · Ready to download & load models.")
             }
         } catch {
             consecutiveStatusFailures += 1
+            let busyAtCatch = isGenerating || comfyStarting || isDownloadingWeights || isLoadingModel
+            let catchLimit = busyAtCatch ? 8 : 6
             if !silent {
+                consecutiveStatusFailures = 0
+                isShowingDisconnectStatusBanner = true
                 resetStaleRemoteRuntimeState(reason: L("连接失败: \(error.localizedDescription)", "Connection failed: \(error.localizedDescription)"))
-            } else if consecutiveStatusFailures >= 6 && isConnected {
+            } else if consecutiveStatusFailures >= catchLimit && isConnected {
+                consecutiveStatusFailures = 0
+                isShowingDisconnectStatusBanner = true
                 resetStaleRemoteRuntimeState(reason: L("与云端连接中断，可点「连接」重试。", "Lost connection to cloud server."))
             }
         }
